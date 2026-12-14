@@ -9,40 +9,62 @@ Foreman está probado en Linux. [Buscamos contribuciones para Windows y macOS](#
 Copia este prompt en Codex o Claude Code con acceso a tu terminal.
 
 ```text
-Instala Foreman Harness en mi equipo desde
-https://github.com/WDCPrado/foreman-harness.git
+Instala Foreman Harness desde https://github.com/WDCPrado/foreman-harness.git
+en Linux con Git y Node.js 24 o superior. Reutiliza el clon si ya existe.
+Si falta, clónalo en una carpeta permanente de mi usuario. Trabaja desde ahí.
 
-Comprueba que uso Linux y tengo Git y Node.js 24 o superior.
-Si Foreman ya está instalado, reutilízalo y conserva mi perfil.
-Si falta, clona el repositorio en una carpeta permanente de mi usuario,
-ejecuta node bin/fh.mjs install y comprueba que fh esté en el PATH.
+Ejecuta node bin/fh.mjs setup --plan. Si ya tengo perfil, conserva mis
+respuestas y usa node bin/fh.mjs setup para reparar la instalación.
+Si aparece interview: true, inicia la entrevista con node bin/fh.mjs setup --next
+y envía {"answers":[]} por stdin. Hazme una pregunta por vez, con su valor
+predeterminado. Agrega cada respuesta de texto a answers y repite --next.
+Usa "" para aceptar un valor propuesto. Respeta mi elección de Obsidian.
 
-Si aún no tengo perfil, consulta las preguntas y el formato de lib/profile.mjs.
-Hazme la entrevista por chat, una pregunta a la vez. Empieza por cómo
-llamarme y a qué me dedico.
-Propón etapas según mi trabajo y pregúntame qué asistentes quiero usar.
-Muéstrame el resumen y, cuando lo confirme, guarda mis respuestas
-con fh setup --json por stdin. Deja mi memoria local y fuera de Git.
+Cuando ready sea true, pasa solo el objeto profile por stdin a
+node bin/fh.mjs setup --plan --json. Muéstrame el resumen y el plan.
+Tras mi confirmación, aplica ese mismo objeto con node bin/fh.mjs setup --json.
+Mantén mi perfil y mi memoria fuera de Git. No incluyas credenciales.
 
-Verifica la instalación con fh doctor y enséñame cómo empezar
-mi primer trabajo desde el chat.
+Verifica con node bin/fh.mjs doctor. Explica las advertencias y cualquier
+paso pendiente. Muéstrame cómo arrancar mi primer encargo desde el chat.
 ```
 
 ### Instalación manual
 
-En Linux con Node.js 24 o superior, ejecuta estos comandos desde el clon de Git o el paquete extraído.
+Desde el clon de Git o el paquete extraído, en Linux con Node.js 24 o superior, ejecuta lo siguiente.
 
 ```sh
-node bin/fh.mjs install
-fh setup
-fh doctor
+node bin/fh.mjs setup
+node bin/fh.mjs doctor
 ```
 
-El instalador enlaza el ejecutable en `~/.local/bin/fh`. Ese directorio debe estar en PATH. También puedes ejecutar `node bin/fh.mjs` sin instalar. Conserva la carpeta de instalación. El núcleo usa la biblioteca estándar de Node. Para probar y empaquetar usa `pnpm test` y `pnpm pack` en el clon.
+Conserva la carpeta de instalación. `setup` enlaza `~/.local/bin/fh`. Si esa carpeta falta en el PATH, puedes usar `~/.local/bin/fh` o `node bin/fh.mjs`. El núcleo usa la biblioteca estándar de Node. En el clon puedes ejecutar `pnpm test` y `pnpm pack`.
 
-La primera ejecución de `fh` sin perfil abre la entrevista. Pregunta tu nombre, profesión, qué haces, para quién, herramientas, entregables, etapas, revisión, preferencias y clientes. Puedes interrumpirla, retomarla y editar antes de confirmar. Si eliges Claude Code o Codex enlaza la skill local `foreman` para las sesiones nuevas. La elección de clientes no transmite tu perfil. Ten en cuenta que al pedir a un agente que lea tu perfil, ese contenido entra en su contexto.
+### Qué hace el instalador
 
-`fh profile` muestra las respuestas privadas. Para importar tu configuración usa `fh setup --json` por stdin con el mismo formato. `--edit` cambia el perfil para trabajos nuevos. El motor guarda una copia de las etapas de cada encargo. La lista de herramientas por etapa orienta al agente. La lista de acciones de Foreman se valida al ejecutar.
+La entrevista pregunta por tu nombre, profesión, trabajo, herramientas, entregables, etapas, revisión y preferencias. Elige qué asistentes usar y cómo ver la memoria. En la terminal puedes interrumpir y retomar la entrevista. El chat usa las mismas preguntas mediante `setup --next` y conserva las respuestas en la conversación. Los datos que compartas con un agente entran en su contexto.
+
+| Comando | Resultado |
+| --- | --- |
+| `fh setup --plan` | Anticipa los pasos sin escribir ni lanzar otros programas. Si falta el perfil, indica que hace falta la entrevista. |
+| `fh setup` | Configura o repara el comando, los índices locales y los enlaces de la skill `foreman` en los clientes elegidos. Reutiliza el perfil guardado. |
+| `fh setup --json` | Recibe un perfil confirmado por stdin. Agrega `--plan` para simularlo o `--edit` para reemplazar un perfil distinto. |
+| `fh profile` | Muestra el perfil privado. Cada trabajo conserva las etapas con las que se creó. |
+| `fh doctor` | Comprueba el entorno, el comando, el perfil, la memoria, los clientes y Obsidian sin realizar cambios. |
+
+El plan marca como `pending` la comprobación de Obsidian cuando lo eliges. El instalador y el diagnóstico informan `ok`, `skipped`, `warning` o `failed` por paso. Ante un fallo, el proceso sale con código 1. Los pasos aplicados quedan en `setup.jsonl` dentro del directorio privado, solo con fecha, paso y estado. Si algo falla, corrige la causa y repite `setup`. Se conservan las notas y los archivos ajenos. Los enlaces de Codex y Claude Code se usan en sesiones nuevas.
+
+### Obsidian en Linux
+
+Puedes elegir durante la entrevista o cambiar únicamente esta preferencia después.
+
+- `fh setup --obsidian none` deja la memoria en Markdown. Es el valor inicial y el de los perfiles anteriores. Conserva cualquier instalación y registro previo.
+- `fh setup --obsidian existing` busca el ejecutable en el PATH y después la aplicación Flatpak. Si la encuentra, registra la carpeta del brain como bóveda.
+- `fh setup --obsidian install` hace lo mismo y, si falta la aplicación, instala `md.obsidian.Obsidian` para tu usuario. Requiere Flatpak con el remoto `flathub` de usuario ya configurado. El [paquete de Flathub](https://obsidian.md/download) lo mantiene la comunidad.
+
+Cierra Obsidian antes de registrar una bóveda nueva. Foreman comprueba el acceso de [Flatpak](https://docs.flatpak.org/en/latest/flatpak-command-reference.html) a la carpeta. Si falta, informa el permiso concreto en `retry` para que puedas revisarlo. Vuelve a ejecutar `fh setup` tras resolver el aviso.
+
+Foreman conserva las otras bóvedas y guarda una copia del registro existente antes de cambiarlo. Usa `obsidian.json` en la [configuración global de Obsidian](https://obsidian.md/help/data-storage). Ese formato interno puede cambiar. El instalador no abre la aplicación. Al abrirla, elige la bóveda del brain y entra en `MEMORY.md`.
 
 ## Un encargo de diseño
 
@@ -62,7 +84,7 @@ Ejecuta el último paso cuando exista un PDF bajo la carpeta donde creaste el en
 
 ## Uso desde agentes
 
-`fh help` detalla las acciones. Los comandos admiten un objeto JSON por stdin, recomendado para datos privados. Devuelven JSON por stdout o un error por stderr con código distinto de cero. Evita secretos y datos de clientes en entradas, títulos y notas.
+`fh help` detalla las acciones. Los comandos admiten un objeto JSON por stdin, recomendado para datos privados. Las herramientas por etapa orientan al agente y Foreman valida cada acción del flujo al ejecutarla. Las consultas devuelven JSON por stdout. Revisa también el código de salida y los errores en stderr. Evita secretos y datos de clientes en entradas, títulos y notas.
 
 - `fh query '{}'` lista los trabajos. Con `work` muestra estado, etapa, herramientas, acciones disponibles, sugerencias e historial. Cada ID debe ser único en el perfil.
 - `fh execute` valida la transición y registra resultado, duración, sesión cuando se conoce y evidencia. Las notas humanas se identifican como declaradas. Una acción fuera de orden se registra como bloqueada. Una segunda sesión que modifica el mismo trabajo obliga a consultar de nuevo.
@@ -80,7 +102,16 @@ Un perfil `software` puede escoger en `create` un `code` de A a G en lugar de su
 
 ## Memoria y mejora
 
-El directorio privado predeterminado es `~/.local/share/foreman-harness`, o `$XDG_DATA_HOME/foreman-harness`. Puedes elegir otro directorio dedicado fuera de Git con `FH_HOME` absoluto. Usa permisos 0700 para la carpeta y 0600 para archivos de datos. El nuevo brain vive en `brain/MEMORY.md`. `fh remember` recibe `note`. Si seleccionas un brain externo con `brainPath`, su índice queda conectado para lectura y sigue utilizando su propio mecanismo de guardado. Ningún comando del núcleo publica memoria.
+El directorio privado predeterminado es `~/.local/share/foreman-harness`, o `$XDG_DATA_HOME/foreman-harness`. Puedes elegir otro directorio dedicado fuera de Git con `FH_HOME` absoluto. Usa permisos 0700 para la carpeta y 0600 para archivos de datos. El índice `brain/MEMORY.md` enlaza cinco secciones con sus propios índices. Las carpetas son `contextos`, `proyectos`, `decisiones`, `tecnicas` y `forma-de-trabajo`.
+
+```sh
+fh remember '{"section":"decisiones","title":"Formato de entrega","note":"Entregar el cartel en PDF."}'
+fh brain check
+```
+
+Con `section` o `title`, Foreman crea una nota fechada y la enlaza desde la sección. Con solo `note` agrega una línea al índice principal. `fh brain check` detecta índices ausentes, enlaces rotos y notas sin enlazar. Una nota suelta genera un aviso en `doctor` y se conserva al reinstalar.
+
+Si seleccionas un brain externo con `brainPath`, su índice queda conectado para lectura y sigue utilizando su propio mecanismo de guardado. En ese caso `fh brain check` verifica solo la presencia de `MEMORY.md`. Ningún comando del núcleo publica memoria.
 
 ```sh
 fh skill create '{"name":"revisar-cartel","description":"Revisar artes finales antes de imprimir un cartel.","steps":["Compara el tamaño con la orden.","Verifica el sangrado y las fuentes."]}'
@@ -97,7 +128,7 @@ Hay dos adaptaciones pendientes. Puedes elegir una y abrir un [pull request a `m
 - [ ] **Windows nativo.** Haz que `fh` se pueda ejecutar desde PowerShell sin depender de WSL. Revisa las rutas con espacios, los permisos del directorio privado y los enlaces de las skills.
 - [ ] **macOS.** Comprueba la instalación desde una sesión nueva de zsh. Revisa que `fh` esté en el PATH y que funcionen las rutas de datos, los permisos y los enlaces de las skills.
 
-Para empezar, consulta [el instalador y el almacenamiento](lib/private.mjs), [los enlaces de las skills](lib/skills.mjs) y [el CLI](bin/fh.mjs).
+Para empezar, consulta [el instalador](lib/setup.mjs), [Obsidian](lib/obsidian.mjs), [el almacenamiento](lib/private.mjs), [los enlaces de las skills](lib/skills.mjs) y [el CLI](bin/fh.mjs).
 
 ### Cómo probar la adaptación
 

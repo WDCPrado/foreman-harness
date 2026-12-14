@@ -63,7 +63,7 @@ async function runInterview(home, answers) {
 test('entrevista en español, muestra resumen y devuelve el perfil sin escribirlo ni tocar el brain', async () => {
   const home = await mkdtemp(join(tmpdir(), 'fh-profile-'));
   try {
-    const result = await runInterview(home, ['Ana', 'Diseñadora', 'Identidad visual', 'Figma, Papel', 'PDF', 'diseño', '', 'Papel', 'Figma', '', '', 'Revisión con cliente y envío por correo', 'Español', '', 'codex', 'sí']);
+    const result = await runInterview(home, ['Ana', 'Diseñadora', 'Identidad visual', 'Figma, Papel', 'PDF', 'diseño', '', 'Papel', 'Figma', '', '', 'Revisión con cliente y envío por correo', 'Español', '', 'none', 'codex', 'sí']);
     assert.equal(result.code, 0, result.errors + result.output);
     const profile = JSON.parse(result.output.split('RESULT:')[1]);
     assert.equal(profile.kind, 'design');
@@ -83,7 +83,7 @@ test('conserva respuestas al interrumpirse y retoma desde la pregunta pendiente'
     assert.equal(interrupted.code, 1);
     assert.match(interrupted.errors, /interrumpida/i);
     assert.equal(JSON.parse(await readFile(join(home, 'profile.draft.json'), 'utf8')).name, 'Ana');
-    const resumed = await runInterview(home, ['Cerámica', 'Arcilla', 'Piezas', 'otro', 'Modelar, Cocer', 'Arcilla', '', 'Revisar y entregar en mano', '', '', '', 'sí']);
+    const resumed = await runInterview(home, ['Cerámica', 'Arcilla', 'Piezas', 'otro', 'Modelar, Cocer', 'Arcilla', '', 'Revisar y entregar en mano', '', '', 'none', '', 'sí']);
     assert.equal(resumed.code, 0, resumed.errors + resumed.output);
     const profile = JSON.parse(resumed.output.split('RESULT:')[1]);
     assert.equal(profile.name, 'Ana');
@@ -95,7 +95,7 @@ test('conserva respuestas al interrumpirse y retoma desde la pregunta pendiente'
 test('cancelar conserva el borrador y exige confirmación explícita al retomar', async () => {
   const home = await mkdtemp(join(tmpdir(), 'fh-profile-'));
   try {
-    const result = await runInterview(home, ['Ana', 'Artesana', 'Cerámica', '', 'Piezas', 'otro', 'Modelar', '', 'Revisar y entregar', '', '', '', 'no']);
+    const result = await runInterview(home, ['Ana', 'Artesana', 'Cerámica', '', 'Piezas', 'otro', 'Modelar', '', 'Revisar y entregar', '', '', 'none', '', 'no']);
     assert.equal(result.code, 1);
     assert.match(result.errors, /sin confirmar/);
     const resumed = await runInterview(home, ['sí']);
@@ -107,9 +107,37 @@ test('cancelar conserva el borrador y exige confirmación explícita al retomar'
 test('permite editar el resumen y vuelve a pedir confirmación', async () => {
   const home = await mkdtemp(join(tmpdir(), 'fh-profile-'));
   try {
-    const result = await runInterview(home, ['Ana', 'Artesana', 'Cerámica', '', 'Piezas', 'otro', 'Modelar', '', 'Revisar y entregar', '', '', '', 'editar', 'Eva', '', '', '', '', '', '', '', '', '', '', '', 'sí']);
+    const result = await runInterview(home, ['Ana', 'Artesana', 'Cerámica', '', 'Piezas', 'otro', 'Modelar', '', 'Revisar y entregar', '', '', 'none', '', 'editar', 'Eva', '', '', '', '', '', '', '', '', '', '', '', '', 'sí']);
     assert.equal(result.code, 0, result.errors + result.output);
     assert.equal(JSON.parse(result.output.split('RESULT:')[1]).name, 'Eva');
     assert.equal((result.output.match(/Resumen del perfil/g) ?? []).length, 2);
   } finally { await rm(home, { recursive: true, force: true }); }
+});
+
+test('las preguntas del agente y la entrevista de terminal usan el mismo perfil y piden elegir Obsidian', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'fh-interview-'));
+  t.after(() => rm(home,{recursive:true,force:true}));
+  const { nextQuestion } = await import('../lib/profile.mjs');
+  const answers = ['Luz','Diseñadora','Identidad','Figma','SVG','diseño','Ilustrar','Figma','Prueba','Español',''];
+  assert.equal((await nextQuestion([])).field,'name');
+  const question = await nextQuestion(answers);
+  assert.equal(question.field,'obsidian');
+  assert.match(question.question,/Obsidian/);
+  assert.equal(question.default,'none');
+  await assert.rejects(nextQuestion([...answers,'desconocido']),/Obsidian/);
+  for (const mode of ['none','existing','install']) {
+    const next = await nextQuestion([...answers,mode,'codex']);
+    assert.equal(next.ready,true);
+    assert.equal(next.profile.obsidian,mode);
+  }
+  const input = [...answers,'existing','claude'];
+  const terminal = await runInterview(home,[...input,'sí']);
+  assert.equal(terminal.code,0,terminal.errors);
+  assert.deepEqual((await nextQuestion(input)).profile,JSON.parse(terminal.output.split('RESULT:')[1]));
+});
+
+test('un perfil anterior conserva Markdown y ningún valor desconocido autoriza instalar', () => {
+  assert.equal(normalizeProfile(example()).obsidian,'none');
+  assert.throws(()=>normalizeProfile({...example(),obsidian:true}),/Obsidian/);
+  assert.throws(()=>normalizeProfile({...example(),obsidian:'auto'}),/Obsidian/);
 });

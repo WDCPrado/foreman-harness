@@ -25,7 +25,7 @@ function workspace(t) {
   const home = join(root, 'private');
   mkdirSync(cwd);
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const options = { cwd, env: { ...process.env, FH_HOME: home }, encoding: 'utf8', timeout: 5000 };
+  const options = { cwd, env: { ...process.env, HOME: root, FH_HOME: home }, encoding: 'utf8', timeout: 5000 };
 
   function run(command, payload, rejected = false) {
     let output;
