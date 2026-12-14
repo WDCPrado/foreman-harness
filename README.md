@@ -2,6 +2,8 @@
 
 Foreman convierte la forma de trabajar de una persona en una secuencia de etapas. La entrevista, la memoria, las plantillas, los trabajos y las skills son locales. Dos asistentes que usan el mismo perfil pueden retomar un encargo por ID.
 
+Foreman está probado en Linux. [Buscamos contribuciones para Windows y macOS](#contribuir-al-soporte-de-windows-y-macos).
+
 ## Instalación
 
 Copia este prompt en Codex o Claude Code con acceso a tu terminal.
@@ -87,3 +89,21 @@ fh improve
 ```
 
 Una misma acción bloqueada o fallida en la misma etapa de dos trabajos distintos genera una propuesta local. En la siguiente consulta del paso aparece una pauta preventiva. La siguiente ejecución registra la sugerencia disponible y el resultado. Las propuestas usan instrucciones predefinidas, sin copiar los errores. Lee el archivo indicado por `fh improve` antes de usar `fh skill adopt` con su `name`. El enlace a los clientes se pide por separado con `fh skill link`. Las skills existentes se conservan.
+
+## Contribuir al soporte de Windows y macOS
+
+Hay dos adaptaciones pendientes. Puedes elegir una y abrir un [pull request a `main`](https://github.com/WDCPrado/foreman-harness/compare). Si encuentras algo que ya funciona, incluye la prueba que lo demuestra.
+
+- [ ] **Windows nativo.** Haz que `fh` se pueda ejecutar desde PowerShell sin depender de WSL. Revisa las rutas con espacios, los permisos del directorio privado y los enlaces de las skills.
+- [ ] **macOS.** Comprueba la instalación desde una sesión nueva de zsh. Revisa que `fh` esté en el PATH y que funcionen las rutas de datos, los permisos y los enlaces de las skills.
+
+Para empezar, consulta [el instalador y el almacenamiento](lib/private.mjs), [los enlaces de las skills](lib/skills.mjs) y [el CLI](bin/fh.mjs).
+
+### Cómo probar la adaptación
+
+1. Instala Foreman en el sistema elegido con un perfil de prueba. Ejecuta `fh setup` y `fh doctor`.
+2. Abre otra terminal, crea un trabajo con `fh execute` y recupera su estado con `fh query`. Repite la instalación y comprueba que conserva el perfil y el historial.
+3. Verifica que la memoria quede fuera de Git y que el asistente elegido reconozca la skill `foreman`.
+4. Ejecuta `pnpm test` y actualiza el prompt y las instrucciones de instalación para esa plataforma.
+
+Incluye en el PR las versiones del sistema y de Node.js, la terminal y el asistente que usaste, los resultados de las pruebas y cualquier limitación pendiente. Omite los datos de tu perfil y de tu memoria.
