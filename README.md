@@ -1,0 +1,65 @@
+# Foreman Harness
+
+Foreman convierte la forma de trabajar de una persona en una secuencia de etapas. La entrevista, la memoria, las plantillas, los trabajos y las skills son locales. Dos asistentes que usan el mismo perfil pueden retomar un encargo por ID.
+
+## Instalación
+
+En Linux con Node 24 o superior, desde el clon de Git o el paquete extraído, ejecuta lo siguiente.
+
+```sh
+node bin/fh.mjs install
+fh setup
+fh doctor
+```
+
+El instalador enlaza el ejecutable en `~/.local/bin/fh`. Ese directorio debe estar en PATH. También puedes ejecutar `node bin/fh.mjs` sin instalar. Conserva la carpeta de instalación. El núcleo usa la biblioteca estándar de Node. Para probar y empaquetar usa `pnpm test` y `pnpm pack` en el clon.
+
+La primera ejecución de `fh` sin perfil abre la entrevista. Pregunta tu nombre, profesión, qué haces, para quién, herramientas, entregables, etapas, revisión, preferencias y clientes. Puedes interrumpirla, retomarla y editar antes de confirmar. Si eliges Claude Code o Codex enlaza la skill local `foreman` para las sesiones nuevas. La elección de clientes no transmite tu perfil. Ten en cuenta que al pedir a un agente que lea tu perfil, ese contenido entra en su contexto.
+
+`fh profile` muestra las respuestas privadas. Para importar tu configuración usa `fh setup --json` por stdin con el mismo formato. `--edit` cambia el perfil para trabajos nuevos. El motor guarda una copia de las etapas de cada encargo. La lista de herramientas por etapa orienta al agente. La lista de acciones de Foreman se valida al ejecutar.
+
+## Un encargo de diseño
+
+Ejemplo con un perfil que tiene una etapa llamada «Bocetar». Al crear una plantilla, cada paso puede referenciar un ID de tu perfil o definir una etapa propia. Una plantilla nueva recibe otro nombre si cambia el contenido.
+
+```sh
+fh workflow add '{"name":"impresion","steps":["bocetar",{"label":"Entregar","tools":["PDF"],"extensions":["pdf"]}]}'
+fh workflow list
+fh execute '{"work":"P-1","action":"create","title":"Cartel","workflow":"impresion"}'
+fh execute '{"work":"P-1","action":"start"}'
+fh query '{"work":"P-1"}'
+fh execute '{"work":"P-1","action":"complete","step":"bocetar","evidence":"Boceto aprobado en la revisión 2"}'
+fh execute '{"work":"P-1","action":"artifact","step":"entregar","file":"cartel.pdf"}'
+```
+
+Ejecuta el último paso cuando exista un PDF bajo la carpeta donde creaste el encargo. Se comprueban ubicación, extensión y tamaño. El historial guarda el SHA-256 y el tamaño. La revisión visual sigue a cargo de una persona. El cierre local no envía archivos al cliente.
+
+## Uso desde agentes
+
+`fh help` detalla las acciones. Los comandos admiten un objeto JSON por stdin, recomendado para datos privados. Devuelven JSON por stdout o un error por stderr con código distinto de cero. Evita secretos y datos de clientes en entradas, títulos y notas.
+
+- `fh query '{}'` lista los trabajos. Con `work` muestra estado, etapa, herramientas, acciones disponibles, sugerencias e historial. Cada ID debe ser único en el perfil.
+- `fh execute` valida la transición y registra resultado, duración, sesión cuando se conoce y evidencia. Las notas humanas se identifican como declaradas. Una acción fuera de orden se registra como bloqueada. Una segunda sesión que modifica el mismo trabajo obliga a consultar de nuevo.
+- `decision` y `block` registran contexto sin avanzar. `reopen` permite volver a un paso anterior antes del cierre. Incluye `step`, `to` y `evidence`.
+- El uso de herramientas externas fuera de Foreman sigue sujeto a los permisos y hooks de cada cliente. Este CLI no intercepta llamadas MCP ni instala servicios.
+
+## Software opcional
+
+Un perfil `software` puede escoger en `create` un `code` de A a G en lugar de su plantilla general. A es un ajuste pequeño, B un bug, C reglas, D y E cambios de pantalla, F una funcionalidad completa y G investigación. G no requiere PR. Los casos A–F observan el trabajo y el PR existentes.
+
+1. Desde la raíz del proyecto, si hay `linear.json` con `team` y `project`, busca la tarjeta antes de crear. `fh linear` recibe `action:create`, `title`, `description`, `type` y `criteria` (2–5 textos) y prepara los argumentos de `save_issue` en Todo. Para iniciar recibe `action:start`, `work` y la lectura pendiente en `card`. Usa el conector autenticado para enviar los argumentos y releer. Pasa los campos `id`, `team`, `project` y `status` de esa lectura en `card` a cada `fh execute`. El CLI valida la concordancia de los campos aportados. El conector sigue siendo responsable de la autenticidad de la lectura.
+2. El agente prepara el entorno. Ejecuta `workspace` dentro de la rama terminada en el ID en minúsculas y adjunta evidencia del entorno. La base predeterminada es `origin/development`. Foreman comprueba la rama y registra el ancestro común.
+3. En B, C y F, usa `test` con `files` para las etapas `red` y `tests`. Solo para proyectos de confianza con pruebas de `node:test` compatibles con `--test-isolation=none`. Una aserción fallida permite avanzar en rojo. Un fallo de arranque, una prueba omitida o un archivo vacío requieren revisión. En verde incluye los archivos de la etapa roja. Se registra una huella de los cambios respecto de la base, incluidos archivos nuevos sin ignorar.
+4. El contrato, la implementación y la revisión se documentan con `complete` y `evidence`. Tras la revisión, el agente publica por el flujo del proyecto. `sync` usa `gh` autenticado para consultar la rama, base, commit, referencia Closes y checks. El merge o cierre de GitHub determina el resultado. Linear mantiene sus automatizaciones de In Review y Done.
+
+## Memoria y mejora
+
+El directorio privado predeterminado es `~/.local/share/foreman-harness`, o `$XDG_DATA_HOME/foreman-harness`. Puedes elegir otro directorio dedicado fuera de Git con `FH_HOME` absoluto. Usa permisos 0700 para la carpeta y 0600 para archivos de datos. El nuevo brain vive en `brain/MEMORY.md`. `fh remember` recibe `note`. Si seleccionas un brain externo con `brainPath`, su índice queda conectado para lectura y sigue utilizando su propio mecanismo de guardado. Ningún comando del núcleo publica memoria.
+
+```sh
+fh skill create '{"name":"revisar-cartel","description":"Revisar artes finales antes de imprimir un cartel.","steps":["Compara el tamaño con la orden.","Verifica el sangrado y las fuentes."]}'
+fh skill link '{"name":"revisar-cartel"}'
+fh improve
+```
+
+Una misma acción bloqueada o fallida en la misma etapa de dos trabajos distintos genera una propuesta local. En la siguiente consulta del paso aparece una pauta preventiva. La siguiente ejecución registra la sugerencia disponible y el resultado. Las propuestas usan instrucciones predefinidas, sin copiar los errores. Lee el archivo indicado por `fh improve` antes de usar `fh skill adopt` con su `name`. El enlace a los clientes se pide por separado con `fh skill link`. Las skills existentes se conservan.
