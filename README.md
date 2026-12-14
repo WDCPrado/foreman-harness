@@ -4,7 +4,31 @@ Foreman convierte la forma de trabajar de una persona en una secuencia de etapas
 
 ## Instalación
 
-En Linux con Node 24 o superior, desde el clon de Git o el paquete extraído, ejecuta lo siguiente.
+Copia este prompt en Codex o Claude Code con acceso a tu terminal.
+
+```text
+Instala Foreman Harness en mi equipo desde
+https://github.com/WDCPrado/foreman-harness.git
+
+Comprueba que uso Linux y tengo Git y Node.js 24 o superior.
+Si Foreman ya está instalado, reutilízalo y conserva mi perfil.
+Si falta, clona el repositorio en una carpeta permanente de mi usuario,
+ejecuta node bin/fh.mjs install y comprueba que fh esté en el PATH.
+
+Si aún no tengo perfil, consulta las preguntas y el formato de lib/profile.mjs.
+Hazme la entrevista por chat, una pregunta a la vez. Empieza por cómo
+llamarme y a qué me dedico.
+Propón etapas según mi trabajo y pregúntame qué asistentes quiero usar.
+Muéstrame el resumen y, cuando lo confirme, guarda mis respuestas
+con fh setup --json por stdin. Deja mi memoria local y fuera de Git.
+
+Verifica la instalación con fh doctor y enséñame cómo empezar
+mi primer trabajo desde el chat.
+```
+
+### Instalación manual
+
+En Linux con Node.js 24 o superior, ejecuta estos comandos desde el clon de Git o el paquete extraído.
 
 ```sh
 node bin/fh.mjs install
