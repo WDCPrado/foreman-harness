@@ -87,21 +87,48 @@ test('Cambiar la prueba en verde se rechaza. La revisión compara el código, in
   assert.throws(()=>act('start',null,{card}))
   act('start',null,{card:{...card,status:'In Progress'}})
   act('workspace','workspace')
-  const setup = 'import test from "node:test";import assert from "node:assert/strict";'
+  const ejemplo = (nombre, manual = 3) => `
+    import test from "node:test"
+    import assert from "node:assert/strict"
+    import { saldo } from "./saldo.mjs"
+
+    function esperado(ingreso, gasto) { return ingreso - gasto }
+
+    test("Fórmula · saldo de ${nombre}", () => {
+      if (esperado(5, 2) !== ${manual}) throw new Error("Ejemplo incorrecto")
+    })
+    test("${nombre}", async () => {
+      const referencia = esperado(5, 2)
+      const real = await saldo(5, 2)
+      assert.equal(real, referencia)
+    })
+  `
   const file = join(cwd,'case.test.mjs')
-  writeFileSync(file,setup+'test("caso",()=>assert.fail())')
+  const producto = join(cwd,'saldo.mjs')
   const files = ['case.test.mjs']
-  act('test','red',{files})
+  writeFileSync(producto,'export function saldo(a,b) { return a+b }')
+  writeFileSync(file,ejemplo('caso',4))
+  assert.throws(()=>act('test','red',{files}),/Resultado no concluyente/)
+  writeFileSync(file,ejemplo('caso'))
+  const rojo = act('test','red',{files}).event.proof
+  assert.equal(rojo.passed,1)
+  assert.equal(rojo.failed,1)
   act('complete','implement')
-  writeFileSync(join(cwd,'other.test.mjs'),setup+'test("otro",()=>{})')
-  assert.throws(()=>act('test','tests',{files:['other.test.mjs']}))
-  writeFileSync(file,setup+'test("caso", async()=>{ await new Promise(r=>setTimeout(r,600)) })')
+  writeFileSync(join(cwd,'other.test.mjs'),ejemplo('otro'))
+  writeFileSync(producto,`export async function saldo(a,b) {
+    await new Promise(r=>setTimeout(r,600))
+    return a-b
+  }`)
+  assert.throws(()=>act('test','tests',{files:['other.test.mjs']}),/Incluye las pruebas que fallaron/)
   const child = spawn(process.execPath,[cli,'execute',JSON.stringify({work,action:'test',step:'tests',files})],options)
   const done = once(child,'close')
   await new Promise(r=>setTimeout(r,250))
   run('execute',{work:'ST-2',action:'create',title:'Otra tarea',code:'G'})
   assert.equal((await done)[0],0)
-  git('add','case.test.mjs','other.test.mjs')
+  const verde = run('query',{work}).history.at(-1).proof
+  assert.equal(verde.passed,2)
+  assert.equal(verde.failed,0)
+  git('add','case.test.mjs','other.test.mjs','saldo.mjs')
   commit()
   writeFileSync(join(cwd,'more.txt'),'Cambio')
   assert.throws(()=>act('complete','review'))
