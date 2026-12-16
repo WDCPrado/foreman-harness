@@ -23,10 +23,12 @@ function restriccionesRecordatorio({cwd,trabajos}, mostrados) {
 }
 
 // Tabla de decisión del seguimiento: solo un PR mergeado o cerrado cambia el estado; lo demás queda igual.
+// Un merge cierra solo si el commit mergeado es el que se revisó.
 const esperadoSeguimiento = {MERGED:'Done',CLOSED:'Canceled',OPEN:'In Review',error:'In Review'}
 function restriccionesSeguimiento(casos, finales) {
-  return casos.flatMap(({work,pr,code}) => {
-    const esperado = code ? esperadoSeguimiento[pr] : 'In Review'
+  return casos.flatMap(({work,pr,code,commit = 'revisado'}) => {
+    const ajeno = pr === 'MERGED' && commit !== 'revisado'
+    const esperado = code && !ajeno ? esperadoSeguimiento[pr] : 'In Review'
     return finales[work] === esperado ? [] : [`${work}: ${finales[work]} en vez de ${esperado}`]
   })
 }
@@ -38,9 +40,9 @@ test('Modelo · recordatorio', () => {
 })
 
 test('Modelo · seguimiento', () => {
-  const casos = [{work:'M',pr:'MERGED',code:'C'},{work:'O',pr:'OPEN',code:'C'}]
-  if (!isDeepStrictEqual(restriccionesSeguimiento(casos,{M:'Done',O:'In Review'}),[])) throw new Error('El seguimiento a mano debe ser factible')
-  if (!isDeepStrictEqual(restriccionesSeguimiento(casos,{M:'Done',O:'Done'}),['O: Done en vez de In Review'])) throw new Error('Un PR abierto no cierra')
+  const casos = [{work:'M',pr:'MERGED',code:'C'},{work:'O',pr:'OPEN',code:'C'},{work:'X',pr:'MERGED',code:'C',commit:'otro'}]
+  if (!isDeepStrictEqual(restriccionesSeguimiento(casos,{M:'Done',O:'In Review',X:'In Review'}),[])) throw new Error('El seguimiento a mano debe ser factible')
+  if (!isDeepStrictEqual(restriccionesSeguimiento(casos,{M:'Done',O:'Done',X:'Done'}),['O: Done en vez de In Review','X: Done en vez de In Review'])) throw new Error('Un PR abierto no cierra')
 })
 
 const encargos = texto => texto.match(/LOGO-\d+/g) ?? []
@@ -97,34 +99,34 @@ test('fh sync cierra los PR mergeados o cerrados aunque el worktree ya no exista
   const {dir,home,run} = fixture(t)
   const casos = [
     {work:'DER-399',pr:'MERGED',code:'C'},{work:'DER-400',pr:'CLOSED',code:'F'},
-    {work:'DER-401',pr:'OPEN',code:'C'},{work:'DER-402',pr:'error',code:'F'},{work:'P-1',pr:'MERGED'},
+    {work:'DER-401',pr:'OPEN',code:'C'},{work:'DER-403',pr:'MERGED',code:'C',commit:'otro'},{work:'DER-402',pr:'error',code:'F'},{work:'P-1',pr:'MERGED'},
   ]
   const db = new DatabaseSync(join(home,'flow.sqlite'))
   db.exec('CREATE TABLE IF NOT EXISTS jobs(work TEXT PRIMARY KEY, data TEXT NOT NULL)')
   const github = {}
-  for (const {work,pr,code} of casos) {
+  for (const {work,pr,code,commit = 'revisado'} of casos) {
     const branch = 'feature/'+work.toLowerCase()
     if (pr !== 'error') github[branch] = {number:Number(work.split('-')[1]),state:pr,headRefName:branch,
-      baseRefName:'development',body:'Closes '+work,isCrossRepository:false}
+      baseRefName:'development',body:'Closes '+work,isCrossRepository:false,headRefOid:commit}
     const steps = code ? [{id:'review'},{id:'pr'}] : [{id:'brief'}]
     db.prepare('INSERT INTO jobs VALUES (?,?)').run(work,JSON.stringify({work,title:work,code,steps,index:code ? 1 : 0,
-      status:'In Review',revision:3,root:join(dir,'borrado'),repo:{cwd:join(dir,'borrado'),branch,base:'development',slug:'clinica/agenda'}}))
+      status:'In Review',revision:3,commit:'revisado',root:join(dir,'borrado'),repo:{cwd:join(dir,'borrado'),branch,base:'development',slug:'clinica/agenda'}}))
   }
   db.close()
   writeFileSync(join(dir,'github.json'),JSON.stringify(github))
   const resultado = JSON.parse(run(['sync'],{}))
   const finales = Object.fromEntries(JSON.parse(run(['query'],{})).map(j => [j.work,j.status]))
   assert.deepEqual(restriccionesSeguimiento(casos,finales),[])
-  assert.deepEqual(resultado.map(r => r.status ?? 'skipped'),['Done','Canceled','skipped'])
+  assert.deepEqual(resultado.map(r => r.status ?? 'skipped'),['Done','Canceled','skipped','skipped'])
   const evento = JSON.parse(run(['query'],{work:'DER-399'})).history.at(-1)
-  assert.deepEqual([evento.action,evento.result,evento.source,evento.proof.pr],['sync','ok','follow',{number:399,state:'MERGED'}])
-  assert.deepEqual(JSON.parse(run(['sync'],{})).map(r => r.status ?? 'skipped'),['skipped'],'Repetirlo no vuelve a cerrar')
+  assert.deepEqual([evento.action,evento.result,evento.source,evento.proof.pr],['sync','ok','follow',{number:399,state:'MERGED',commit:'revisado'}])
+  assert.deepEqual(JSON.parse(run(['sync'],{})).map(r => r.status ?? 'skipped'),['skipped','skipped'],'Repetirlo no vuelve a cerrar')
   // Un PR desde un fork o hacia otra base no cierra el trabajo.
   for (const cambio of [{isCrossRepository:true},{baseRefName:'main'},{body:'Sin referencia'}]) {
     github['feature/der-401'] = {...github['feature/der-401'],state:'MERGED',...cambio}
     writeFileSync(join(dir,'github.json'),JSON.stringify(github))
     run(['sync'],{})
     assert.equal(JSON.parse(run(['query'],{work:'DER-401'})).status,'In Review',JSON.stringify(cambio))
-    github['feature/der-401'] = {number:401,state:'OPEN',headRefName:'feature/der-401',baseRefName:'development',body:'Closes DER-401',isCrossRepository:false}
+    github['feature/der-401'] = {number:401,state:'OPEN',headRefName:'feature/der-401',baseRefName:'development',body:'Closes DER-401',isCrossRepository:false,headRefOid:'revisado'}
   }
 })

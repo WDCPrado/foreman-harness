@@ -134,6 +134,17 @@ test('Cambiar la prueba en verde se rechaza. La revisión compara el código, in
   assert.throws(()=>act('complete','review'))
   rmSync(join(cwd,'more.txt'))
   assert.equal(act('complete','review').step,'pr')
+  // Un gh falso: el PR se mergea con el commit que pasó revisión y fh sync lo cierra sin abrir el worktree.
+  const bin = join(cwd,'..','bin')
+  mkdirSync(bin)
+  writeFileSync(join(bin,'gh'),`#!${process.execPath}\nconsole.log(require('fs').readFileSync(${JSON.stringify(join(bin,'pr.json'))},'utf8'))`,{mode:0o755})
+  options.env.PATH = bin+':'+options.env.PATH
+  const pr = state => writeFileSync(join(bin,'pr.json'),JSON.stringify({number:7,state,isDraft:false,body:'Closes '+work,
+    baseRefName:'development',headRefName:'feature/st-1',headRefOid:git('rev-parse','HEAD').trim(),isCrossRepository:false,statusCheckRollup:[]}))
+  pr('OPEN')
+  assert.equal(act('sync','pr').status,'In Review')
+  pr('MERGED')
+  assert.deepEqual(run('sync').map(r => [r.work,r.status]),[[work,'Done']])
 })
 
 
