@@ -30,6 +30,8 @@ const help = {
   linear:'Prepara argumentos para save_issue. create con title, description, type y criteria. start con work y card de la tarjeta pendiente. Relee la tarjeta antes de execute',
   workflow:'list | add {name,steps}. Cada elemento es un id del perfil o una etapa con label, tools y extensions opcionales. Selecciona workflow al crear',
   skill:'create {name,description,steps} | link {name} | adopt {name}. improve lista las propuestas locales',
+  hook:'Para UserPromptSubmit de Claude o Codex (--codex). Lee el JSON del cliente por stdin y entrega los encargos abiertos de la carpeta',
+  sync:'Perfil software. Cierra los trabajos cuyo PR se mergeó o cerró, aunque ya no exista el worktree',
   brain:'check diagnostica índices y enlaces del brain local',
   remember:'{"note":"..."} agrega una nota al brain local. section y title son opcionales. Una memoria externa usa su propia herramienta'
 }
@@ -40,6 +42,21 @@ function input() {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw Error('Se esperaba un objeto JSON')
   return value
 }
+// Un hook nunca bloquea al cliente: ante cualquier error calla.
+function hook() {
+  try {
+    const {cwd} = JSON.parse(readFileSync(0,'utf8') || '{}')
+    const flow = engine(storage(false),loadProfile(storage(false)))
+    let jobs
+    try { jobs = flow.context(typeof cwd === 'string' ? cwd : process.cwd()) } finally { flow.close() }
+    const text = jobs.length
+      ? '[foreman] Encargos abiertos en esta carpeta. Registra cada avance con fh execute (skill foreman):\n' +
+        jobs.map(j => `- ${j.work} · ${j.title}: ${j.status}${j.step ? `, etapa ${j.step}` : ''}. Acciones: ${j.actions.join(', ')}`).join('\n')
+      : '[foreman] Sin encargo registrado en esta carpeta. Si este pedido es un trabajo, abre la skill foreman y regístralo con fh execute create.'
+    console.log(args.includes('--codex') ? JSON.stringify({hookSpecificOutput:{hookEventName:'UserPromptSubmit',additionalContext:text}}) : text)
+  } catch {}
+}
+
 async function main() {
   if (command === 'help' || command === '--help') return help
   const cli = fileURLToPath(import.meta.url)
@@ -85,11 +102,13 @@ async function main() {
     if (command === 'workflow' && args[0] === 'add') return flow.templates.add(input())
     if (command === 'execute') return flow.execute(input())
     if (command === 'improve') return improve(home,flow.history())
+    if (command === 'sync') return flow.follow()
     throw Error('Comando desconocido. Consulta fh help')
   } finally { flow.close() }
 }
 
-try {
+if (command === 'hook') hook()
+else try {
   const result = await main()
   console.log(JSON.stringify(result,null,2))
   if (result?.configured === false || result?.ok === false || result?.plan?.some(step=>step.status === 'failed')) process.exitCode = 1
