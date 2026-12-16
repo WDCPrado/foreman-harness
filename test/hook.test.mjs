@@ -104,10 +104,11 @@ test('fh sync cierra los PR mergeados o cerrados aunque el worktree ya no exista
   const github = {}
   for (const {work,pr,code} of casos) {
     const branch = 'feature/'+work.toLowerCase()
-    if (pr !== 'error') github[branch] = {number:Number(work.split('-')[1]),state:pr,headRefName:branch}
+    if (pr !== 'error') github[branch] = {number:Number(work.split('-')[1]),state:pr,headRefName:branch,
+      baseRefName:'development',body:'Closes '+work,isCrossRepository:false}
     const steps = code ? [{id:'review'},{id:'pr'}] : [{id:'brief'}]
     db.prepare('INSERT INTO jobs VALUES (?,?)').run(work,JSON.stringify({work,title:work,code,steps,index:code ? 1 : 0,
-      status:'In Review',revision:3,root:join(dir,'borrado'),repo:{cwd:join(dir,'borrado'),branch,slug:'clinica/agenda'}}))
+      status:'In Review',revision:3,root:join(dir,'borrado'),repo:{cwd:join(dir,'borrado'),branch,base:'development',slug:'clinica/agenda'}}))
   }
   db.close()
   writeFileSync(join(dir,'github.json'),JSON.stringify(github))
@@ -118,4 +119,12 @@ test('fh sync cierra los PR mergeados o cerrados aunque el worktree ya no exista
   const evento = JSON.parse(run(['query'],{work:'DER-399'})).history.at(-1)
   assert.deepEqual([evento.action,evento.result,evento.source,evento.proof.pr],['sync','ok','follow',{number:399,state:'MERGED'}])
   assert.deepEqual(JSON.parse(run(['sync'],{})).map(r => r.status ?? 'skipped'),['skipped'],'Repetirlo no vuelve a cerrar')
+  // Un PR desde un fork o hacia otra base no cierra el trabajo.
+  for (const cambio of [{isCrossRepository:true},{baseRefName:'main'},{body:'Sin referencia'}]) {
+    github['feature/der-401'] = {...github['feature/der-401'],state:'MERGED',...cambio}
+    writeFileSync(join(dir,'github.json'),JSON.stringify(github))
+    run(['sync'],{})
+    assert.equal(JSON.parse(run(['query'],{work:'DER-401'})).status,'In Review',JSON.stringify(cambio))
+    github['feature/der-401'] = {number:401,state:'OPEN',headRefName:'feature/der-401',baseRefName:'development',body:'Closes DER-401',isCrossRepository:false}
+  }
 })
