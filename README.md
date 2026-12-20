@@ -4,6 +4,60 @@ Foreman es un ejecutable en Rust que selecciona uno o varios dominios de trabajo
 
 Foreman está probado en Linux. [Buscamos contribuciones para Windows y macOS](#contribuir-al-soporte-de-windows-y-macos).
 
+## Qué pasa por Foreman
+
+Puedes usar ChatGPT, Codex, Claude u otro cliente por su cuenta. Cuando el cliente invoca `fh` en la máquina de Foreman, el motor aplica sus reglas a esa operación. Un hook puede recordar el trabajo en curso. La selección del modelo y el resto de llamadas del cliente siguen bajo el control de ese cliente.
+
+```text
+Persona
+  ├── Cliente directo ───────────► Modelo y herramientas del cliente
+  └── Terminal o cliente que llama a fh en la máquina local
+        │
+        ▼
+      Foreman · motor en Rust
+        ├── Clasificación → uno o varios dominios → guías a pedido
+        ├── Estado y permisos → autorización o rechazo → historial local
+        ├── Memoria del dominio → propuesta → aprobación
+        └── Herramienta autorizada → NVIDIA OpenShell → resultado comprobado
+                 ↓
+      Evaluación semanal → casos que requieren revisión → nueva prueba
+```
+
+| Dónde empiezas | Qué sucede |
+| --- | --- |
+| Terminal local | `fh` consulta el estado y `fh help` lista los comandos. |
+| Codex o Claude Code en la máquina | Los hooks y la skill de entrada orientan al cliente. El motor registra las operaciones que le pide el cliente. |
+| Linear | Un agente con ejecución en esta máquina puede llamar a `fh`. Conectar una cuenta de Linear a un cliente no redirige todas sus acciones al motor. |
+| Chat web, otro equipo o Railway | No adquieren acceso a la memoria local. Haría falta un canal autenticado hacia esta máquina. La instalación no abre una API pública. |
+
+### Desde la terminal del PC
+
+Abre una terminal con el mismo usuario y el mismo directorio de datos. Puedes consultar cualquier trabajo por ID, incluso si empezó en Linear.
+
+```sh
+fh                     # Lista los encargos locales
+fh help                # Muestra los comandos disponibles
+fh doctor              # Comprueba la instalación
+fh route '{"prompt":"Revisar el presupuesto de la clínica"}'
+fh query '{"work":"P-2"}'
+fh context '{"work":"P-2"}'
+```
+
+Sustituye `P-2` por un ID de la lista. Para que los recordatorios y las comprobaciones de archivos usen el proyecto correcto, trabaja desde su carpeta. Si prefieres conversar en la terminal, inicia `codex` o `claude` y pide «Usa Foreman, consulta P-2 y retoma el paso actual». Comparte el ID, no hace falta copiar las notas. El comando `fh` sin argumentos abre la entrevista inicial si falta el perfil y lista los encargos cuando ya existe. No inicia un chat de modelo propio.
+
+### Desde el teléfono con Linear
+
+1. Conecta la máquina de Foreman a tu espacio de Linear y deja disponible un agente local. Comprueba en esa máquina que `fh doctor` funcione.
+2. En la app móvil retoma un chat de programación local o abre **Workbench → New chat → Code → Local**. Elige esa máquina, el repositorio y Codex o Claude Code.
+3. Puedes pedir «Usa Foreman para revisar este encargo. Dime los dominios y la etapa que devuelve `fh query`». El agente de la máquina ejecuta el comando y te responde en Linear. Evita pedir que pegue la memoria completa.
+4. Si la máquina se suspende, el trabajo se pausa. Seleccionar **Cloud** usa otro entorno. Una confirmación configurada para la terminal local puede quedar pendiente hasta que tengas acceso a esa terminal.
+
+La [guía oficial de Linear Workbench](https://linear.app/docs/workbench) explica cómo conectar un dispositivo y continuar la sesión desde el teléfono. El teléfono se comunica con Linear. No necesitas exponer el puerto de OpenShell, instalar un servidor web propio ni desplegar el cerebro en Railway.
+
+**Límite actual del metaharness.** Foreman coordina trabajos y comprueba acciones concretas. Todavía no lanza ni aísla automáticamente sesiones completas de modelos, elige subagentes o convierte cualquier CLI en un adaptador. La máquina conserva el estado común incluso al cambiar de cliente. Cualquier información que un cliente lea y envíe a su proveedor queda sujeta a la configuración de ese cliente.
+
+Consulta la [guía de NVIDIA OpenShell](docs/openshell.md) para instalar el aislamiento opcional, verificar el gateway local y probar una herramienta permitida y una denegada.
+
 ## Instalación
 
 Copia este prompt en Codex o Claude Code con acceso a tu terminal.
@@ -95,6 +149,7 @@ Las [plantillas](domains) son públicas. Cada copia privada vive en `domains/<id
 | --- | --- |
 | `domain.json` | Nombre, palabras o frases clave y etapas opcionales. |
 | `GUIDE.md` | Guía que el cliente carga al pedir contexto del encargo. |
+| `policy.json` | Lectores, proponentes, escritores y herramientas autorizadas. |
 | `brain/MEMORY.md` | Índice reservado al dominio. Se crea aparte de la memoria general. |
 
 Repetir `domain init` solo repone archivos ausentes. Las ediciones locales se conservan al recompilar. Para un oficio nuevo acuerda primero la guía y las señales con el asistente. Este comando crea una carpeta privada, sin editar el motor. Añade `--plan` para simular.
@@ -162,7 +217,7 @@ fh brain check
 
 Con `section` o `title`, Foreman crea una nota fechada y la enlaza desde la sección. Con solo `note` agrega una línea al índice principal. `fh brain check` detecta índices ausentes, enlaces rotos y notas sin enlazar. Una nota suelta genera un aviso en `doctor` y se conserva al reinstalar.
 
-Si seleccionas un brain externo con `brainPath`, su índice queda conectado para lectura y sigue utilizando su propio mecanismo de guardado. En ese caso `fh brain check` verifica solo la presencia de `MEMORY.md`. Ningún comando del núcleo publica memoria.
+Si seleccionas otra carpeta de memoria local con `brainPath`, su índice queda conectado para lectura y sigue utilizando su propio mecanismo de guardado. En ese caso `fh brain check` verifica solo la presencia de `MEMORY.md`. Ningún comando del núcleo publica memoria.
 
 ```sh
 fh skill create '{"name":"revisar-cartel","description":"Revisar artes finales antes de imprimir un cartel.","steps":["Compara el tamaño con la orden.","Verifica el sangrado y las fuentes."]}'
@@ -171,6 +226,74 @@ fh improve
 ```
 
 Una misma acción bloqueada o fallida en la misma etapa de dos trabajos distintos genera una propuesta local. En la siguiente consulta del paso aparece una pauta preventiva. La siguiente ejecución registra la sugerencia disponible y el resultado. Las propuestas usan instrucciones predefinidas, sin copiar los errores. Lee el archivo indicado por `fh improve` antes de usar `fh skill adopt` con su `name`. El enlace a los clientes se pide por separado con `fh skill link`. Las skills existentes se conservan.
+
+### Memoria y permisos por dominio
+
+Cada dominio tiene una carpeta propia. Pueden participar varios clientes en el mismo dominio y varios dominios en un encargo. Las guías se leen al pedir `fh context`. La memoria requiere otra solicitud explícita para cada dominio asignado al trabajo en curso.
+
+```text
+<directorio privado>/
+├── profile.json
+├── flow.sqlite
+├── brain/                    memoria general, o carpeta local separada por brainPath
+├── domains/<id>/
+│   ├── domain.json           clasificación y etapas
+│   ├── GUIDE.md              instrucciones a pedido
+│   ├── policy.json           permisos de memoria y herramientas
+│   ├── proposals/            propuestas locales, al recibir la primera
+│   └── brain/MEMORY.md       conocimiento confirmado de ese dominio
+├── skills/                   skills instaladas por el motor
+├── skill-drafts/             propuestas que requieren revisión
+└── evaluation.json           último informe semanal
+```
+
+Ejemplo de política privada para permitir lectura y propuestas de los dos clientes y pedir confirmación adicional al aprobar desde la terminal.
+
+```json
+{
+  "memory": {
+    "readers": ["cli", "codex", "claude"],
+    "proposers": ["cli", "codex", "claude"],
+    "writers": ["cli"],
+    "confirmCli": true
+  },
+  "tools": []
+}
+```
+
+Las plantillas instalan esas listas sin el campo opcional `confirmCli`. Con `true`, la terminal muestra la propuesta y pide escribir un código breve antes de añadirla. Sin ese campo, el permiso de escritura permite automatizar la aprobación. La categoría del cliente se deduce de `CODEX_THREAD_ID`, `CLAUDE_CODE_SESSION_ID` o `CLAUDECODE`. Sin esas variables la categoría es `cli`. Esta clasificación es operativa y no autentica a una persona. Un proceso con los mismos permisos del usuario puede actuar fuera del CLI. No concedas acceso directo a las carpetas privadas a ejecutores que no controles.
+
+Con el trabajo `P-2` del ejemplo anterior, prueba una propuesta de Finanzas y revisa su contenido antes de aprobar.
+
+```sh
+printf '%s\n' '{"work":"P-2","domain":"finance","note":"Registrar la moneda junto a cada importe."}' | fh memory propose
+fh memory read '{"work":"P-2","domain":"finance"}'
+fh memory approve '{"work":"P-2","domain":"finance","id":"REEMPLAZA_CON_EL_ID_DEVUELTO"}'
+fh memory read '{"work":"P-2","domain":"finance"}'
+```
+
+La propuesta permanece en el directorio privado. Aprobar dos veces no duplica el contenido. Una política ausente o inválida bloquea el acceso. Tras actualizar, repite `fh domain init` para cada dominio antiguo. También repara dominios personalizados que conservan su manifiesto y su guía. El diagnóstico marca las políticas dañadas para que puedas revisarlas. Las notas y el perfil se guardan solo en esta máquina. Planifica un respaldo privado si perder el disco es un riesgo.
+
+### Cómo saber si una mejora funciona
+
+`fh eval` agrupa los últimos siete días por dominio, acción y etapa. Compara con los siete días anteriores. Los encargos sin dominio se agrupan en `_general`. Para cada grupo, `firstPassRate` es la cantidad de trabajos cuyo primer intento salió bien dividida por la cantidad de trabajos con intentos en la ventana. Tres reintentos de un trabajo cuentan como un trabajo. Dos trabajos distintos con fallos o bloqueos sugieren revisión.
+
+- **Flujo y skills.** El informe compara primeros intentos con y sin una sugerencia registrada, revisa la estructura de las skills locales y señala regresiones. La diferencia es observacional. Puede cambiar porque variaron las tareas. Un archivo válido no demuestra que la instrucción mejore resultados.
+- **Hooks y herramientas.** Se prueba el formato del recordatorio de Codex y de Claude con un encargo ficticio. Eso no verifica que el cliente haya instalado el hook. Las herramientas registradas y autorizadas ejecutan casos de prueba aislados. Una política defectuosa se informa sin detener las demás.
+- **Decisión.** Reproduce el fallo con un caso pequeño. Si el resultado esperado es exacto, usa una herramienta o una validación. Si se repite un procedimiento que requiere criterio, prueba una skill. Un hook sirve cuando la comprobación depende de un evento del cliente. Prueba el cambio con el mismo caso y con otro que antes funcionaba. Si falla, conserva la versión anterior y ajusta el borrador. Retira una pieza solo tras comprobar que no empeora los casos que cubría.
+
+`fh eval --weekly` reemplaza el informe local de forma atómica, con permisos 0600. No modifica permisos ni publica, adopta o elimina skills. El historial de trabajo puede contener las evidencias que declaraste. Las operaciones de memoria y de herramientas registran metadatos sin copiar sus entradas al evento. Los informes agregados omiten notas, identificadores de encargo, argumentos y errores libres.
+
+Para habilitar el diagnóstico en Linux con systemd de usuario y la ubicación predeterminada de `fh`, ejecuta desde el repositorio lo siguiente. Si usas un `FH_HOME` personalizado, configura esa variable también en la unidad de usuario.
+
+```sh
+mkdir -p ~/.config/systemd/user
+install -m 600 systemd/fh-eval.service systemd/fh-eval.timer ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now fh-eval.timer
+systemctl --user start fh-eval.service
+systemctl --user list-timers fh-eval.timer
+```
 
 ## Contribuir al soporte de Windows y macOS
 

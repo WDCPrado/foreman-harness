@@ -1,0 +1,9 @@
+[Unit]
+Description=Evaluar Foreman una vez a la semana
+
+[Timer]
+OnCalendar=weekly
+Persistent=true
+
+[Install]
+WantedBy=timers.target

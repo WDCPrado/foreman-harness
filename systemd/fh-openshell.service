@@ -1,0 +1,18 @@
+[Unit]
+Description=OpenShell local para Foreman
+After=default.target
+
+[Service]
+Environment=PATH=%h/.local/libexec/foreman-openshell:/usr/bin:/bin
+Environment=OPENSHELL_LOCAL_TLS_DIR=%h/.local/state/openshell/tls
+Environment=OPENSHELL_COMPUTE_DRIVER=docker
+ExecStartPre=%h/.local/libexec/foreman-openshell/openshell-gateway config preflight
+ExecStartPre=%h/.local/libexec/foreman-openshell/openshell-gateway generate-certs --output-dir %h/.local/state/openshell/tls --server-san host.openshell.internal
+ExecStart=%h/.local/libexec/foreman-openshell/openshell-gateway --bind-address 127.0.0.1 --port 17670 --enable-mtls-auth true
+Restart=on-failure
+RestartSec=10s
+PrivateTmp=true
+UMask=0077
+
+[Install]
+WantedBy=default.target

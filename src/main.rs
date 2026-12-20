@@ -1,5 +1,7 @@
 mod brain;
+mod domain_memory;
 mod domains;
+mod evaluation;
 mod flow;
 #[cfg(test)]
 mod memory_tests;
@@ -7,6 +9,7 @@ mod obsidian;
 mod private;
 mod profile;
 mod safe;
+mod sandbox;
 mod setup;
 mod skills;
 mod software;
@@ -100,9 +103,15 @@ fn run(cmd: &str, mut args: Vec<String>) -> Result<Value> {
         return setup::doctor(&home);
     }
     let profile = private::load_profile(&home)?;
+    if cmd == "run" || (cmd == "memory" && args.iter().any(|s| s == "propose")) {
+        ensure!(
+            !args.iter().any(|s| s.trim_start().starts_with('{')),
+            "Envía el contenido privado por la entrada estándar"
+        );
+    }
     let data = match cmd {
         "profile" => return Ok(profile),
-        "sync" | "improve" | "brain" | "" => json!({}),
+        "eval" | "sync" | "improve" | "brain" | "" => json!({}),
         "domain" | "workflow" if args.first().is_some_and(|a| a == "list") => json!({}),
         _ => input(&mut args)?,
     };
@@ -152,7 +161,8 @@ fn run(cmd: &str, mut args: Vec<String>) -> Result<Value> {
             }
         }
         "linear" => software::linear_plan(&flow::project()?, &data),
-        "query" | "execute" | "workflow" | "improve" | "sync" | "context" | "" => flow::command(
+        "memory" | "run" | "eval" | "query" | "execute" | "workflow" | "improve" | "sync"
+        | "context" | "" => flow::command(
             &home,
             &profile,
             if cmd.is_empty() { "query" } else { cmd },
@@ -180,11 +190,15 @@ fn hook(args: &[String]) -> Result<String> {
     let here = env::current_dir()?;
     let cwd = data["cwd"].as_str().map_or(here.as_path(), Path::new);
     let jobs = flow::open_jobs(&home, cwd)?;
+    render_hook(args, &home, &data, &jobs)
+}
+
+fn render_hook(args: &[String], home: &Path, data: &Value, jobs: &[Value]) -> Result<String> {
     let mut text = String::from("[foreman] ");
     if jobs.is_empty() {
         text.push_str("Sin encargo registrado en esta carpeta. Si este pedido es un trabajo, abre la skill foreman y regístralo con fh execute create.");
         if let Some(prompt) = data["prompt"].as_str() {
-            match domains::plan(&home,prompt,None,"profile"){
+            match domains::plan(home,prompt,None,"profile"){
                 Ok(plan) if plan["domains"].as_array().is_some_and(|d|!d.is_empty())=>text.push_str(&format!(
                     " Dominios sugeridos para create: \"domains\":{}. Consulta fh context con el ID al empezar.",plan["domains"])),
                 Err(_)=>text.push_str(" Revisa los dominios con fh doctor."),

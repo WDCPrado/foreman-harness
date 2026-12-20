@@ -25,5 +25,8 @@
   "hook": "Para UserPromptSubmit de Claude o Codex (--codex). Lee el JSON del cliente por stdin y entrega los encargos abiertos de la carpeta",
   "sync": "Perfil software. Cierra los trabajos cuyo PR se mergeó o cerró, aunque ya no exista el worktree",
   "brain": "check diagnostica índices y enlaces del brain local",
-  "remember": "{\"note\":\"...\"} agrega una nota al brain local. section y title son opcionales. Una memoria externa usa su propia herramienta"
+  "remember": "{\"note\":\"...\"} agrega una nota al brain local. section y title son opcionales. Una memoria externa usa su propia herramienta",
+  "memory": "read {work,domain} | propose por stdin {work,domain,note} | approve {work,domain,id}. Requiere dominio asignado y trabajo en curso",
+  "run": "JSON por stdin {work,domain,tool,input}. count-bytes recibe input.text y requiere autorización y OpenShell local",
+  "eval": "Evalúa los últimos siete días y los contrasta con la semana anterior. --weekly guarda evaluation.json en el directorio privado"
 }

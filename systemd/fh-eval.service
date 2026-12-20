@@ -1,0 +1,8 @@
+[Unit]
+Description=Evaluación semanal local de Foreman
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=%h/.local/bin/fh eval --weekly
+StandardOutput=null

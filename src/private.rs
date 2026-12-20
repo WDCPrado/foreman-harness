@@ -57,8 +57,8 @@ pub fn storage(create: bool) -> Result<PathBuf> {
         safe::file_exists(&root.join(name))?;
     }
     ensure!(
-        !brain.join(".git").exists(),
-        "Usa brainPath para conectar un brain Git externo"
+        !brain.join(".git").try_exists()? && !brain.join(".git").is_symlink(),
+        "Usa una carpeta independiente para la memoria local"
     );
     Ok(root)
 }
@@ -77,6 +77,16 @@ pub fn vault(home: &Path, profile: &Value) -> Result<PathBuf> {
             !home.starts_with(&dir) && !dir.starts_with(home),
             "La memoria externa y el perfil necesitan carpetas independientes"
         );
+        for ancestor in dir.ancestors() {
+            let marker = ancestor.join(".git");
+            ensure!(
+                !marker.is_symlink()
+                    && !marker.is_file()
+                    && !marker.join("HEAD").try_exists()?
+                    && (ancestor != dir || !marker.try_exists()?),
+                "La memoria necesita una carpeta local fuera de repositorios"
+            );
+        }
         dir
     } else {
         home.join("brain")

@@ -1,10 +1,12 @@
 use crate::{profile, safe};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
+use std::os::unix::fs::MetadataExt;
 use std::{collections::BTreeSet, fs, path::Path};
 use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 
-const FILES: [&str; 3] = ["GUIDE.md", "brain/MEMORY.md", "domain.json"];
+const FILES: [&str; 4] = ["GUIDE.md", "brain/MEMORY.md", "domain.json", "policy.json"];
+const DEFAULT_POLICY: &str = "{\"memory\":{\"readers\":[\"cli\",\"codex\",\"claude\"],\"proposers\":[\"cli\",\"codex\",\"claude\"],\"writers\":[\"cli\"]},\"tools\":[]}\n";
 const LIMIT: u64 = 64 * 1024;
 macro_rules! template {
     ($id:literal) => {
@@ -87,6 +89,87 @@ fn private_folder(path: &Path) -> Result<()> {
     Ok(())
 }
 
+// Compartido con memoria: ninguna ruta privada atraviesa enlaces ni Git.
+pub(crate) fn memory_folder(home: &Path, id: &str) -> Result<std::path::PathBuf> {
+    identifier(id)?;
+    safe::dir(home, false)?;
+    for ancestor in home.ancestors() {
+        let git = ancestor.join(".git");
+        ensure!(
+            !git.is_symlink() && !git.is_file() && !git.join("HEAD").try_exists()?,
+            "La memoria del dominio debe quedar fuera de Git"
+        );
+    }
+    let root = home.join("domains");
+    private_folder(&root)?;
+    let folder = root.join(id);
+    for path in [home, root.as_path(), folder.as_path()] {
+        memory_dir(path)?;
+    }
+    ensure!(
+        home.metadata()?.mode() & 0o077 == 0,
+        "La raíz de datos requiere permisos privados"
+    );
+    Ok(folder)
+}
+
+pub(crate) fn memory_dir(path: &Path) -> Result<()> {
+    private_folder(path)?;
+    let meta = path.metadata()?;
+    ensure!(
+        meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o022 == 0,
+        "La carpeta de memoria requiere propietario actual y escritura privada"
+    );
+    Ok(())
+}
+
+/// Política independiente del manifiesto; conserva extensiones futuras.
+pub fn policy(home: &Path, id: &str) -> Result<Value> {
+    let folder = memory_folder(home, id)?;
+    let path = folder.join("policy.json");
+    ensure!(safe::file_exists(&path)?, "Falta policy.json del dominio");
+    let meta = path.symlink_metadata()?;
+    ensure!(
+        meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o077 == 0,
+        "La política requiere propietario actual y permisos privados"
+    );
+    let raw = text(&path)?;
+    let policy: Value = serde_json::from_str(&raw).context("Política de dominio inválida")?;
+    ensure!(policy.is_object(), "Política de dominio inválida");
+    // Una configuración parcialmente malformada tampoco concede permisos.
+    let memory = policy["memory"]
+        .as_object()
+        .context("Falta la política de memoria")?;
+    for key in ["readers", "proposers", "writers"] {
+        let list = memory
+            .get(key)
+            .and_then(Value::as_array)
+            .context("Falta una lista de permisos de memoria")?;
+        let mut seen = BTreeSet::new();
+        ensure!(
+            list.iter().all(|v| v
+                .as_str()
+                .is_some_and(|s| matches!(s, "cli" | "codex" | "claude") && seen.insert(s))),
+            "Lista de permisos de memoria inválida"
+        );
+    }
+    if let Some(flag) = memory.get("confirmCli") {
+        ensure!(flag.is_boolean(), "confirmCli debe ser booleano");
+    }
+    let tools = policy["tools"].as_array().context("Falta la lista tools")?;
+    let mut seen = BTreeSet::new();
+    ensure!(
+        tools
+            .iter()
+            .all(|tool| tool.as_str().is_some_and(|s| !s.trim().is_empty()
+                && s.len() <= 128
+                && !s.chars().any(char::is_control)
+                && seen.insert(s))),
+        "Lista tools inválida o repetida"
+    );
+    Ok(policy)
+}
+
 fn spec(folder: &Path, id: &str) -> Result<Value> {
     private_folder(folder.parent().context("Carpeta de dominios inválida")?)?;
     private_folder(folder)?;
@@ -98,7 +181,7 @@ fn spec(folder: &Path, id: &str) -> Result<Value> {
     )
 }
 
-fn installed(home: &Path) -> Result<Vec<String>> {
+pub(crate) fn installed(home: &Path) -> Result<Vec<String>> {
     let root = home.join("domains");
     if !root.is_symlink() && !root.try_exists()? {
         return Ok(Vec::new());
@@ -148,6 +231,7 @@ pub fn check(home: &Path) -> Result<Value> {
             missing.join(", ")
         );
         spec(&folder, id)?;
+        policy(home, id)?;
         text(&folder.join("GUIDE.md"))?;
     }
     Ok(json!({"installed":ids}))
@@ -171,6 +255,7 @@ pub fn command(home: &Path, args: &[String], input: &Value) -> Result<Value> {
         private_folder(&root)?;
     }
     let folder = root.join(id);
+    let local_guide;
     let (data, guide) = match (sub, TEMPLATES.iter().find(|t| t.0 == id)) {
         ("init", Some((_, raw, guide))) => (serde_json::from_str(raw)?, *guide),
         ("create", None) => {
@@ -179,6 +264,11 @@ pub fn command(home: &Path, args: &[String], input: &Value) -> Result<Value> {
                 "Ya existe esa carpeta de dominio"
             );
             (input.clone(), input["guide"].as_str().unwrap_or(""))
+        }
+        ("init", None) if folder.try_exists()? => {
+            let data = spec(&folder, id)?;
+            local_guide = text(&folder.join("GUIDE.md"))?;
+            (data, local_guide.as_str())
         }
         ("init", None) => bail!("No existe esa plantilla de dominio"),
         _ => bail!("Ya existe una plantilla. Usa fh domain init"),
@@ -212,7 +302,10 @@ pub fn command(home: &Path, args: &[String], input: &Value) -> Result<Value> {
             "# {}\n\n## Conocimiento confirmado\n\n## Fuentes\n",
             spec_data["title"].as_str().unwrap()
         );
-        for (name, content) in FILES.into_iter().zip([guide, &memory, &descriptor]) {
+        for (name, content) in FILES
+            .into_iter()
+            .zip([guide, &memory, &descriptor, DEFAULT_POLICY])
+        {
             if files.contains(&name) {
                 safe::write_once(&dest.join(name), content)?;
             }

@@ -478,7 +478,7 @@ fn execute(home: &Path, db: &mut Connection, profile: &Value, input: &Value) -> 
         .unwrap_or(json!("entry"));
     let codex = std::env::var("CODEX_THREAD_ID").ok();
     let claude = std::env::var("CLAUDE_CODE_SESSION_ID").ok();
-    let mut event = json!({"work":work,"action":action,"date":crate::safe::now(),"client":if codex.is_some() { "codex" } else if claude.is_some() { "claude" } else { "cli" },"proof":{},"step":step});
+    let mut event = json!({"work":work,"action":action,"date":crate::safe::now(),"client":actor(),"proof":{},"step":step});
     if let Some(session) = codex.or(claude) {
         event["session"] = json!(session);
     }
@@ -582,6 +582,123 @@ pub fn open_jobs(home: &Path, cwd: &Path) -> Result<Vec<Value>> {
         .map(state)
         .collect())
 }
+fn actor() -> &'static str {
+    if std::env::var_os("CODEX_THREAD_ID").is_some() {
+        "codex"
+    } else if std::env::var_os("CLAUDE_CODE_SESSION_ID").is_some()
+        || std::env::var_os("CLAUDECODE").is_some()
+    {
+        "claude"
+    } else {
+        "cli"
+    }
+}
+
+fn managed(
+    home: &Path,
+    db: &Connection,
+    cmd: &str,
+    args: &[String],
+    input: &Value,
+) -> Result<Value> {
+    let started = Instant::now();
+    // Si la política pide confirmación, se liberan ambos bloqueos antes de
+    // esperar. La segunda pasada relee el trabajo y valida de nuevo el id.
+    let mut approval = None;
+    loop {
+        let work = text(input, "work");
+        // El recuento solo recibe texto y no escribe en el trabajo. La decisión usa
+        // el estado al invocarlo y no retiene SQLite mientras responde el gateway.
+        let tx = if cmd == "memory" {
+            Some(rusqlite::Transaction::new_unchecked(
+                db,
+                TransactionBehavior::Immediate,
+            )?)
+        } else {
+            None
+        };
+        let connection = tx.as_deref().unwrap_or(db);
+        let job = get(connection, work)?.ok_or_else(|| anyhow::anyhow!("No existe ese trabajo"))?;
+        let (action, result) = match (cmd, args) {
+            ("memory", [sub]) if matches!(sub.as_str(), "propose" | "read" | "approve") => (
+                format!("memory_{sub}"),
+                crate::domain_memory::apply(home, &job, sub, input, actor(), approval),
+            ),
+            ("run", []) => (
+                crate::sandbox::action(input).to_string(),
+                crate::sandbox::run(home, &job, input),
+            ),
+            _ => (
+                cmd.to_string(),
+                Err(anyhow::anyhow!("Argumentos inválidos para {cmd}")),
+            ),
+        };
+        if let Err(e) = &result {
+            if let Some(request) = e.downcast_ref::<crate::domain_memory::Confirmation>() {
+                drop(tx);
+                approval = Some(request.ask().is_ok());
+                continue;
+            }
+        }
+        // La auditoría solo acepta nombres del catálogo y del trabajo. Nunca se
+        // guarda texto de propuestas, parámetros, resultados ni errores del ejecutor.
+        let domain = job["domains"]
+            .as_array()
+            .and_then(|ds| ds.iter().find(|d| **d == input["domain"]));
+        let event = json!({"work":work,"action":action,"domain":domain,"date":crate::safe::now(),
+        "step":current(&job).map(|v|text(v,"id")).unwrap_or("inactive"),
+        "client":actor(),"durationMs":started.elapsed().as_millis(),
+        "result":if result.is_ok() {"ok"} else {"blocked"}});
+        connection.execute(
+            "INSERT INTO events(work,data) VALUES (?,?)",
+            params![work, event.to_string()],
+        )?;
+        if let Some(tx) = tx {
+            tx.commit()?;
+        }
+        return result;
+    }
+}
+
+fn evaluate(home: &Path, db: &Connection, args: &[String]) -> Result<Value> {
+    require(
+        args.is_empty() || args == ["--weekly"],
+        "Usa fh eval o fh eval --weekly",
+    )?;
+    let tools = crate::sandbox::checks(home)?;
+    let mut report = crate::evaluation::report(home, &history(db, None)?, &tools)?;
+    let example = json!({"work":"FH-CHECK","title":"Prueba","status":"In Progress","step":"check","actions":["complete"]});
+    let mut hooks = Vec::new();
+    for (client, args) in [("codex", vec!["--codex".into()]), ("claude", vec![])] {
+        let rendered = crate::render_hook(&args, home, &json!({}), std::slice::from_ref(&example))?;
+        let message = if client == "codex" {
+            serde_json::from_str::<Value>(&rendered)?["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        } else {
+            rendered
+        };
+        let ok = message.contains("FH-CHECK") && message.contains("complete");
+        hooks.push(json!({"client":client,"ok":ok}));
+        if !ok {
+            report["recommendation"] = json!("review");
+        }
+    }
+    report["hooks"] = json!(hooks);
+    if !args.is_empty() {
+        use std::io::Write;
+        let file = home.join("evaluation.json");
+        crate::safe::file_exists(&file)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(home)?;
+        serde_json::to_writer_pretty(&mut tmp, &report)?;
+        writeln!(tmp)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(file)?;
+    }
+    Ok(report)
+}
+
 pub fn command(
     home: &Path,
     profile: &Value,
@@ -617,6 +734,8 @@ pub fn command(
             view["advice"] = json!(advice);
             Ok(view)
         }
+        "memory" | "run" => managed(home, &db, cmd, args, input),
+        "eval" => evaluate(home, &db, args),
         "execute" => execute(home, &mut db, profile, input),
         "context" => {
             require(!text(input, "work").is_empty(), "Indica el ID del trabajo")?;
