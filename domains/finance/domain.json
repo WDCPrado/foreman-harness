@@ -1,0 +1,10 @@
+{
+  "id": "finance",
+  "title": "Finanzas",
+  "keywords": ["finanzas", "presupuesto", "presupuestos", "gastos", "ingresos", "contabilidad", "flujo de caja", "conciliación", "inversión", "inversiones"],
+  "steps": [
+    { "id": "gather", "label": "Reunir cifras y supuestos" },
+    { "id": "analyze", "label": "Calcular y comparar escenarios" },
+    { "id": "reconcile", "label": "Conciliar y presentar resultados" }
+  ]
+}

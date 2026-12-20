@@ -1,0 +1,218 @@
+mod brain;
+mod domains;
+mod flow;
+#[cfg(test)]
+mod memory_tests;
+mod obsidian;
+mod private;
+mod profile;
+mod safe;
+mod setup;
+mod skills;
+mod software;
+mod workflows;
+
+use anyhow::{bail, ensure, Context, Result};
+use serde_json::{json, Value};
+use std::{
+    env,
+    io::{self, IsTerminal, Read},
+    path::Path,
+    process::ExitCode,
+};
+
+fn input(args: &mut Vec<String>) -> Result<Value> {
+    let mut raw = String::new();
+    if let Some(i) = args.iter().position(|a| a.trim_start().starts_with('{')) {
+        raw = args.remove(i);
+    } else if !io::stdin().is_terminal() {
+        io::stdin().read_to_string(&mut raw)?;
+    }
+    if raw.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    let data: Value = serde_json::from_str(&raw).context("Se esperaba un objeto JSON")?;
+    ensure!(data.is_object(), "Se esperaba un objeto JSON");
+    Ok(data)
+}
+
+fn main() -> ExitCode {
+    // SAFETY: se establece una sola vez al iniciar el proceso, antes de crear archivos.
+    unsafe {
+        libc::umask(0o077);
+    }
+    let mut args = env::args().skip(1).collect::<Vec<_>>();
+    let cmd = if args.is_empty() {
+        String::new()
+    } else {
+        args.remove(0)
+    };
+    if cmd == "hook" {
+        // Un fallo del recordatorio nunca bloquea al cliente.
+        if let Ok(text) = hook(&args) {
+            println!("{text}");
+        }
+        return ExitCode::SUCCESS;
+    }
+    match run(&cmd, args) {
+        Ok(data) => {
+            println!("{data:#}");
+            let failed = data["configured"] == false
+                || data["ok"] == false
+                || data["plan"]
+                    .as_array()
+                    .is_some_and(|steps| steps.iter().any(|s| s["status"] == "failed"));
+            if failed {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Err(e) => {
+            let message = e.to_string();
+            let error = serde_json::from_str::<Value>(&message)
+                .ok()
+                .filter(|v| v["error"].is_string())
+                .unwrap_or_else(|| json!({"error":message}));
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cmd: &str, mut args: Vec<String>) -> Result<Value> {
+    match cmd {
+        "help" | "--help" => return Ok(serde_json::from_str(include_str!("help.json"))?),
+        "install" => return private::install(true),
+        "--version" => return Ok(json!({"version":env!("CARGO_PKG_VERSION"),"engine":"rust"})),
+        _ => {}
+    }
+    let home = private::storage(false)?;
+    if cmd == "setup" || (cmd.is_empty() && !home.join("profile.json").exists()) {
+        let data = if args.iter().any(|arg| arg == "--json" || arg == "--next") {
+            input(&mut args)?
+        } else {
+            Value::Null
+        };
+        return setup::run(&home, &args, &data);
+    }
+    if cmd == "doctor" {
+        return setup::doctor(&home);
+    }
+    let profile = private::load_profile(&home)?;
+    let data = match cmd {
+        "profile" => return Ok(profile),
+        "sync" | "improve" | "brain" | "" => json!({}),
+        "domain" | "workflow" if args.first().is_some_and(|a| a == "list") => json!({}),
+        _ => input(&mut args)?,
+    };
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    match cmd {
+        "domain" => domains::command(&home, &args, &data),
+        "route" => {
+            let prompt = data
+                .get("prompt")
+                .map_or(Some(""), Value::as_str)
+                .context("El pedido debe ser texto")?;
+            let plan = domains::plan(&home, prompt, data.get("domains"), "profile")?;
+            Ok(json!({"domains":plan["domains"]}))
+        }
+        "remember" | "brain" => {
+            ensure!(cmd == "remember" || sub == "check", "Usa brain check");
+            let mut info = private::memory(&home, &profile)?;
+            if info["external"] == true {
+                ensure!(
+                    cmd == "brain",
+                    "La memoria conectada se escribe con su propia herramienta"
+                );
+                info["ok"] = json!(true);
+                info["scope"] = json!("index");
+                return Ok(info);
+            }
+            let dir = home.join("brain");
+            if cmd == "brain" {
+                return brain::check(&dir);
+            }
+            ensure!(
+                data.as_object()
+                    .unwrap()
+                    .keys()
+                    .all(|k| matches!(k.as_str(), "section" | "title" | "note")),
+                "remember solo admite notas de la memoria general"
+            );
+            brain::remember(&dir, &data)
+        }
+        "skill" => {
+            let name = data["name"].as_str().unwrap_or("");
+            match sub {
+                "create" => skills::create(&home, &data, true),
+                "link" => skills::link(&home, name, &profile["clients"], true),
+                "adopt" => skills::adopt(&home, name),
+                _ => bail!("Usa skill create, link o adopt"),
+            }
+        }
+        "linear" => software::linear_plan(&flow::project()?, &data),
+        "query" | "execute" | "workflow" | "improve" | "sync" | "context" | "" => flow::command(
+            &home,
+            &profile,
+            if cmd.is_empty() { "query" } else { cmd },
+            &args,
+            &data,
+        ),
+        _ => bail!("Comando desconocido. Consulta fh help"),
+    }
+}
+
+fn joined(values: &Value) -> String {
+    values
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn hook(args: &[String]) -> Result<String> {
+    let data: Value = serde_json::from_reader(io::stdin().lock())?;
+    let home = private::storage(false)?;
+    private::load_profile(&home)?;
+    let here = env::current_dir()?;
+    let cwd = data["cwd"].as_str().map_or(here.as_path(), Path::new);
+    let jobs = flow::open_jobs(&home, cwd)?;
+    let mut text = String::from("[foreman] ");
+    if jobs.is_empty() {
+        text.push_str("Sin encargo registrado en esta carpeta. Si este pedido es un trabajo, abre la skill foreman y regístralo con fh execute create.");
+        if let Some(prompt) = data["prompt"].as_str() {
+            match domains::plan(&home,prompt,None,"profile"){
+                Ok(plan) if plan["domains"].as_array().is_some_and(|d|!d.is_empty())=>text.push_str(&format!(
+                    " Dominios sugeridos para create: \"domains\":{}. Consulta fh context con el ID al empezar.",plan["domains"])),
+                Err(_)=>text.push_str(" Revisa los dominios con fh doctor."),
+                _=>{}
+            }
+        }
+    } else {
+        text.push_str("Encargos abiertos en esta carpeta. Registra cada avance con fh execute (skill foreman):");
+        for job in jobs {
+            let work = job["work"].as_str().context("Trabajo inválido")?;
+            let title = job["title"].as_str().unwrap_or("");
+            let status = job["status"].as_str().unwrap_or("");
+            text.push_str(&format!("\n- {work} · {title}: {status}"));
+            if let Some(step) = job["step"].as_str() {
+                text.push_str(&format!(", etapa {step}"));
+            }
+            text.push_str(&format!(". Acciones: {}", joined(&job["actions"])));
+            let ids = joined(&job["domains"]);
+            if !ids.is_empty() {
+                text.push_str(&format!(
+                    ". Dominios: {ids}. Al retomar lee las guías con fh context '{}'",
+                    json!({"work":work})
+                ));
+            }
+        }
+    }
+    if args.iter().any(|a| a == "--codex") {
+        return Ok(json!({"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":text}}).to_string());
+    }
+    Ok(text)
+}

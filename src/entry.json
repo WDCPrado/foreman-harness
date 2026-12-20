@@ -1,0 +1,11 @@
+{
+  "name": "foreman",
+  "description": "Gestiona encargos con Foreman (fh) al registrar o retomar un trabajo, consultar etapas y evidencias o crear skills locales.",
+  "steps": [
+    "Consulta fh doctor y fh profile para conocer la memoria, herramientas y preferencias locales. Lee el índice de memoria indicado cuando sea relevante. Mantén esos datos fuera del repositorio y de la salida pública.",
+    "Usa fh query y fh execute con un objeto JSON por stdin. Consulta {\"work\":\"ID\"} antes de actuar. Sin trabajo previo, registra {\"action\":\"create\",\"work\":\"ID\",\"title\":\"Resultado\"} y al empezar {\"action\":\"start\",\"work\":\"ID\"}. El perfil define las etapas. Solo para el flujo de software A–G incluye \"code\" al crear. Consulta fh help para los argumentos de cada acción.",
+    "Si hay linear.json y el caso es A–F, busca primero la tarjeta. Para crear o iniciar, envía a fh linear el pedido y pasa exactamente los argumentos que devuelve a save_issue. Relee con get_issue (id, status, team, project). Añade esa lectura como card al execute correspondiente. Si falla, reconcilia por ID antes de repetir. GitHub y Linear gestionan revisión y cierre.",
+    "Ejecuta solo una acción de actions para el paso step. Para pasos humanos, registra una referencia breve a la evidencia. Para test, usa los archivos reales y consulta el resultado. No declares una verificación pendiente como aprobada. Una autorización de trabajo no permite por sí sola publicar, enviar ni descartar archivos.",
+    "Ante fallos repetidos consulta fh improve. Revisa el borrador antes de adoptarlo. Para nuevas skills usa fh skill create con name, description y steps. Enlaza únicamente las aprobadas con fh skill link."
+  ]
+}

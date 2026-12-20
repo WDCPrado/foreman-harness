@@ -1,0 +1,29 @@
+{
+  "install": "Enlaza el ejecutable en ~/.local/bin/fh",
+  "setup": "Instala o repara. --next recibe {answers} por stdin. --plan anticipa cambios. --json lee el perfil. --edit lo cambia. --obsidian none|existing|install",
+  "doctor": "Comprueba la instalación sin modificarla. profile muestra las respuestas privadas",
+  "query": "JSON por stdin o argumento. {} lista los trabajos. {\"work\":\"ID\"} indica acciones e historial",
+  "execute": {
+    "create": "work, title. Opcional domains en lugar de detectar por título y code A–G en software. En repos con linear.json añade card al crear e iniciar casos A–F",
+    "domains": "work, step, domains. Ajusta el contexto del encargo sin cambiar sus etapas",
+    "start": "work. Para otras acciones incluye también step con el ID de la etapa actual",
+    "artifact": "file con la ruta del entregable local. Conserva extensión, tamaño y SHA-256",
+    "complete": "evidence con la referencia del resultado humano",
+    "workspace": "evidence del entorno. Ejecuta en la rama del trabajo. base por defecto development",
+    "test": "files con rutas relativas a las pruebas Node .test.js, .test.ts o .test.mjs",
+    "sync": "Consulta el PR existente por gh, sin escribir en GitHub ni Linear",
+    "decision": "evidence con el acuerdo",
+    "block": "evidence con el motivo",
+    "reopen": "to con una etapa anterior y evidence con el motivo"
+  },
+  "linear": "Prepara argumentos para save_issue. create con title, description, type y criteria. start con work y card de la tarjeta pendiente. Relee la tarjeta antes de execute",
+  "workflow": "list | add {name,steps}. Cada elemento es un id del perfil o una etapa con label, tools y extensions opcionales. Selecciona workflow al crear",
+  "domain": "list | init {id} | create {id,title,keywords,guide,steps?}. Añade --plan para anticipar archivos sin escribir",
+  "route": "{prompt} propone dominios instalados. {domains} permite elegirlos de forma explícita",
+  "context": "{work} carga solo las guías de los dominios del encargo",
+  "skill": "create {name,description,steps} | link {name} | adopt {name}. improve lista las propuestas locales",
+  "hook": "Para UserPromptSubmit de Claude o Codex (--codex). Lee el JSON del cliente por stdin y entrega los encargos abiertos de la carpeta",
+  "sync": "Perfil software. Cierra los trabajos cuyo PR se mergeó o cerró, aunque ya no exista el worktree",
+  "brain": "check diagnostica índices y enlaces del brain local",
+  "remember": "{\"note\":\"...\"} agrega una nota al brain local. section y title son opcionales. Una memoria externa usa su propia herramienta"
+}

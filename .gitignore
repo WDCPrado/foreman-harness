@@ -1,3 +1,4 @@
+/target/
 node_modules/
 .env*
 # Defensa adicional. Los datos de fh se crean fuera del checkout.

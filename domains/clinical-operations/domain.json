@@ -1,0 +1,10 @@
+{
+  "id": "clinical-operations",
+  "title": "Operaciones clínicas",
+  "keywords": ["clínica", "clínicas", "agenda médica", "agenda clínica", "paciente", "pacientes", "citas médicas", "turnos médicos", "operaciones clínicas", "atención clínica"],
+  "steps": [
+    { "id": "map", "label": "Describir el proceso de atención" },
+    { "id": "plan", "label": "Organizar agenda y recursos" },
+    { "id": "verify", "label": "Verificar capacidad y continuidad" }
+  ]
+}

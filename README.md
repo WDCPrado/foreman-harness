@@ -1,6 +1,6 @@
 # Foreman Harness
 
-Foreman convierte la forma de trabajar de una persona en una secuencia de etapas. La entrevista, la memoria, las plantillas, los trabajos y las skills son locales. Dos asistentes que usan el mismo perfil pueden retomar un encargo por ID.
+Foreman es un ejecutable en Rust que selecciona uno o varios dominios de trabajo para cada encargo y registra sus etapas. La entrevista, la memoria, las plantillas, los trabajos y las skills son locales. Dos asistentes que usan el mismo perfil pueden retomar un encargo por ID.
 
 Foreman está probado en Linux. [Buscamos contribuciones para Windows y macOS](#contribuir-al-soporte-de-windows-y-macos).
 
@@ -10,35 +10,44 @@ Copia este prompt en Codex o Claude Code con acceso a tu terminal.
 
 ```text
 Instala Foreman Harness desde https://github.com/WDCPrado/foreman-harness.git
-en Linux con Git y Node.js 24 o superior. Reutiliza el clon si ya existe.
+en Linux con Git, Rust estable, Cargo y un compilador de C para SQLite. Reutiliza el clon si ya existe.
 Si falta, clónalo en una carpeta permanente de mi usuario. Trabaja desde ahí.
 
-Ejecuta node bin/fh.mjs setup --plan. Si ya tengo perfil, conserva mis
-respuestas y usa node bin/fh.mjs setup para reparar la instalación.
-Si aparece interview: true, inicia la entrevista con node bin/fh.mjs setup --next
+Compila con cargo build --release --locked --target-dir target.
+Ejecuta ./target/release/fh setup --plan. Si ya tengo perfil, conserva mis
+respuestas y usa ./target/release/fh setup para reparar la instalación.
+Si aparece interview: true, inicia la entrevista con ./target/release/fh setup --next
 y envía {"answers":[]} por stdin. Hazme una pregunta por vez, con su valor
 predeterminado. Agrega cada respuesta de texto a answers y repite --next.
 Usa "" para aceptar un valor propuesto. Respeta mi elección de Obsidian.
 
 Cuando ready sea true, pasa solo el objeto profile por stdin a
-node bin/fh.mjs setup --plan --json. Muéstrame el resumen y el plan.
-Tras mi confirmación, aplica ese mismo objeto con node bin/fh.mjs setup --json.
+./target/release/fh setup --plan --json. Muéstrame el resumen y el plan.
+Tras mi confirmación, aplica ese mismo objeto con ./target/release/fh setup --json.
 Mantén mi perfil y mi memoria fuera de Git. No incluyas credenciales.
 
-Verifica con node bin/fh.mjs doctor. Explica las advertencias y cualquier
-paso pendiente. Muéstrame cómo arrancar mi primer encargo desde el chat.
+Verifica con ./target/release/fh doctor. Explica las advertencias y cualquier
+paso pendiente. Consulta fh domain list y pregúntame qué dominios quiero usar.
+Simula cada elección con fh domain init --plan y aplica las que confirme.
+Si falta mi oficio, define conmigo su nombre, palabras clave, guía y etapas.
+Usa fh domain create --plan y después fh domain create con los datos acordados.
+Muéstrame cómo arrancar mi primer encargo desde el chat.
 ```
 
 ### Instalación manual
 
-Desde el clon de Git o el paquete extraído, en Linux con Node.js 24 o superior, ejecuta lo siguiente.
+En Linux, compila desde la raíz del clon con Rust estable, Cargo y un compilador de C para la copia integrada de SQLite.
 
 ```sh
-node bin/fh.mjs setup
-node bin/fh.mjs doctor
+cargo build --release --locked --target-dir target
+./target/release/fh setup
+fh --version
+fh doctor
 ```
 
-Conserva la carpeta de instalación. `setup` enlaza `~/.local/bin/fh`. Si esa carpeta falta en el PATH, puedes usar `~/.local/bin/fh` o `node bin/fh.mjs`. El núcleo usa la biblioteca estándar de Node. En el clon puedes ejecutar `pnpm test` y `pnpm pack`.
+`setup` enlaza `~/.local/bin/fh` con el binario. Incluye esa carpeta en tu PATH y conserva el ejecutable. Las plantillas vienen integradas. Puedes usar `fh` desde cualquier directorio. Ejecuta `cargo test --locked` para probar el proyecto.
+
+Si ya usabas el CLI de Node en ese clon, compila y ejecuta `./target/release/fh install`. Solo sustituye el enlace anterior del mismo clon. Conserva el perfil, las notas, los enlaces de los clientes y los trabajos SQLite. Comprueba la instalación con `fh doctor`. Al actualizar el código vuelve a compilar.
 
 ### Qué hace el instalador
 
@@ -66,6 +75,47 @@ Cierra Obsidian antes de registrar una bóveda nueva. Foreman comprueba el acces
 
 Foreman conserva las otras bóvedas y guarda una copia del registro existente antes de cambiarlo. Usa `obsidian.json` en la [configuración global de Obsidian](https://obsidian.md/help/data-storage). Ese formato interno puede cambiar. El instalador no abre la aplicación. Al abrirla, elige la bóveda del brain y entra en `MEMORY.md`.
 
+## Dominios y contexto
+
+Elige las plantillas que quieras instalar. Un perfil existente sigue funcionando con cero dominios.
+
+```sh
+fh domain list
+fh domain init --plan '{"id":"finance"}'
+fh domain init '{"id":"finance"}'
+fh domain init '{"id":"clinical-operations"}'
+fh domain init '{"id":"software"}'
+fh domain init '{"id":"ai-research"}'
+fh route '{"prompt":"Implementa tests para la agenda de la clínica y el presupuesto"}'
+```
+
+Las [plantillas](domains) son públicas. Cada copia privada vive en `domains/<id>/` dentro del directorio de datos de Foreman.
+
+| Archivo local | Uso |
+| --- | --- |
+| `domain.json` | Nombre, palabras o frases clave y etapas opcionales. |
+| `GUIDE.md` | Guía que el cliente carga al pedir contexto del encargo. |
+| `brain/MEMORY.md` | Índice reservado al dominio. Se crea aparte de la memoria general. |
+
+Repetir `domain init` solo repone archivos ausentes. Las ediciones locales se conservan al recompilar. Para un oficio nuevo acuerda primero la guía y las señales con el asistente. Este comando crea una carpeta privada, sin editar el motor. Añade `--plan` para simular.
+
+```sh
+fh domain create '{"id":"animation","title":"Animación","keywords":["animación 3D","storyboard"],"guide":"Acuerda duración y formato. Verifica encuadre y continuidad.","steps":[{"label":"Planificar"},{"label":"Revisar"}]}'
+```
+
+El motor busca palabras o frases completas sin distinguir mayúsculas ni tildes. El ejemplo selecciona Clínicas, Finanzas y Software. `route` solo propone. Si no hay coincidencias devuelve una lista vacía. Al crear un encargo el motor usa su título o la lista explícita `domains`, que admite `[]`. Un caso A–G siempre incluye Software si está instalado.
+
+```sh
+fh execute '{"action":"create","work":"P-2","title":"Presupuesto de la clínica"}'
+fh execute '{"action":"start","work":"P-2"}'
+fh context '{"work":"P-2","domains":["finance"]}'
+fh query '{"work":"P-2"}'
+```
+
+Un `workflow` o `code` explícito conserva sus verificaciones. En su ausencia, un dominio único con etapas aporta el flujo. Para varios dominios o si faltan etapas se conserva la secuencia del perfil. Para ajustar la selección durante el trabajo usa `fh execute` con `action` igual a `domains`, el ID `work`, el `step` actual y la lista `domains`. Queda registrado sin cambiar la etapa ni reescribir el historial.
+
+`fh context` solo devuelve guías asignadas. Puedes acotar la lista. Pedir otra guía o una memoria se rechaza. `fh remember` es solo para la memoria general. Los límites se aplican en el CLI. El usuario local sigue controlando sus archivos, los permisos de los clientes y los cambios en la selección. El motor comprueba la presencia de evidencia declarada, sin evaluar la veracidad de esa declaración.
+
 ## Un encargo de diseño
 
 Ejemplo con un perfil que tiene una etapa llamada «Bocetar». Al crear una plantilla, cada paso puede referenciar un ID de tu perfil o definir una etapa propia. Una plantilla nueva recibe otro nombre si cambia el contenido.
@@ -89,7 +139,7 @@ Ejecuta el último paso cuando exista un PDF bajo la carpeta donde creaste el en
 - `fh query '{}'` lista los trabajos. Con `work` muestra estado, etapa, herramientas, acciones disponibles, sugerencias e historial. Cada ID debe ser único en el perfil.
 - `fh execute` valida la transición y registra resultado, duración, sesión cuando se conoce y evidencia. Las notas humanas se identifican como declaradas. Una acción fuera de orden se registra como bloqueada. Una segunda sesión que modifica el mismo trabajo obliga a consultar de nuevo.
 - `decision` y `block` registran contexto sin avanzar. `reopen` permite volver a un paso anterior antes del cierre. Incluye `step`, `to` y `evidence`.
-- `fh hook` recuerda en cada mensaje los encargos abiertos de la carpeta actual, con su etapa y acciones, o pide registrar el pedido si no hay ninguno. No necesita Git: compara con la carpeta donde se creó el encargo. Regístralo como hook `UserPromptSubmit` con `fh hook` en Claude Code y con `fh hook --codex` en Codex. Ante cualquier error no imprime nada y no bloquea al cliente.
+- `fh hook` recuerda en cada mensaje los encargos abiertos de la carpeta actual, con su etapa y acciones, o pide registrar el pedido si no hay ninguno. No necesita Git: compara con la carpeta donde se creó el encargo. Regístralo como hook `UserPromptSubmit` con `fh hook` en Claude Code y con `fh hook --codex` en Codex. Cuando recibe `prompt` y no hay encargos abiertos, sugiere dominios sin repetir el pedido ni cargar guías. Con trabajos abiertos recuerda los dominios ya elegidos. Un error del recordatorio no bloquea al cliente.
 - El uso de herramientas externas fuera de Foreman sigue sujeto a los permisos y hooks de cada cliente. Este CLI no intercepta llamadas MCP ni instala servicios.
 
 ## Software opcional
@@ -98,7 +148,7 @@ Un perfil `software` puede escoger en `create` un `code` de A a G en lugar de su
 
 1. Desde la raíz del proyecto, si hay `linear.json` con `team` y `project`, busca la tarjeta antes de crear. `fh linear` recibe `action:create`, `title`, `description`, `type` y `criteria` (2–5 textos) y prepara los argumentos de `save_issue` en Todo. Para iniciar recibe `action:start`, `work` y la lectura pendiente en `card`. Usa el conector autenticado para enviar los argumentos y releer. Pasa los campos `id`, `team`, `project` y `status` de esa lectura en `card` a cada `fh execute`. El CLI valida la concordancia de los campos aportados. El conector sigue siendo responsable de la autenticidad de la lectura.
 2. El agente prepara el entorno. Ejecuta `workspace` dentro de la rama terminada en el ID en minúsculas y adjunta evidencia del entorno. La base predeterminada es `origin/development`. Foreman comprueba la rama y registra el ancestro común.
-3. En B, C y F, usa `test` con `files` para las etapas `red` y `tests`. Solo para proyectos de confianza con pruebas de `node:test` compatibles con `--test-isolation=none`. Una aserción fallida permite avanzar en rojo. Un fallo de arranque, una prueba omitida o un archivo vacío requieren revisión. En verde incluye los archivos de la etapa roja. Se registra una huella de los cambios respecto de la base, incluidos archivos nuevos sin ignorar.
+3. En B, C y F, usa `test` con `files` para las etapas `red` y `tests`. Ese adaptador requiere Node.js 24 o superior en el proyecto de destino. Úsalo solo en proyectos de confianza con pruebas de `node:test` compatibles con `--test-isolation=none`. Una aserción fallida permite avanzar en rojo. Un fallo de arranque, una prueba omitida o un archivo vacío requieren revisión. En verde incluye los archivos de la etapa roja. Se registra una huella de los cambios respecto de la base, incluidos archivos nuevos sin ignorar.
 4. El contrato, la implementación y la revisión se documentan con `complete` y `evidence`. Tras la revisión, el agente publica por el flujo del proyecto. `sync` usa `gh` autenticado para consultar la rama, base, commit, referencia Closes y checks. El merge o cierre de GitHub determina el resultado. Linear mantiene sus automatizaciones de In Review y Done. `fh sync`, sin argumentos, cierra como Done o Canceled los trabajos cuyo PR ya se mergeó o cerró, aunque el worktree ya no exista. Puedes ejecutarlo con un timer.
 
 ## Memoria y mejora
@@ -129,13 +179,13 @@ Hay dos adaptaciones pendientes. Puedes elegir una y abrir un [pull request a `m
 - [ ] **Windows nativo.** Haz que `fh` se pueda ejecutar desde PowerShell sin depender de WSL. Revisa las rutas con espacios, los permisos del directorio privado y los enlaces de las skills.
 - [ ] **macOS.** Comprueba la instalación desde una sesión nueva de zsh. Revisa que `fh` esté en el PATH y que funcionen las rutas de datos, los permisos y los enlaces de las skills.
 
-Para empezar, consulta [el instalador](lib/setup.mjs), [Obsidian](lib/obsidian.mjs), [el almacenamiento](lib/private.mjs), [los enlaces de las skills](lib/skills.mjs) y [el CLI](bin/fh.mjs).
+Para empezar, consulta [el instalador](src/setup.rs), [Obsidian](src/obsidian.rs), [el almacenamiento](src/private.rs), [los enlaces de las skills](src/skills.rs) y [el CLI](src/main.rs).
 
 ### Cómo probar la adaptación
 
 1. Instala Foreman en el sistema elegido con un perfil de prueba. Ejecuta `fh setup` y `fh doctor`.
 2. Abre otra terminal, crea un trabajo con `fh execute` y recupera su estado con `fh query`. Repite la instalación y comprueba que conserva el perfil y el historial.
 3. Verifica que la memoria quede fuera de Git y que el asistente elegido reconozca la skill `foreman`.
-4. Ejecuta `pnpm test` y actualiza el prompt y las instrucciones de instalación para esa plataforma.
+4. Ejecuta `cargo test --locked` y actualiza el prompt y las instrucciones de instalación para esa plataforma.
 
-Incluye en el PR las versiones del sistema y de Node.js, la terminal y el asistente que usaste, los resultados de las pruebas y cualquier limitación pendiente. Omite los datos de tu perfil y de tu memoria.
+Incluye en el PR las versiones del sistema y de Rust, la terminal y el asistente que usaste, los resultados de las pruebas y cualquier limitación pendiente. Omite los datos de tu perfil y de tu memoria.

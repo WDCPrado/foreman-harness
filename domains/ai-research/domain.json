@@ -1,0 +1,10 @@
+{
+  "id": "ai-research",
+  "title": "Investigación en inteligencia artificial",
+  "keywords": ["ia", "inteligencia artificial", "LLM", "LLMs", "machine learning", "paper de IA", "aprendizaje automático", "modelos de lenguaje", "redes neuronales", "investigación en ia", "evaluación de modelos"],
+  "steps": [
+    { "id": "question", "label": "Definir pregunta y revisar fuentes" },
+    { "id": "experiment", "label": "Contrastar la novedad con la evidencia" },
+    { "id": "evaluate", "label": "Evaluar resultados y límites" }
+  ]
+}
