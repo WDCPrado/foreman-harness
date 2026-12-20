@@ -1,7 +1,11 @@
 use anyhow::{bail, Result};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
-use std::{path::Path, time::Instant};
+use std::{
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Instant,
+};
 
 #[derive(Debug)]
 struct Blocked(String);
@@ -408,16 +412,27 @@ fn inside(cwd: &Path, root: &Value) -> bool {
 
 // Only this short transaction holds a write lock; verification may run concurrently.
 fn save(
-    db: &mut Connection,
+    db: &Connection,
     work: &str,
     job: Option<&Value>,
     event: &mut Value,
     revision: u64,
     mut error: Option<anyhow::Error>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Option<anyhow::Error>> {
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = if db.is_autocommit() {
+        Some(rusqlite::Transaction::new_unchecked(
+            db,
+            TransactionBehavior::Immediate,
+        )?)
+    } else {
+        None
+    };
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        bail!("Turno cancelado");
+    }
     if error.is_none()
-        && get(&tx, work)?
+        && get(db, work)?
             .as_ref()
             .and_then(|j| j["revision"].as_u64())
             .unwrap_or(0)
@@ -439,19 +454,30 @@ fn save(
         let job = job.unwrap();
         event["result"] = json!("ok");
         event["status"] = job["status"].clone();
-        tx.execute(
+        db.execute(
             "INSERT OR REPLACE INTO jobs VALUES (?,?)",
             params![work, serde_json::to_string(job)?],
         )?;
     }
-    tx.execute(
+    db.execute(
         "INSERT INTO events(work,data) VALUES (?,?)",
         params![work, serde_json::to_string(event)?],
     )?;
-    tx.commit()?;
+    if let Some(tx) = tx {
+        tx.commit()?;
+    }
     Ok(error)
 }
 fn execute(home: &Path, db: &mut Connection, profile: &Value, input: &Value) -> Result<Value> {
+    execute_in(home, db, profile, input, None)
+}
+fn execute_in(
+    home: &Path,
+    db: &Connection,
+    profile: &Value,
+    input: &Value,
+    chat: Option<&ChatScope<'_>>,
+) -> Result<Value> {
     let work = text(input, "work");
     let action = text(input, "action");
     require(
@@ -479,7 +505,10 @@ fn execute(home: &Path, db: &mut Connection, profile: &Value, input: &Value) -> 
     let codex = std::env::var("CODEX_THREAD_ID").ok();
     let claude = std::env::var("CLAUDE_CODE_SESSION_ID").ok();
     let mut event = json!({"work":work,"action":action,"date":crate::safe::now(),"client":actor(),"proof":{},"step":step});
-    if let Some(session) = codex.or(claude) {
+    if let Some(scope) = chat {
+        event["source"] = json!(scope.channel);
+        event["client"] = json!("foreman");
+    } else if let Some(session) = codex.or(claude) {
         event["session"] = json!(session);
     }
     if let Some(advice) =
@@ -497,13 +526,25 @@ fn execute(home: &Path, db: &mut Connection, profile: &Value, input: &Value) -> 
     );
     let (job, error) = match result {
         Ok(mut job) => {
+            if let Some(scope) = chat.filter(|_| action == "create") {
+                job["root"] = json!(scope.root);
+                job["chat"] = json!(true);
+            }
             job["revision"] = json!(revision + 1);
             (Some(job), None)
         }
         Err(e) => (previous, Some(e)),
     };
     event["durationMs"] = json!(started.elapsed().as_millis() as u64);
-    if let Some(error) = save(db, work, job.as_ref(), &mut event, revision, error)? {
+    if let Some(error) = save(
+        db,
+        work,
+        job.as_ref(),
+        &mut event,
+        revision,
+        error,
+        chat.map(|c| c.cancel),
+    )? {
         let message = error.to_string();
         let mut output = serde_json::from_str::<Value>(&message)
             .ok()
@@ -528,6 +569,107 @@ fn execute(home: &Path, db: &mut Connection, profile: &Value, input: &Value) -> 
     view["event"] = event;
     Ok(view)
 }
+// Solo la entrada local o session/new determinan la raíz de un trabajo de chat.
+pub struct ChatScope<'a> {
+    pub root: &'a Path,
+    pub channel: &'static str,
+    pub cancel: &'a AtomicBool,
+}
+
+pub fn chat_start(home: &Path, scope: &ChatScope<'_>, work: &str, domains: &Value) -> Result<()> {
+    let mut db = open(home)?;
+    let profile = crate::private::load_profile(home)?;
+    // Crear e iniciar forman una sola operación, también al cancelar.
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for input in [
+        json!({"action":"create","work":work,"title":format!("Foreman · {work}"),"domains":domains}),
+        json!({"action":"start","work":work}),
+    ] {
+        execute_in(home, &tx, &profile, &input, Some(scope))?;
+    }
+    require(!scope.cancel.load(Ordering::Acquire), "Turno cancelado")?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn chat_complete(
+    home: &Path,
+    scope: &ChatScope<'_>,
+    job: &Value,
+    evidence: &str,
+) -> Result<Value> {
+    require(
+        job["chat"] == true && job.get("code").is_none(),
+        "Usa el flujo original del encargo",
+    )?;
+    execute_in(
+        home,
+        &open(home)?,
+        &crate::private::load_profile(home)?,
+        &json!({"work":job["work"],"action":"complete","step":job["step"],"evidence":evidence}),
+        Some(scope),
+    )
+}
+
+pub fn active(home: &Path, root: &Path, work: &str) -> Result<Value> {
+    let job = get(&open(home)?, work)?.ok_or_else(|| anyhow::anyhow!("Trabajo ausente"))?;
+    let expected = job["repo"].get("cwd").unwrap_or(&job["root"]);
+    require(
+        job["status"] == "In Progress" && *expected == json!(root) && root.canonicalize()? == root,
+        "Trabajo fuera de alcance",
+    )?;
+    let mut view = state(&job);
+    view["revision"] = job["revision"].clone();
+    view["chat"] = job["chat"].clone();
+    Ok(view)
+}
+
+// Se toma después del consentimiento y se libera antes de volver al modelo.
+pub fn while_current<T>(
+    home: &Path,
+    job: &Value,
+    cancel: &AtomicBool,
+    apply: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let mut db = open(home)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let current = get(&tx, text(job, "work"))?.ok_or_else(|| anyhow::anyhow!("Trabajo ausente"))?;
+    require(
+        current["revision"] == job["revision"] && !cancel.load(Ordering::Acquire),
+        "Turno desactualizado",
+    )?;
+    let output = apply()?;
+    tx.commit()?;
+    Ok(output)
+}
+
+pub fn audit(
+    home: &Path,
+    job: &Value,
+    client: &str,
+    action: &str,
+    domain: Option<&str>,
+    started: Instant,
+    result: &str,
+) -> Result<()> {
+    let mut event = json!({"work":job["work"],"action":action,"date":crate::safe::now(),"step":job["step"],
+        "client":client,"source":job["channel"],"durationMs":started.elapsed().as_millis(),"result":result});
+    if let Some(id) = domain.filter(|id| {
+        job["domains"]
+            .as_array()
+            .is_some_and(|ds| ds.iter().any(|d| d == *id))
+    }) {
+        event["domain"] = json!(id);
+    } else {
+        event["domains"] = job["domains"].clone();
+    }
+    open(home)?.execute(
+        "INSERT INTO events(work,data) VALUES (?,?)",
+        params![text(job, "work"), event.to_string()],
+    )?;
+    Ok(())
+}
+
 fn follow(db: &mut Connection) -> Result<Value> {
     let mut results = Vec::new();
     for mut job in all_jobs(db)? {
@@ -562,7 +704,7 @@ fn follow(db: &mut Connection) -> Result<Value> {
         });
         advance(&mut job);
         job["revision"] = json!(revision + 1);
-        let error = save(db, &work, Some(&job), &mut event, revision, None)?;
+        let error = save(db, &work, Some(&job), &mut event, revision, None, None)?;
         results.push(json!({"work":work,"status":if error.is_some() { json!("blocked") } else { job["status"].clone() },"pr":pr["number"]}));
     }
     Ok(json!(results))
@@ -914,7 +1056,7 @@ mod tests {
     #[test]
     fn revision_concurrente_solo_agrega_evento_bloqueado_y_sqlite_anterior_es_compatible() {
         let root = tempfile::tempdir().unwrap();
-        let mut db = open(root.path()).unwrap();
+        let db = open(root.path()).unwrap();
         let original = json!({"work":"W-1","status":"Todo","revision":2,"domains":["finance"]});
         db.execute(
             "INSERT INTO jobs VALUES (?,?)",
@@ -923,7 +1065,7 @@ mod tests {
         .unwrap();
         let stale = json!({"work":"W-1","status":"Done","revision":2,"domains":["finance"]});
         let mut event = json!({"work":"W-1","action":"complete"});
-        let error = save(&mut db, "W-1", Some(&stale), &mut event, 1, None).unwrap();
+        let error = save(&db, "W-1", Some(&stale), &mut event, 1, None, None).unwrap();
         assert!(error.is_some());
         assert_eq!(get(&db, "W-1").unwrap().unwrap(), original);
         assert_eq!(event["result"], "blocked");

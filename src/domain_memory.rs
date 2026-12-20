@@ -217,7 +217,13 @@ pub fn apply(
             && meta.mode() & 0o077 == 0,
         "Lock de memoria inseguro"
     );
-    lock.lock()?;
+    // En chat una contención devuelve el control sin bloquear la cancelación.
+    if job.get("channel").is_some() {
+        lock.try_lock()
+            .map_err(|_| anyhow::anyhow!("Memoria en uso"))?;
+    } else {
+        lock.lock()?;
+    }
     // Revalida bajo lock: una revocación anterior a esta escritura debe respetarse.
     let policy = domains::policy(home, domain)?;
     permitted(&policy, permission, actor)?;

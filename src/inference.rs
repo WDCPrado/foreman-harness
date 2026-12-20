@@ -1,0 +1,880 @@
+//! Clientes de inferencia sin acceso al proyecto ni a la configuración personal.
+//! El protocolo de salida es una lista permitida: una herramienta o un evento
+//! desconocido invalida la respuesta. Nunca se incluyen stderr ni errores del
+//! proveedor en los errores públicos.
+use anyhow::{bail, ensure, Result};
+use serde_json::Value;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const MAX_PROMPT: usize = 256 * 1024;
+const MAX_OUTPUT: usize = 1024 * 1024;
+
+#[derive(Clone, Copy)]
+enum Client {
+    Codex,
+    Claude,
+}
+
+impl Client {
+    fn parse(name: &str) -> Result<Self> {
+        match name {
+            "codex" => Ok(Self::Codex),
+            "claude" => Ok(Self::Claude),
+            _ => bail!("Cliente de inferencia no permitido"),
+        }
+    }
+
+    fn executable(self) -> &'static str {
+        match self {
+            Self::Codex => "/usr/lib/openai-codex/bin/codex",
+            Self::Claude => "/usr/lib/claude-code/claude",
+        }
+    }
+
+    fn credentials(self) -> &'static str {
+        match self {
+            Self::Codex => ".codex/auth.json",
+            Self::Claude => ".claude/.credentials.json",
+        }
+    }
+
+    fn args(self) -> Vec<&'static str> {
+        match self {
+            Self::Codex => {
+                let mut args = vec![
+                    "exec",
+                    "--ephemeral",
+                    "--ignore-user-config",
+                    "--ignore-rules",
+                    "--skip-git-repo-check",
+                    "--sandbox",
+                    "read-only",
+                    "--json",
+                    "--color",
+                    "never",
+                    "-c",
+                    "web_search=\"disabled\"",
+                    "-c",
+                    "approval_policy=\"never\"",
+                    "-c",
+                    "mcp_servers={}",
+                ];
+                // Nombres comprobados con `codex features list` (CLI instalado).
+                // Si una versión deja de reconocerlos, la invocación falla cerrada.
+                for feature in [
+                    "shell_tool",
+                    "unified_exec",
+                    "unified_exec_tty",
+                    "shell_snapshot",
+                    "apps",
+                    "apps_early_resource_discovery",
+                    "plugins",
+                    "remote_plugin",
+                    "plugin_sharing",
+                    "recommended_plugins",
+                    "hooks",
+                    "multi_agent",
+                    "multi_agent_v2",
+                    "multi_agent_v2_dynamic_tools",
+                    "agent_message_board",
+                    "agent_message_board_mcp",
+                    "browser_use",
+                    "browser_use_external",
+                    "browser_use_full_cdp_access",
+                    "browser_annotation_api",
+                    "computer_use",
+                    "in_app_browser",
+                    "image_generation",
+                    "image_generation_animation",
+                    "view_image",
+                    "code_mode",
+                    "incremental_tools",
+                    "config_tools",
+                    "goals",
+                    "tool_suggest",
+                    "sleep_tool",
+                    "standalone_web_search",
+                    "external_agent_memory_import",
+                    "daemon_auto_start",
+                    "daemon_updates",
+                ] {
+                    args.extend(["--disable", feature]);
+                }
+                // skills no es un feature en esta versión; el home limpio y
+                // cwd vacío impiden descubrir skills. Tampoco se monta /etc/codex.
+                args.push("-");
+                args
+            }
+            Self::Claude => vec![
+                "-p",
+                "--tools",
+                "",
+                "--strict-mcp-config",
+                "--mcp-config",
+                "{\"mcpServers\":{}}",
+                "--setting-sources",
+                "",
+                "--settings",
+                "{\"disableAllHooks\":true}",
+                "--disable-slash-commands",
+                "--no-chrome",
+                "--permission-mode",
+                "dontAsk",
+                "--permission-prompts",
+                "none",
+                "--no-session-persistence",
+                "--output-format",
+                "json",
+            ],
+        }
+    }
+}
+
+/// Solo acepta `codex` y `claude`; el prompt viaja exclusivamente por stdin.
+/// Requiere Linux, Bubblewrap y credenciales ya instaladas por el usuario.
+/// No realiza login, renueva archivos de credenciales ni utiliza claves del entorno.
+pub fn generate(client: &str, prompt: &str, cancel: &AtomicBool) -> Result<String> {
+    let client = Client::parse(client)?;
+    ensure!(
+        prompt.len() <= MAX_PROMPT,
+        "Prompt de inferencia demasiado grande"
+    );
+    ensure!(!cancel.load(Ordering::Acquire), "Inferencia cancelada");
+    #[cfg(target_os = "linux")]
+    {
+        linux::generate(client, prompt, cancel)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (client, prompt, cancel);
+        bail!("La inferencia aislada requiere Linux")
+    }
+}
+
+// Codex JSONL: solo texto y razonamiento, nunca eventos de herramientas.
+#[derive(Default)]
+struct CodexOutput {
+    thread: bool,
+    started: bool,
+    completed: bool,
+    answer: Option<String>,
+}
+
+impl CodexOutput {
+    fn event(&mut self, bytes: &[u8]) -> Result<()> {
+        let v: Value = serde_json::from_slice(bytes)
+            .map_err(|_| anyhow::anyhow!("Salida de inferencia inválida"))?;
+        ensure!(!self.completed, "Salida de inferencia inválida");
+        match v["type"].as_str() {
+            Some("thread.started") if !self.thread && !self.started => self.thread = true,
+            Some("turn.started") if self.thread && !self.started => self.started = true,
+            Some("item.started" | "item.updated" | "item.completed") if self.started => {
+                let item = &v["item"];
+                match item["type"].as_str() {
+                    Some("reasoning") => (),
+                    Some("agent_message") => {
+                        if v["type"] == "item.completed" {
+                            let text = item["text"]
+                                .as_str()
+                                .ok_or_else(|| anyhow::anyhow!("Salida de inferencia inválida"))?;
+                            ensure!(self.answer.is_none(), "Salida de inferencia inválida");
+                            self.answer = Some(text.to_owned());
+                        }
+                    }
+                    _ => bail!("Evento de inferencia no permitido"),
+                }
+            }
+            Some("turn.completed") if self.started => self.completed = true,
+            _ => bail!("Evento de inferencia no permitido"),
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<String> {
+        ensure!(self.completed, "Salida de inferencia incompleta");
+        let answer = self
+            .answer
+            .ok_or_else(|| anyhow::anyhow!("Inferencia sin respuesta"))?;
+        ensure!(!answer.trim().is_empty(), "Inferencia sin respuesta");
+        Ok(answer)
+    }
+}
+
+fn claude_output(bytes: &[u8]) -> Result<String> {
+    let v: Value = serde_json::from_slice(bytes)
+        .map_err(|_| anyhow::anyhow!("Salida de inferencia inválida"))?;
+    ensure!(
+        v["type"] == "result"
+            && v["subtype"] == "success"
+            && v["is_error"] == false
+            && v["num_turns"] == 1,
+        "Salida de inferencia no permitida"
+    );
+    // JSON result incluye denegaciones y métricas de herramientas de servidor.
+    // Sin estos campos no podemos asegurar que el turno fue solo inferencia.
+    ensure!(
+        v["permission_denials"]
+            .as_array()
+            .is_some_and(|a| a.is_empty()),
+        "Evento de inferencia no permitido"
+    );
+    let tools = v["usage"]["server_tool_use"]
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("Salida de inferencia inválida"))?;
+    ensure!(
+        tools.values().all(|n| n.as_u64() == Some(0)),
+        "Evento de inferencia no permitido"
+    );
+    let answer = v["result"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("Salida de inferencia inválida"))?;
+    ensure!(!answer.trim().is_empty(), "Inferencia sin respuesta");
+    Ok(answer.to_owned())
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::*;
+    use std::{
+        fs,
+        io::{Read, Write},
+        os::{
+            fd::AsRawFd,
+            unix::{fs::MetadataExt, process::CommandExt},
+        },
+        path::{Path, PathBuf},
+        process::{Child, Command, Stdio},
+        thread,
+        time::{Duration, Instant},
+    };
+
+    const TIMEOUT: Duration = Duration::from_secs(180);
+    const HOME: &str = "/home/inference";
+
+    fn trusted_system(path: &Path) -> Result<()> {
+        let resolved = fs::canonicalize(path)
+            .map_err(|_| anyhow::anyhow!("Runtime de inferencia no disponible"))?;
+        ensure!(
+            resolved.starts_with("/usr")
+                || resolved.starts_with("/etc")
+                || resolved.starts_with("/run/systemd/resolve"),
+            "Runtime de inferencia no permitido"
+        );
+        // En un namespace de usuario, el root del host puede aparecer como
+        // overflowuid; la propiedad de / es la referencia, no un UID literal.
+        let system_owner = fs::metadata("/")
+            .map_err(|_| anyhow::anyhow!("Runtime de inferencia no disponible"))?
+            .uid();
+        for ancestor in resolved.ancestors() {
+            let m = fs::metadata(ancestor)
+                .map_err(|_| anyhow::anyhow!("Runtime de inferencia no disponible"))?;
+            ensure!(
+                m.uid() == system_owner && m.mode() & 0o022 == 0,
+                "Runtime de inferencia no confiable"
+            );
+        }
+        Ok(())
+    }
+
+    fn credentials(client: Client) -> Result<PathBuf> {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or_else(|| anyhow::anyhow!("Falta el home de autenticación"))?;
+        ensure!(home.is_absolute(), "Home de autenticación inválido");
+        let path = home.join(client.credentials());
+        // Solo metadatos: nunca abrir, leer ni copiar el archivo de autenticación.
+        let m = fs::symlink_metadata(&path)
+            .map_err(|_| anyhow::anyhow!("Falta la autenticación del cliente seleccionado"))?;
+        ensure!(
+            m.is_file() && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o077 == 0,
+            "Autenticación del cliente no segura"
+        );
+        for directory in [&home, path.parent().unwrap()] {
+            let m = fs::symlink_metadata(directory)
+                .map_err(|_| anyhow::anyhow!("Autenticación del cliente no segura"))?;
+            ensure!(
+                m.is_dir() && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o022 == 0,
+                "Autenticación del cliente no segura"
+            );
+        }
+        for parent in path.parent().unwrap().ancestors() {
+            let m = fs::symlink_metadata(parent)
+                .map_err(|_| anyhow::anyhow!("Autenticación del cliente no segura"))?;
+            ensure!(
+                !m.file_type().is_symlink(),
+                "Autenticación del cliente no segura"
+            );
+        }
+        Ok(path)
+    }
+
+    // Construcción independiente para comprobar el aislamiento sin cuentas reales.
+    fn command(client: Client, auth: &Path) -> Command {
+        let mut cmd = Command::new("/usr/bin/bwrap");
+        cmd.env_clear().current_dir("/").args([
+            "--unshare-all",
+            "--share-net",
+            "--die-with-parent",
+            "--new-session",
+            "--cap-drop",
+            "ALL",
+            "--clearenv",
+            "--ro-bind",
+            "/usr/lib",
+            "/usr/lib",
+            "--symlink",
+            "usr/lib",
+            "/lib",
+            "--symlink",
+            "usr/lib",
+            "/lib64",
+            "--symlink",
+            "lib",
+            "/usr/lib64",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--size",
+            "67108864",
+            "--tmpfs",
+            "/tmp",
+            "--size",
+            "67108864",
+            "--tmpfs",
+            "/home",
+            "--dir",
+            HOME,
+            "--dir",
+            "/work",
+            "--chdir",
+            "/work",
+            "--dir",
+            "/home/inference/.codex",
+            "--dir",
+            "/home/inference/.claude",
+            "--setenv",
+            "HOME",
+            HOME,
+            "--setenv",
+            "PATH",
+            "/nonexistent",
+            "--setenv",
+            "TMPDIR",
+            "/tmp",
+            "--setenv",
+            "LANG",
+            "C.UTF-8",
+            "--setenv",
+            "CODEX_HOME",
+            "/home/inference/.codex",
+            "--setenv",
+            "CLAUDE_CONFIG_DIR",
+            "/home/inference/.claude",
+            "--setenv",
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+            "1",
+            "--setenv",
+            "DISABLE_AUTOUPDATER",
+            "1",
+        ]);
+        // Solo estos datos del sistema: sin /etc completo ni configuración gestionada.
+        for path in [
+            "/etc/resolv.conf",
+            "/etc/hosts",
+            "/etc/ssl/certs/ca-certificates.crt",
+        ] {
+            cmd.args(["--ro-bind", path, path]);
+        }
+        cmd.arg("--ro-bind")
+            .arg(auth)
+            .arg(Path::new(HOME).join(client.credentials()));
+        cmd.arg("--").arg(client.executable()).args(client.args());
+        cmd
+    }
+
+    pub(super) fn generate(client: Client, prompt: &str, cancel: &AtomicBool) -> Result<String> {
+        trusted_system(Path::new("/usr/bin/bwrap"))?;
+        trusted_system(Path::new("/usr/lib"))?;
+        trusted_system(Path::new(client.executable()))?;
+        for p in [
+            "/etc/resolv.conf",
+            "/etc/hosts",
+            "/etc/ssl/certs/ca-certificates.crt",
+        ] {
+            trusted_system(Path::new(p))?;
+        }
+        let auth = credentials(client)?;
+        let mut cmd = command(client, &auth);
+        let output = run(&mut cmd, prompt, cancel, TIMEOUT, client)?;
+        match client {
+            Client::Codex => {
+                let mut parser = CodexOutput::default();
+                for line in output.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+                    parser.event(line)?;
+                }
+                parser.finish()
+            }
+            Client::Claude => claude_output(&output),
+        }
+    }
+
+    struct Process(Child);
+    impl Drop for Process {
+        fn drop(&mut self) {
+            // Grupo externo + namespace PID de bwrap: aun setsid dentro del
+            // sandbox muere al terminar su init. Nunca abandonar descendientes.
+            unsafe {
+                libc::kill(-(self.0.id() as i32), libc::SIGKILL);
+            }
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn nonblocking(fd: &impl AsRawFd) -> Result<()> {
+        let raw = fd.as_raw_fd();
+        let flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
+        ensure!(
+            flags >= 0 && unsafe { libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) } >= 0,
+            "No se pudo preparar la inferencia"
+        );
+        Ok(())
+    }
+
+    fn drain(reader: &mut impl Read, bytes: &mut Vec<u8>, total: &mut usize) -> Result<bool> {
+        let mut buffer = [0u8; 8192];
+        // Trabajo acotado por vuelta: una inundación no impide cancelar.
+        for _ in 0..8 {
+            match reader.read(&mut buffer) {
+                Ok(0) => return Ok(true),
+                Ok(n) => {
+                    *total += n;
+                    ensure!(
+                        *total <= MAX_OUTPUT,
+                        "Salida de inferencia demasiado grande"
+                    );
+                    bytes.extend_from_slice(&buffer[..n]);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => bail!("No se pudo leer la inferencia"),
+            }
+        }
+        Ok(false)
+    }
+
+    fn run(
+        cmd: &mut Command,
+        prompt: &str,
+        cancel: &AtomicBool,
+        timeout: Duration,
+        client: Client,
+    ) -> Result<Vec<u8>> {
+        ensure!(!cancel.load(Ordering::Acquire), "Inferencia cancelada");
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0);
+        // Heredar únicamente stdin/out/err. No exponer sockets o ficheros del
+        // proceso ACP aunque su creador haya olvidado FD_CLOEXEC.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let limit = libc::rlimit {
+                    rlim_cur: 64 * 1024 * 1024,
+                    rlim_max: 64 * 1024 * 1024,
+                };
+                if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = Process(
+            cmd.spawn()
+                .map_err(|_| anyhow::anyhow!("No se pudo iniciar la inferencia aislada"))?,
+        );
+        let mut input = child.0.stdin.take();
+        let mut stdout = child.0.stdout.take().unwrap();
+        let mut stderr = child.0.stderr.take().unwrap();
+        nonblocking(input.as_ref().unwrap())?;
+        nonblocking(&stdout)?;
+        nonblocking(&stderr)?;
+        let (mut output, mut errors) = (Vec::new(), Vec::new());
+        let (mut offset, mut total, mut parsed) = (0, 0, 0);
+        let (mut out_eof, mut err_eof) = (false, false);
+        let mut parser = CodexOutput::default();
+        let start = Instant::now();
+        loop {
+            ensure!(!cancel.load(Ordering::Acquire), "Inferencia cancelada");
+            ensure!(start.elapsed() < timeout, "Tiempo de inferencia agotado");
+            if let Some(writer) = input.as_mut() {
+                match writer.write(&prompt.as_bytes()[offset..]) {
+                    Ok(n) => offset += n,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                        ) => {}
+                    Err(_) => bail!("No se pudo enviar el prompt"),
+                }
+                if offset == prompt.len() {
+                    input = None;
+                }
+            }
+            if !out_eof {
+                out_eof = drain(&mut stdout, &mut output, &mut total)?;
+            }
+            if !err_eof {
+                err_eof = drain(&mut stderr, &mut errors, &mut total)?;
+            }
+            // No almacenar diagnósticos sensibles más tiempo del necesario.
+            errors.clear();
+            if matches!(client, Client::Codex) {
+                while let Some(end) = output[parsed..].iter().position(|b| *b == b'\n') {
+                    let end = parsed + end;
+                    parser.event(&output[parsed..end])?;
+                    parsed = end + 1;
+                }
+            }
+            if let Some(status) = child
+                .0
+                .try_wait()
+                .map_err(|_| anyhow::anyhow!("Falló la inferencia"))?
+            {
+                ensure!(status.success(), "El cliente de inferencia falló");
+                if out_eof && err_eof {
+                    ensure!(offset == prompt.len(), "Prompt incompleto");
+                    return Ok(output);
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+
+        fn fake(script: &str) -> (tempfile::TempDir, Command) {
+            let temp = tempfile::tempdir().unwrap();
+            let file = temp.path().join("client");
+            fs::write(&file, format!("#!/bin/sh\n{script}")).unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).unwrap();
+            let mut cmd = Command::new(file);
+            cmd.env_clear()
+                .env("HOME", temp.path())
+                .env("FH_HOME", temp.path())
+                .current_dir(temp.path());
+            (temp, cmd)
+        }
+
+        #[test]
+        fn prompt_solo_por_stdin_y_errores_sin_datos() {
+            let (_temp, mut cmd) = fake("cat >/dev/null; printf 'SECRETO' >&2; exit 7");
+            let err = run(
+                &mut cmd,
+                "$(touch peligro) --foo",
+                &AtomicBool::new(false),
+                Duration::from_secs(2),
+                Client::Claude,
+            )
+            .unwrap_err();
+            assert_eq!(err.to_string(), "El cliente de inferencia falló");
+        }
+
+        #[test]
+        fn limite_de_salida_no_depende_de_fin_del_proceso() {
+            let (_temp, mut cmd) = fake("yes x");
+            assert_eq!(
+                run(
+                    &mut cmd,
+                    "",
+                    &AtomicBool::new(false),
+                    Duration::from_secs(3),
+                    Client::Claude
+                )
+                .unwrap_err()
+                .to_string(),
+                "Salida de inferencia demasiado grande"
+            );
+        }
+
+        #[test]
+        fn timeout_incluye_stdin_bloqueado_y_descendientes() {
+            let (temp, mut cmd) = fake("sleep 30 & echo $! > child; wait");
+            let start = Instant::now();
+            let err = run(
+                &mut cmd,
+                &"x".repeat(MAX_PROMPT),
+                &AtomicBool::new(false),
+                Duration::from_millis(150),
+                Client::Claude,
+            )
+            .unwrap_err();
+            assert_eq!(err.to_string(), "Tiempo de inferencia agotado");
+            assert!(start.elapsed() < Duration::from_secs(2));
+            let pid: i32 = fs::read_to_string(temp.path().join("child"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            // Un zombie ya no ejecuta; init lo recoge tras el padre.
+            if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
+                assert_eq!(stat.split_whitespace().nth(2), Some("Z"));
+            }
+        }
+
+        #[test]
+        fn cancelacion_durante_el_turno() {
+            let (_temp, mut cmd) = fake("sleep 30");
+            let cancel = AtomicBool::new(false);
+            thread::scope(|s| {
+                s.spawn(|| {
+                    thread::sleep(Duration::from_millis(80));
+                    cancel.store(true, Ordering::Release);
+                });
+                assert_eq!(
+                    run(
+                        &mut cmd,
+                        "",
+                        &cancel,
+                        Duration::from_secs(2),
+                        Client::Claude
+                    )
+                    .unwrap_err()
+                    .to_string(),
+                    "Inferencia cancelada"
+                );
+            });
+        }
+
+        #[test]
+        fn evento_de_herramienta_aborta_sin_esperar_el_timeout() {
+            let (_temp, mut cmd) = fake("printf '%s\\n' '{\"type\":\"thread.started\"}' '{\"type\":\"turn.started\"}' '{\"type\":\"item.started\",\"item\":{\"type\":\"command_execution\"}}'; sleep 30");
+            let start = Instant::now();
+            assert_eq!(
+                run(
+                    &mut cmd,
+                    "",
+                    &AtomicBool::new(false),
+                    Duration::from_secs(2),
+                    Client::Codex
+                )
+                .unwrap_err()
+                .to_string(),
+                "Evento de inferencia no permitido"
+            );
+            assert!(start.elapsed() < Duration::from_secs(1));
+        }
+
+        #[test]
+        fn ayuda_de_clientes_oficiales_dentro_del_sandbox_sin_cuentas() {
+            for client in [Client::Codex, Client::Claude] {
+                trusted_system(Path::new("/usr/bin/bwrap")).unwrap();
+                trusted_system(Path::new(client.executable())).unwrap();
+                let temp = tempfile::tempdir().unwrap();
+                let auth = temp.path().join("dummy-auth");
+                fs::write(&auth, "{}").unwrap();
+                let mut cmd = command(client, &auth);
+                cmd.arg("--help");
+                let output = run(
+                    &mut cmd,
+                    "",
+                    &AtomicBool::new(false),
+                    Duration::from_secs(5),
+                    Client::Claude,
+                )
+                .unwrap();
+                assert!(std::str::from_utf8(&output).unwrap().contains("--"));
+            }
+        }
+
+        #[test]
+        fn bubblewrap_real_oculta_home_proyecto_y_otra_autenticacion() {
+            for client in [Client::Codex, Client::Claude] {
+                let temp = tempfile::tempdir().unwrap();
+                let auth = temp.path().join("dummy-auth");
+                fs::write(&auth, "credencial-ficticia").unwrap();
+                fs::set_permissions(&auth, fs::Permissions::from_mode(0o600)).unwrap();
+                let original = command(client, &auth);
+                let args: Vec<_> = original.get_args().take_while(|a| *a != "--").collect();
+                let mut cmd = Command::new("/usr/bin/bwrap");
+                cmd.env_clear()
+                    .current_dir(temp.path())
+                    .args(args)
+                    .args([
+                        "--ro-bind",
+                        "/usr/bin/python3",
+                        "/probe",
+                        "--",
+                        "/probe",
+                        "-c",
+                    ])
+                    .arg(
+                        r#"import os, pathlib
+h = pathlib.Path('/home/inference')
+assert os.getcwd() == '/work'
+assert not list(pathlib.Path('/work').iterdir())
+assert os.environ['HOME'] == str(h)
+assert 'FH_HOME' not in os.environ
+assert not pathlib.Path('/usr/bin/sh').exists()
+assert not pathlib.Path('/bin/sh').exists()
+auth = list(h.glob('.*/*'))
+assert len(auth) == 1
+assert auth[0].name in ('auth.json', '.credentials.json')
+assert auth[0].read_text() == 'credencial-ficticia'
+try:
+    auth[0].write_text('no')
+    raise AssertionError('autenticacion modificable')
+except OSError:
+    pass
+assert sorted(os.listdir('/home')) == ['inference']
+print('aislamiento-verificado')
+"#,
+                    );
+                let output = run(
+                    &mut cmd,
+                    "",
+                    &AtomicBool::new(false),
+                    Duration::from_secs(3),
+                    Client::Claude,
+                )
+                .unwrap();
+                assert_eq!(output, b"aislamiento-verificado\n");
+            }
+        }
+
+        #[test]
+        fn montaje_solo_autenticacion_seleccionada_y_entorno_limpio() {
+            for client in [Client::Codex, Client::Claude] {
+                let cmd = command(client, Path::new("/tmp/fake-auth"));
+                let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
+                assert!(args.windows(2).any(|w| w == ["--chdir", "/work"]));
+                assert!(args.contains(&"--unshare-all"));
+                assert!(args.contains(&"--die-with-parent"));
+                assert!(args.contains(&"--share-net"));
+                assert!(cmd.get_envs().next().is_none());
+                let mounts: Vec<_> = args
+                    .windows(3)
+                    .filter(|w| w[0] == "--ro-bind")
+                    .map(|w| w[1])
+                    .collect();
+                assert_eq!(
+                    mounts,
+                    vec![
+                        "/usr/lib",
+                        "/etc/resolv.conf",
+                        "/etc/hosts",
+                        "/etc/ssl/certs/ca-certificates.crt",
+                        "/tmp/fake-auth"
+                    ]
+                );
+                assert_eq!(args.iter().filter(|s| **s == "/tmp/fake-auth").count(), 1);
+                assert!(!args.iter().any(|a| a.contains("FH_HOME")));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn rechaza_cliente_prompt_grande_y_cancelacion_antes_de_autenticar() {
+        assert!(generate("/bin/sh", "", &AtomicBool::new(false)).is_err());
+        assert!(generate(
+            "codex",
+            &"x".repeat(MAX_PROMPT + 1),
+            &AtomicBool::new(false)
+        )
+        .is_err());
+        assert_eq!(
+            generate("claude", "", &AtomicBool::new(true))
+                .unwrap_err()
+                .to_string(),
+            "Inferencia cancelada"
+        );
+    }
+
+    #[test]
+    fn codex_solo_devuelve_texto_de_turno_completo() {
+        let mut p = CodexOutput::default();
+        for v in [
+            json!({"type":"thread.started"}),
+            json!({"type":"turn.started"}),
+            json!({"type":"item.completed","item":{"type":"reasoning","text":"privado"}}),
+            json!({"type":"item.completed","item":{"type":"agent_message","text":"respuesta"}}),
+            json!({"type":"turn.completed"}),
+        ] {
+            p.event(&serde_json::to_vec(&v).unwrap()).unwrap();
+        }
+        assert_eq!(p.finish().unwrap(), "respuesta");
+    }
+
+    #[test]
+    fn codex_rechaza_todas_las_clases_de_herramientas_y_eventos_desconocidos() {
+        for kind in [
+            "command_execution",
+            "mcp_tool_call",
+            "web_search",
+            "file_change",
+            "collab_tool_call",
+            "future_tool",
+        ] {
+            let mut p = CodexOutput::default();
+            p.event(br#"{"type":"thread.started"}"#).unwrap();
+            p.event(br#"{"type":"turn.started"}"#).unwrap();
+            assert!(p
+                .event(
+                    &serde_json::to_vec(&json!({"type":"item.completed","item":{"type":kind}}))
+                        .unwrap()
+                )
+                .is_err());
+        }
+        assert!(CodexOutput::default()
+            .event(br#"{"type":"future_event"}"#)
+            .is_err());
+        assert!(CodexOutput::default().finish().is_err());
+    }
+
+    fn claude() -> Value {
+        json!({"type":"result","subtype":"success","is_error":false,"num_turns":1,"permission_denials":[],"usage":{"server_tool_use":{"web_search_requests":0,"web_fetch_requests":0}},"result":"respuesta"})
+    }
+
+    #[test]
+    fn claude_exige_resultado_sin_herramientas_ni_denegaciones() {
+        assert_eq!(
+            claude_output(&serde_json::to_vec(&claude()).unwrap()).unwrap(),
+            "respuesta"
+        );
+        for value in [
+            json!(null),
+            json!({}),
+            json!({"type":"tool_use"}),
+            json!([claude()]),
+        ] {
+            assert!(claude_output(&serde_json::to_vec(&value).unwrap()).is_err());
+        }
+        for (field, value) in [
+            ("is_error", json!(true)),
+            ("num_turns", json!(2)),
+            ("permission_denials", json!([{"tool_name":"Bash"}])),
+            ("result", json!("")),
+            (
+                "usage",
+                json!({"server_tool_use":{"web_search_requests":1}}),
+            ),
+        ] {
+            let mut v = claude();
+            v[field] = value;
+            assert!(claude_output(&serde_json::to_vec(&v).unwrap()).is_err());
+        }
+    }
+}

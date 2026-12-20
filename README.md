@@ -11,23 +11,25 @@ Puedes usar ChatGPT, Codex, Claude u otro cliente por su cuenta. Cuando el clien
 ```text
 Persona
   ├── Cliente directo ───────────► Modelo y herramientas del cliente
-  └── Terminal o cliente que llama a fh en la máquina local
+  └── fh chat o agente Foreman en Linear (fh acp)
         │
         ▼
       Foreman · motor en Rust
         ├── Clasificación → uno o varios dominios → guías a pedido
+        ├── Codex o Claude bajo Bubblewrap → respuesta o petición de herramienta
         ├── Estado y permisos → autorización o rechazo → historial local
         ├── Memoria del dominio → propuesta → aprobación
-        └── Herramienta autorizada → NVIDIA OpenShell → resultado comprobado
+        ├── Archivos → política de software y permiso por operación
+        └── count-bytes → NVIDIA OpenShell → resultado comprobado
                  ↓
       Evaluación semanal → casos que requieren revisión → nueva prueba
 ```
 
 | Dónde empiezas | Qué sucede |
 | --- | --- |
-| Terminal local | `fh` consulta el estado y `fh help` lista los comandos. |
+| Terminal local | `fh chat` abre una conversación gestionada. `fh` consulta el estado y `fh help` lista los comandos. |
 | Codex o Claude Code en la máquina | Los hooks y la skill de entrada orientan al cliente. El motor registra las operaciones que le pide el cliente. |
-| Linear | Un agente con ejecución en esta máquina puede llamar a `fh`. Conectar una cuenta de Linear a un cliente no redirige todas sus acciones al motor. |
+| Linear | Selecciona el [agente local Foreman](docs/linear-acp.md) para entrar por el motor o elige un cliente directo. |
 | Chat web, otro equipo o Railway | No adquieren acceso a la memoria local. Haría falta un canal autenticado hacia esta máquina. La instalación no abre una API pública. |
 
 ### Desde la terminal del PC
@@ -35,6 +37,9 @@ Persona
 Abre una terminal con el mismo usuario y el mismo directorio de datos. Puedes consultar cualquier trabajo por ID, incluso si empezó en Linear.
 
 ```sh
+fh chat codex          # Conversar con Foreman usando Codex
+fh chat claude         # Conversar con Foreman usando Claude
+fh linear agent        # Ver el fragmento de configuración de Linear
 fh                     # Lista los encargos locales
 fh help                # Muestra los comandos disponibles
 fh doctor              # Comprueba la instalación
@@ -43,18 +48,13 @@ fh query '{"work":"P-2"}'
 fh context '{"work":"P-2"}'
 ```
 
-Sustituye `P-2` por un ID de la lista. Para que los recordatorios y las comprobaciones de archivos usen el proyecto correcto, trabaja desde su carpeta. Si prefieres conversar en la terminal, inicia `codex` o `claude` y pide «Usa Foreman, consulta P-2 y retoma el paso actual». Comparte el ID, no hace falta copiar las notas. El comando `fh` sin argumentos abre la entrevista inicial si falta el perfil y lista los encargos cuando ya existe. No inicia un chat de modelo propio.
+Sustituye `P-2` por un ID de la lista. Para que los recordatorios y las comprobaciones de archivos usen el proyecto correcto, trabaja desde su carpeta. En el chat de Foreman usa `/status`, `/route Revisar el presupuesto de la clínica`, `/work P-2` y `/help`. El comando `fh` sin argumentos abre la entrevista inicial si falta el perfil y lista los encargos cuando existe.
 
 ### Desde el teléfono con Linear
 
-1. Conecta la máquina de Foreman a tu espacio de Linear y deja disponible un agente local. Comprueba en esa máquina que `fh doctor` funcione.
-2. En la app móvil retoma un chat de programación local o abre **Workbench → New chat → Code → Local**. Elige esa máquina, el repositorio y Codex o Claude Code.
-3. Puedes pedir «Usa Foreman para revisar este encargo. Dime los dominios y la etapa que devuelve `fh query`». El agente de la máquina ejecuta el comando y te responde en Linear. Evita pedir que pegue la memoria completa.
-4. Si la máquina se suspende, el trabajo se pausa. Seleccionar **Cloud** usa otro entorno. Una confirmación configurada para la terminal local puede quedar pendiente hasta que tengas acceso a esa terminal.
+Registra una vez [Foreman como agente ACP](docs/linear-acp.md) en la máquina conectada. Abre **Workbench → New chat → Code → Local**, elige la máquina, el repositorio y **foreman**. Puedes retomar la sesión desde el teléfono mientras el equipo esté disponible. No necesitas abrir puertos públicos.
 
-La [guía oficial de Linear Workbench](https://linear.app/docs/workbench) explica cómo conectar un dispositivo y continuar la sesión desde el teléfono. El teléfono se comunica con Linear. No necesitas exponer el puerto de OpenShell, instalar un servidor web propio ni desplegar el cerebro en Railway.
-
-**Límite actual del metaharness.** Foreman coordina trabajos y comprueba acciones concretas. Todavía no lanza ni aísla automáticamente sesiones completas de modelos, elige subagentes o convierte cualquier CLI en un adaptador. La máquina conserva el estado común incluso al cambiar de cliente. Cualquier información que un cliente lea y envíe a su proveedor queda sujeta a la configuración de ese cliente.
+En la terminal y en ACP se comparte el mismo motor. Este ofrece un cliente de inferencia por turno, sin delegación automática. Los permisos cubren las operaciones del catálogo. El cliente directo mantiene su interfaz y sus herramientas independientes. La [guía de uso](docs/linear-acp.md) explica el aislamiento, qué datos llegan al proveedor y cómo revisar cada operación.
 
 Consulta la [guía de NVIDIA OpenShell](docs/openshell.md) para instalar el aislamiento opcional, verificar el gateway local y probar una herramienta permitida y una denegada.
 

@@ -1,13 +1,17 @@
+mod acp;
 mod brain;
 mod domain_memory;
 mod domains;
 mod evaluation;
 mod flow;
+mod inference;
 #[cfg(test)]
 mod memory_tests;
 mod obsidian;
+mod orchestrator;
 mod private;
 mod profile;
+mod project_files;
 mod safe;
 mod sandbox;
 mod setup;
@@ -50,6 +54,22 @@ fn main() -> ExitCode {
     } else {
         args.remove(0)
     };
+    if cmd == "chat" {
+        return match orchestrator::chat(&args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if cmd == "acp" {
+        return if args.is_empty() && acp::serve().is_ok() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
     if cmd == "hook" {
         // Un fallo del recordatorio nunca bloquea al cliente.
         if let Ok(text) = hook(&args) {
@@ -85,6 +105,11 @@ fn main() -> ExitCode {
 
 fn run(cmd: &str, mut args: Vec<String>) -> Result<Value> {
     match cmd {
+        "linear" if args == ["agent"] => {
+            return Ok(json!({"targets":{"foreman":{
+                "backend":"acp","executable":"~/.local/bin/fh","args":["acp"]
+            }}}))
+        }
         "help" | "--help" => return Ok(serde_json::from_str(include_str!("help.json"))?),
         "install" => return private::install(true),
         "--version" => return Ok(json!({"version":env!("CARGO_PKG_VERSION"),"engine":"rust"})),
@@ -196,7 +221,7 @@ fn hook(args: &[String]) -> Result<String> {
 fn render_hook(args: &[String], home: &Path, data: &Value, jobs: &[Value]) -> Result<String> {
     let mut text = String::from("[foreman] ");
     if jobs.is_empty() {
-        text.push_str("Sin encargo registrado en esta carpeta. Si este pedido es un trabajo, abre la skill foreman y regístralo con fh execute create.");
+        text.push_str("Sin encargo registrado en esta carpeta. Foreman es opcional. Si el usuario lo solicita, usa la skill foreman y fh execute create.");
         if let Some(prompt) = data["prompt"].as_str() {
             match domains::plan(home,prompt,None,"profile"){
                 Ok(plan) if plan["domains"].as_array().is_some_and(|d|!d.is_empty())=>text.push_str(&format!(
@@ -206,7 +231,7 @@ fn render_hook(args: &[String], home: &Path, data: &Value, jobs: &[Value]) -> Re
             }
         }
     } else {
-        text.push_str("Encargos abiertos en esta carpeta. Registra cada avance con fh execute (skill foreman):");
+        text.push_str("Encargos abiertos en esta carpeta. Solo si el usuario elige Foreman, registra los avances con fh execute (skill foreman).");
         for job in jobs {
             let work = job["work"].as_str().context("Trabajo inválido")?;
             let title = job["title"].as_str().unwrap_or("");

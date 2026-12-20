@@ -103,7 +103,9 @@ fn groups(
             .map(|s| match s {
                 "create" | "start" | "complete" | "artifact" | "decision" | "reopen" | "test"
                 | "workspace" | "sync" | "block" | "domains" | "run" | "run_count_bytes"
-                | "memory" | "memory_read" | "memory_propose" | "memory_approve" => s,
+                | "acp_prompt" | "acp_model" | "acp_tool" | "acp_permission" | "list_files"
+                | "read_file" | "write_file" | "memory" | "memory_read" | "memory_propose"
+                | "memory_approve" => s,
                 _ => "unknown",
             });
         let step = event["step"].as_str().filter(|s| label(s));

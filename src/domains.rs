@@ -167,6 +167,18 @@ pub fn policy(home: &Path, id: &str) -> Result<Value> {
                 && seen.insert(s))),
         "Lista tools inválida o repetida"
     );
+    if let Some(project) = policy.get("projectTools") {
+        let mut distinct = BTreeSet::new();
+        ensure!(
+            project
+                .as_array()
+                .is_some_and(|items| items.iter().all(|item| item
+                    .as_str()
+                    .is_some_and(|s| matches!(s, "list-files" | "read-file" | "write-file")
+                        && distinct.insert(s)))),
+            "Lista projectTools inválida"
+        );
+    }
     Ok(policy)
 }
 
