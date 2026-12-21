@@ -1,0 +1,55 @@
+[
+  {
+    "input": {
+      "currency": "CLP",
+      "opening": 1000,
+      "entries": [
+        400,
+        -100
+      ]
+    },
+    "expect": {
+      "currency": "CLP",
+      "income": 400,
+      "expenses": 100,
+      "net": 300,
+      "closing": 1300
+    }
+  },
+  {
+    "input": {
+      "currency": "USD",
+      "opening": -17,
+      "entries": [
+        403,
+        -101,
+        0
+      ]
+    },
+    "expect": {
+      "currency": "USD",
+      "income": 403,
+      "expenses": 101,
+      "net": 302,
+      "closing": 285
+    }
+  },
+  {
+    "input": {
+      "currency": "CLP",
+      "opening": 0,
+      "entries": []
+    },
+    "reject": true
+  },
+  {
+    "input": {
+      "currency": "CLP",
+      "opening": 9223372036854775807,
+      "entries": [
+        1
+      ]
+    },
+    "reject": true
+  }
+]

@@ -69,7 +69,7 @@ fn manifest(id: &str, data: &Value) -> Result<Value> {
     Ok(result)
 }
 
-fn text(path: &Path) -> Result<String> {
+pub(crate) fn text(path: &Path) -> Result<String> {
     ensure!(
         safe::file_exists(path)? && path.symlink_metadata()?.len() <= LIMIT,
         "Archivo de dominio ausente o demasiado grande"
@@ -244,6 +244,7 @@ pub fn check(home: &Path) -> Result<Value> {
         );
         spec(&folder, id)?;
         policy(home, id)?;
+        crate::specialties::check(home, id)?;
         text(&folder.join("GUIDE.md"))?;
     }
     Ok(json!({"installed":ids}))
@@ -293,7 +294,9 @@ pub fn command(home: &Path, args: &[String], input: &Value) -> Result<Value> {
             && descriptor.len() <= LIMIT as usize,
         "Guía o manifiesto vacío o de más de 64 KiB"
     );
-    let files = missing(&folder)?;
+    let mut files = missing(&folder)?;
+    let extras = crate::specialties::missing(&folder, id)?;
+    files.extend(extras.iter().map(|(name, _)| *name));
     if !files.contains(&"domain.json") {
         spec(&folder, id)?;
     }
@@ -321,6 +324,11 @@ pub fn command(home: &Path, args: &[String], input: &Value) -> Result<Value> {
             if files.contains(&name) {
                 safe::write_once(&dest.join(name), content)?;
             }
+        }
+        for (name, content) in extras {
+            let path = dest.join(name);
+            safe::dir(path.parent().unwrap(), true)?;
+            safe::write_once(&path, content)?;
         }
         if let Some(tmp) = stage {
             fs::rename(tmp.path(), &folder)?;

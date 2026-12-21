@@ -1,0 +1,8 @@
+{
+  "codex": {
+    "tests": "gpt-6.2-sol"
+  },
+  "claude": {
+    "tests": "opus"
+  }
+}

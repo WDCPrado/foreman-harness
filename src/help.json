@@ -29,6 +29,6 @@
   "brain": "check diagnostica índices y enlaces del brain local",
   "remember": "{\"note\":\"...\"} agrega una nota al brain local. section y title son opcionales. Una memoria externa usa su propia herramienta",
   "memory": "read {work,domain} | propose por stdin {work,domain,note} | approve {work,domain,id}. Requiere dominio asignado y trabajo en curso",
-  "run": "JSON por stdin {work,domain,tool,input}. count-bytes recibe input.text y requiere autorización y OpenShell local",
-  "eval": "Evalúa los últimos siete días y los contrasta con la semana anterior. --weekly guarda evaluation.json en el directorio privado"
+  "run": "JSON por stdin {work,domain,tool,input}. Requiere trabajo activo y autorización del dominio. cash-flow, check-schedule y diff-stat calculan localmente. search-papers envía input.query a Crossref. count-bytes requiere OpenShell",
+  "eval": "Prueba los casos locales habilitados y compara los últimos siete días con la semana anterior, sin llamar a modelos. --weekly guarda evaluation.json en el directorio privado"
 }

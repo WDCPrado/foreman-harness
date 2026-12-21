@@ -1,0 +1,6 @@
+{
+  "beforeTool": {
+    "tool": "diff-stat",
+    "limit": 2000
+  }
+}

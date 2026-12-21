@@ -1259,3 +1259,110 @@ fn la_asignacion_del_dominio_se_usa_en_la_llamada_y_se_audita() {
     assert_eq!(trace, ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.3-astra"]);
     assert_eq!(model_events(&s)[1]["model"], "gpt-6.2-sol");
 }
+
+#[test]
+fn la_consulta_publica_exige_ver_el_destino_y_revalida_el_limite_antes_de_enviar() {
+    for revoke in [false, true] {
+        let (_tmp, mut s) = fixture();
+        let domain = "ai-research";
+        domains::command(&s.home, &["init".into()], &json!({"id":domain})).unwrap();
+        let dir = s.home.join("domains").join(domain);
+        let mut policy = domains::policy(&s.home, domain).unwrap();
+        policy["tools"] = json!(["search-papers"]);
+        fs::write(dir.join("policy.json"), policy.to_string()).unwrap();
+        let mut permissions = 0;
+        let mut calls = 0;
+        let result=s.prompt("publicaciones de IA",&AtomicBool::new(false),|tool,_,detail|{
+            permissions+=1;
+            assert_eq!(tool,"search-papers");
+            assert!(detail.contains("https://api.crossref.org/works") && detail.contains("public test"));
+            if revoke {
+                fs::write(dir.join("hooks.json"),json!({"beforeTool":{"tool":tool,"limit":2}}).to_string()).unwrap();
+            }
+            Ok(revoke)
+        },|_,_,_,_| {
+            calls+=1;
+            Ok(json!({"action":"tool","domain":domain,"tool":"search-papers","input":{"query":"public test"}}).to_string())
+        }).unwrap();
+        assert_eq!((calls, permissions), (1, 1));
+        assert!(result.contains("bloqueó"));
+        let log = events(&s).to_string();
+        assert!(log.contains("run_search_papers") && !log.contains("public test"));
+    }
+}
+
+#[test]
+fn cambiar_la_asignacion_mientras_se_delega_detiene_el_turno() {
+    let (_tmp, mut s) = fixture();
+    let path = s.home.join("domains/finance/models.json");
+    let mut calls = 0;
+    let result = s.prompt(
+        "presupuesto",
+        &AtomicBool::new(false),
+        no_consent,
+        |_, _, _, _| {
+            calls += 1;
+            fs::write(&path, "{}").unwrap();
+            Ok(delegate("research", "analizar"))
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(calls, 1);
+}
+
+#[test]
+fn el_permiso_local_no_muestra_codigo_importes_ni_campos_rechazados() {
+    for (domain, tool, input, valid) in [
+        (
+            "software",
+            "diff-stat",
+            json!({"patch":"@@ -1 +1 @@\n-privado\n+nuevo\n"}),
+            true,
+        ),
+        (
+            "finance",
+            "cash-flow",
+            json!({"currency":"CLP","opening":12345,"entries":[98765]}),
+            true,
+        ),
+        (
+            "clinical-operations",
+            "check-schedule",
+            json!({"slots":[{"start":"08:00","end":"08:15","patient":"privado"}]}),
+            false,
+        ),
+    ] {
+        let (_tmp, mut s) = fixture();
+        domains::command(&s.home, &["init".into()], &json!({"id":domain})).unwrap();
+        let mut policy = domains::policy(&s.home, domain).unwrap();
+        policy["tools"] = json!([tool]);
+        fs::write(
+            s.home.join("domains").join(domain).join("policy.json"),
+            policy.to_string(),
+        )
+        .unwrap();
+        s.selected = Some(json!([domain]));
+        let mut prompted = false;
+        let result = s
+            .prompt(
+                "prueba",
+                &AtomicBool::new(false),
+                |_, title, detail| {
+                    prompted = true;
+                    for secret in ["privado", "12345", "98765"] {
+                        assert!(!detail.contains(secret) && !title.contains(secret));
+                    }
+                    Ok(false)
+                },
+                |_, _, _, _| {
+                    Ok(
+                        json!({"action":"tool","tool":tool,"domain":domain,"input":input})
+                            .to_string(),
+                    )
+                },
+            )
+            .unwrap();
+        assert!(result.contains("bloqueó"));
+        assert_eq!(prompted, valid);
+    }
+}

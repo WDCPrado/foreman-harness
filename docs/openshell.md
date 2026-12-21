@@ -2,7 +2,7 @@
 
 Foreman decide qué herramientas acepta un dominio. [NVIDIA OpenShell](https://docs.nvidia.com/openshell/) ejecuta la operación autorizada dentro de un entorno desechable. La memoria, los guiones de prueba y la evaluación siguen en la máquina de Foreman.
 
-Esta integración es opcional. El motor funciona sin Docker ni OpenShell para gestionar encargos, guías y memoria. Si falta el aislamiento, `fh run` rechaza la ejecución. Nunca intenta el mismo comando directamente en el host.
+Esta integración es opcional. El motor funciona sin Docker ni OpenShell para gestionar encargos, guías y memoria. Si falta el aislamiento, `fh run` rechaza `count-bytes`. Nunca intenta el mismo comando directamente en el host. Las [herramientas de dominio](domains.md) son funciones de Rust con controles propios y funcionan sin OpenShell.
 
 ## Alcance comprobado
 

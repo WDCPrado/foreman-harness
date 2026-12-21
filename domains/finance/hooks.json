@@ -1,0 +1,6 @@
+{
+  "beforeTool": {
+    "tool": "cash-flow",
+    "limit": 1000
+  }
+}

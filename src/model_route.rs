@@ -1,5 +1,7 @@
 //! Selección determinista de modelos dentro del cliente elegido.
-use anyhow::{bail, ensure, Result};
+use anyhow::{bail, ensure, Context, Result};
+use serde_json::{json, Value};
+use std::path::Path;
 
 // Cada fila es (kind, modelo Codex, modelo Claude). Esta es la única tabla
 // tanto para seleccionar como para validar y mostrar /models.
@@ -37,6 +39,60 @@ pub fn table(client: &str) -> Result<String> {
     Ok(ROUTES
         .iter()
         .map(|(kind, models)| format!("{kind}: {}", models[column]))
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
+// Los nombres locales solo seleccionan identificadores que el adaptador ya conoce.
+pub fn overrides(home: &Path, domain: &str) -> Result<Value> {
+    let folder = crate::domains::memory_folder(home, domain)?;
+    let path = folder.join("models.json");
+    if !crate::safe::file_exists(&path)? {
+        return Ok(json!({}));
+    }
+    let data: Value = serde_json::from_str(&crate::domains::text(&path)?)?;
+    for (client, rows) in data.as_object().context("Revisa models.json")? {
+        column(client)?;
+        for (kind, value) in rows.as_object().context("Faltan las asignaciones")? {
+            model(client, kind)?;
+            validate(client, value.as_str().context("Modelo inválido")?)?;
+        }
+    }
+    Ok(data)
+}
+
+pub fn assignments(home: &Path, client: &str, domains: &Value) -> Result<Value> {
+    let rules = domains
+        .as_array()
+        .context("Dominios inválidos")?
+        .iter()
+        .map(|id| overrides(home, id.as_str().context("Dominio inválido")?))
+        .collect::<Result<Vec<_>>>()?;
+    let mut map = json!({});
+    for (kind, _) in ROUTES {
+        let fallback = model(client, kind)?;
+        // Cada dominio sin preferencia hereda la base. Un empate no depende del orden.
+        let mut options = rules
+            .iter()
+            .map(|r| r[client][kind].as_str().unwrap_or(fallback));
+        let first = options.next().unwrap_or(fallback);
+        map[kind] = json!(if options.all(|v| v == first) {
+            first
+        } else {
+            fallback
+        });
+    }
+    Ok(map)
+}
+
+pub fn scoped_table(home: &Path, client: &str, domains: &Value) -> Result<String> {
+    if domains.as_array().is_some_and(Vec::is_empty) {
+        return table(client);
+    }
+    let choices = assignments(home, client, domains)?;
+    Ok(ROUTES
+        .iter()
+        .map(|(kind, _)| format!("{kind}: {}", choices[*kind].as_str().unwrap()))
         .collect::<Vec<_>>()
         .join("\n"))
 }

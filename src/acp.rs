@@ -63,7 +63,7 @@ impl Turn {
         let id = token()?;
         let kind = match tool {
             "read-file" | "memory-read" => "read",
-            "list-files" => "search",
+            "list-files" | "search-papers" => "search",
             "write-file" | "memory-propose" => "edit",
             _ => "other",
         };

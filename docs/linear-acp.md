@@ -51,7 +51,7 @@ Escribe cada línea en un mensaje aparte. Las dos primeras consultas se resuelve
 
 ## Qué puede ejecutar
 
-1. Foreman abre un trabajo privado con un ID generado, lee solo las guías asignadas y construye un catálogo según la etapa, el perfil y cada `policy.json`. Por turno comparte con el cliente elegido el pedido, esas guías, el intercambio anterior si cabe en 16 KiB y los resultados autorizados del turno. Un pedido admite hasta 64 KiB y un turno hasta seis llamadas. Un rechazo detiene la operación.
+1. Foreman abre un trabajo privado con un ID generado, lee solo las guías asignadas y construye un catálogo según la etapa, el perfil y cada `policy.json`. Por turno comparte con el cliente elegido el pedido, esas guías, las instrucciones de las herramientas de dominio autorizadas, el intercambio anterior si cabe en 16 KiB y los resultados autorizados del turno. Un pedido admite hasta 64 KiB y un turno hasta seis llamadas. Un rechazo detiene la operación.
 2. El modelo devuelve texto o solicita una operación estructurada. Los procesos de inferencia en Linux usan Bubblewrap, un directorio de trabajo vacío, un entorno limpio y el archivo de sesión del cliente seleccionado montado en solo lectura. No reciben el repositorio, el cerebro ni la configuración de los asistentes. Se conserva la red del host para poder contactar al proveedor. El aislamiento de archivos no limita la red a destinos concretos.
 3. Solo el motor ejecuta las operaciones del catálogo. Solicita permiso por operación con [ACP v1](https://agentclientprotocol.com/protocol/v1/tool-calls) o mediante un código de confirmación en la terminal. El cliente ACP decide cómo resuelve la solicitud. Un permiso del host no acredita presencia humana. Ante rechazo, falta de respuesta durante 120 segundos o entrada de terminal redirigida, la operación queda denegada. Se revalidan cliente, trabajo y política al volver. Si cancelas durante la preparación de una escritura, Foreman descarta el temporal. Si la publicación ya empezó, puede completarse. En ese caso el chat avisa qué se guardó antes de cerrar el turno.
 4. `memory-read` envía el índice de un dominio al proveedor elegido. `memory-propose` deja una propuesta local, pendiente de aprobación por separado. `count-bytes` requiere estar autorizado en `tools` y se ejecuta con [NVIDIA OpenShell](openshell.md). Las operaciones de archivos se ejecutan en Rust sobre la carpeta del proyecto. El modelo no obtiene una shell ni servidores MCP del host.
@@ -79,7 +79,7 @@ En Linux, el reemplazo usa intercambio atómico y conserva la versión desplazad
 
 En el menú de Linear elige **foreman → codex** o **foreman → claude**. En la terminal usa `fh chat codex` o `fh chat claude`. Escribe el pedido normalmente. Por ejemplo, «Propón una función para sumar dos enteros sin desbordamiento y pide una revisión independiente de los casos límite».
 
-El coordinador decide si responde directamente, pide una herramienta o encarga una subtarea. Cuando delega, indica el tipo de tarea y una instrucción acotada. Foreman elige el modelo en [la tabla del motor](../src/model_route.rs) y devuelve el resultado al coordinador para que lo compruebe y prepare la respuesta.
+El coordinador decide si responde directamente, pide una herramienta o encarga una subtarea. Cuando delega, indica el tipo de tarea y una instrucción acotada. Foreman combina [la tabla del motor](../src/model_route.rs) con las [preferencias de los dominios activos](domains.md#cómo-se-elige-un-modelo) y devuelve el resultado al coordinador para que lo compruebe y prepare la respuesta.
 
 | Función | Tipo | Codex | Claude |
 | --- | --- | --- | --- |
@@ -88,6 +88,8 @@ El coordinador decide si responde directamente, pide una herramienta o encarga u
 | Proponer una implementación | `implement` | `gpt-6.2-sol` | `sonnet` |
 | Preparar pruebas | `tests` | `gpt-6.1-sol` | `sonnet` |
 | Revisar por separado | `review` | `gpt-6.3-astra` | `opus` |
+
+La tabla muestra los valores base. Para ver el resultado efectivo antes de empezar, escribe `/new finance` y luego `/models`. Durante un trabajo, `/models` refleja los dominios del encargo.
 
 Cada delegado es una llamada aislada dentro del cliente elegido. Recibe el tipo y la instrucción del coordinador, que puede incluir datos necesarios para esa subtarea. Se excluyen el historial automático, el catálogo de herramientas, los archivos y la memoria directa. El delegado devuelve texto. Los cambios en el proyecto siguen pasando por los permisos habituales del coordinador. La delegación de pruebas prepara casos o código y no ejecuta una suite.
 

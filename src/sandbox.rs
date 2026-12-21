@@ -1,5 +1,5 @@
 //! Catálogo cerrado. Ni el texto del usuario ni la política eligen ejecutables.
-use crate::{domains, safe};
+use crate::{domains, safe, specialties};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -21,6 +21,11 @@ const TOOL: &str = "count-bytes";
 pub fn action(input: &Value) -> &'static str {
     if input["tool"] == TOOL {
         "run_count_bytes"
+    } else if let Some(spec) = specialties::find(
+        input["domain"].as_str().unwrap_or(""),
+        input["tool"].as_str().unwrap_or(""),
+    ) {
+        spec.action
     } else {
         "run"
     }
@@ -36,24 +41,32 @@ pub fn run(home: &Path, job: &Value, input: &Value) -> Result<Value> {
                 .is_some_and(|ids| ids.iter().any(|v| v == domain)),
         "La herramienta requiere un dominio asignado a un trabajo en curso"
     );
+    let tool = input["tool"].as_str().context("Falta herramienta")?;
     ensure!(
-        input["tool"] == TOOL
-            && input.as_object().is_some_and(|o| o.len() == 4)
-            && input["input"].as_object().is_some_and(|o| o.len() == 1),
+        input.as_object().is_some_and(|o| o.len() == 4) && input["input"].is_object(),
         "Herramienta o argumentos no registrados"
     );
-    let data = input["input"]["text"]
-        .as_str()
-        .context("Indica input.text")?;
-    ensure!(data.len() <= 65536, "Máximo 64 KiB");
     ensure!(
         domains::policy(home, domain)?["tools"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|v| v == TOOL),
+            .any(|t| t == tool),
         "Herramienta no autorizada"
     );
+    if tool != TOOL {
+        return specialties::find(domain, tool)
+            .context("Herramienta no registrada")?
+            .run(home, &input["input"]);
+    }
+    ensure!(
+        input["input"].as_object().unwrap().len() == 1,
+        "Argumentos no registrados"
+    );
+    let data = input["input"]["text"]
+        .as_str()
+        .context("Indica input.text")?;
+    ensure!(data.len() <= 65536, "Máximo 64 KiB");
     let bytes = count(data)?;
     Ok(json!({"tool":TOOL,"domain":domain,"bytes":bytes,"sandbox":"openshell"}))
 }
@@ -201,6 +214,10 @@ pub fn checks(home: &Path) -> Result<Vec<Value>> {
             continue;
         };
         for tool in policy["tools"].as_array().unwrap() {
+            if let Some(spec) = specialties::find(&id, tool.as_str().unwrap_or("")) {
+                rows.push(spec.score_row(home));
+                continue;
+            }
             if tool != TOOL {
                 rows.push(json!({"domain":id,"tool":"unknown","status":"unregistered","passed":0,"total":1}));
                 continue;

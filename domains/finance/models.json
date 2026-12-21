@@ -1,0 +1,8 @@
+{
+  "codex": {
+    "research": "gpt-6.2-sol"
+  },
+  "claude": {
+    "research": "sonnet"
+  }
+}

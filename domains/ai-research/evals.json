@@ -1,0 +1,13 @@
+[
+  {
+    "input":{"query":"machine learning"},
+    "response":{"message":{"items":[{"DOI":"10.1234/ml","title":["Machine learning"],"published":{"date-parts":[[2024,2,1]]}}]}},
+    "expect":{"papers":[{"title":"Machine learning","doi":"10.1234/ml","year":2024,"url":"https://doi.org/10.1234/ml"}]}
+  },
+  {
+    "input":{"query":"model evaluation"},
+    "response":{"message":{"items":[{"DOI":"10.1234/eval","title":["Model evaluation"],"published":{"date-parts":[[2025]]}},{"DOI":"10.1234/EVAL","title":["Duplicate"],"published":{"date-parts":[[2025]]}},{"title":["No DOI"],"published":{"date-parts":[[2023]]}}]}},
+    "expect":{"papers":[{"title":"Model evaluation","doi":"10.1234/eval","year":2025,"url":"https://doi.org/10.1234/eval"}]}
+  },
+  {"input":{"query":""},"reject":true}
+]

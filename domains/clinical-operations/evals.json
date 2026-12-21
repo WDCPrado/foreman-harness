@@ -1,0 +1,65 @@
+[
+  {
+    "input": {
+      "slots": [
+        {
+          "start": "09:00",
+          "end": "09:30"
+        },
+        {
+          "start": "09:30",
+          "end": "10:00"
+        }
+      ]
+    },
+    "expect": {
+      "count": 2,
+      "conflicts": 0
+    }
+  },
+  {
+    "input": {
+      "slots": [
+        {
+          "start": "09:00",
+          "end": "10:00"
+        },
+        {
+          "start": "09:15",
+          "end": "09:45"
+        },
+        {
+          "start": "09:30",
+          "end": "11:00"
+        }
+      ]
+    },
+    "expect": {
+      "count": 3,
+      "conflicts": 3
+    }
+  },
+  {
+    "input": {
+      "slots": [
+        {
+          "start": "23:00",
+          "end": "01:00"
+        }
+      ]
+    },
+    "reject": true
+  },
+  {
+    "input": {
+      "slots": [
+        {
+          "start": "09:00",
+          "end": "10:00",
+          "patient": "dato"
+        }
+      ]
+    },
+    "reject": true
+  }
+]

@@ -595,7 +595,7 @@ fn eval_y_semanal_prueban_solo_fixtures_y_separan_skills_modelos_y_hooks() {
     a.write(
         "finance",
         "evals.json",
-        json!([{"input":{"currency":"CLP","opening":0,"entries":[1]},"expect":{"closing":999}}]),
+        json!([{"input":{"currency":"CLP","opening":0,"entries":[1]},"expect":{"closing":999}},{"input":{"entries":[]},"reject":true}]),
     );
     let report = a.ok(&["eval"], json!({}));
     let row = report["tools"]
@@ -605,8 +605,8 @@ fn eval_y_semanal_prueban_solo_fixtures_y_separan_skills_modelos_y_hooks() {
         .find(|r| r["domain"] == "finance")
         .unwrap();
     assert_eq!(row["status"], "failed");
-    assert_eq!(row["passed"], 0);
-    assert_eq!(row["total"], 1);
+    assert_eq!(row["passed"], 1);
+    assert_eq!(row["total"], 2);
 }
 #[test]
 fn auditoria_de_calculos_no_conserva_patch_ni_parametros() {
@@ -665,4 +665,82 @@ fn topes_basicos_aceptan_exactamente_el_maximo_y_caja_admite_cero() {
         ),
         json!({"added":1999,"removed":0})
     );
+}
+
+#[test]
+fn una_configuracion_incompleta_no_puede_dar_verde_a_la_evaluacion() {
+    let a = App::ready("finance", "cash-flow");
+    a.write(
+        "finance",
+        "evals.json",
+        json!([{"input":{"entries":[]},"reject":true}]),
+    );
+    let report = a.ok(&["eval"], json!({}));
+    assert_eq!(report["tools"][0]["status"], "failed");
+    assert_eq!(report["domainChecks"][0]["evals"], false);
+    assert_eq!(report["recommendation"], "review");
+    a.write("finance", "models.json", json!({"codex":{"tests":"opus"}}));
+    let report = a.ok(&["eval"], json!({}));
+    assert_eq!(report["models"][0]["ok"], false);
+    assert_eq!(report["domainChecks"][0]["models"], false);
+}
+
+#[test]
+fn autorizar_un_nombre_en_otro_dominio_no_le_presta_la_herramienta() {
+    let a = App::ready("software", "cash-flow");
+    a.deny(
+        &["run"],
+        App::input(
+            "software",
+            "cash-flow",
+            json!({"currency":"CLP","opening":100,"entries":[1]}),
+        ),
+    );
+    let report = a.ok(&["eval"], json!({}));
+    assert_eq!(report["tools"][0]["tool"], "unknown");
+}
+
+#[test]
+fn un_dominio_sin_instalar_las_piezas_opcionales_no_genera_una_alarma() {
+    let a = App::new();
+    a.init("finance");
+    for file in [
+        "models.json",
+        "hooks.json",
+        "evals.json",
+        "skills/cash-flow/SKILL.md",
+    ] {
+        fs::remove_file(a.file("finance", file)).unwrap();
+    }
+    let report = a.ok(&["eval"], json!({}));
+    assert_eq!(report["recommendation"], "observe");
+    assert_eq!(report["domainChecks"], json!([]));
+    assert_eq!(report["models"][0]["ok"], true);
+}
+
+#[test]
+fn el_control_invalido_mantiene_el_total_de_casos_sin_inventar_ejecuciones() {
+    let a = App::ready("finance", "cash-flow");
+    a.write(
+        "finance",
+        "hooks.json",
+        json!({"beforeTool":{"tool":"cash-flow","limit":0}}),
+    );
+    let report = a.ok(&["eval"], json!({}));
+    assert_eq!(report["domainChecks"][0]["hook"], false);
+    let row = &report["tools"][0];
+    assert_eq!(row["status"], "failed");
+    assert_eq!(row["passed"], 0);
+    assert_eq!(row["total"], 4);
+}
+
+#[test]
+fn diff_cuenta_archivos_creados_o_eliminados_por_git() {
+    let a = App::ready("software", "diff-stat");
+    for (patch,expected) in [
+        ("diff --git a/x b/x\nnew file mode 100644\nindex 0000000..abc1234\n--- /dev/null\n+++ b/x\n@@ -0,0 +1 @@\n+hola\n",json!({"added":1,"removed":0})),
+        ("diff --git a/x b/x\ndeleted file mode 100755\nindex abc1234..0000000\n--- a/x\n+++ /dev/null\n@@ -1 +0,0 @@\n-hola\n",json!({"added":0,"removed":1}))
+    ] {
+        assert_eq!(a.run("software","diff-stat",json!({"patch":patch})),expected);
+    }
 }

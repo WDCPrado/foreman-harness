@@ -9,7 +9,7 @@ Foreman es un ejecutable en Rust que selecciona uno o varios dominios de trabajo
 
 Foreman está probado en Linux. [Buscamos contribuciones para Windows y macOS](#contribuir-al-soporte-de-windows-y-macos).
 
-[Guía de Linear y la terminal](docs/linear-acp.md) · [Logotipo e iconos](docs/brand/README.md) · [Licencia MIT](LICENSE)
+[Guía de Linear y la terminal](docs/linear-acp.md) · [Dominios](docs/domains.md) · [Logotipo e iconos](docs/brand/README.md) · [Licencia MIT](LICENSE)
 
 ## Qué pasa por Foreman
 
@@ -27,6 +27,7 @@ Persona
         ├── Estado y permisos → autorización o rechazo → historial local
         ├── Memoria del dominio → propuesta → aprobación
         ├── Archivos → política de software y permiso por operación
+        ├── Herramientas de dominio → cálculos locales o consulta autorizada a Crossref
         └── count-bytes → NVIDIA OpenShell → resultado comprobado
                  ↓
       Evaluación semanal → casos que requieren revisión → nueva prueba
@@ -97,7 +98,7 @@ Muéstrame cómo arrancar mi primer encargo desde el chat.
 
 ### Instalación manual
 
-En Linux, compila desde la raíz del clon con Rust estable, Cargo y un compilador de C para la copia integrada de SQLite.
+En Linux, compila desde la raíz del clon con Rust estable, Cargo un compilador de C y CMake para las dependencias nativas de SQLite y TLS.
 
 ```sh
 cargo build --release --locked --target-dir target
@@ -150,6 +151,8 @@ fh domain init '{"id":"ai-research"}'
 fh route '{"prompt":"Implementa tests para la agenda de la clínica y el presupuesto"}'
 ```
 
+Las cuatro plantillas incluyen [modelos, herramientas y casos de prueba por dominio](docs/domains.md). Puedes contar cambios de un archivo, calcular el flujo de caja, detectar citas solapadas o buscar publicaciones por título. Cada herramienta requiere autorización en su dominio. La instalación empieza con la lista de permisos vacía.
+
 Las [plantillas](domains) son públicas. Cada copia privada vive en `domains/<id>/` dentro del directorio de datos de Foreman.
 
 | Archivo local | Uso |
@@ -157,6 +160,10 @@ Las [plantillas](domains) son públicas. Cada copia privada vive en `domains/<id
 | `domain.json` | Nombre, palabras o frases clave y etapas opcionales. |
 | `GUIDE.md` | Guía que el cliente carga al pedir contexto del encargo. |
 | `policy.json` | Lectores, proponentes, escritores y herramientas autorizadas. |
+| `models.json` | Asignaciones por cliente y tipo de tarea. |
+| `hooks.json` | Límite previo a la ejecución de la herramienta. |
+| `skills/<herramienta>/SKILL.md` | Instrucciones de uso para el coordinador. |
+| `evals.json` | Casos locales con resultados y rechazos esperados. |
 | `brain/MEMORY.md` | Índice reservado al dominio. Se crea aparte de la memoria general. |
 
 Repetir `domain init` solo repone archivos ausentes. Las ediciones locales se conservan al recompilar. Para un oficio nuevo acuerda primero la guía y las señales con el asistente. Este comando crea una carpeta privada, sin editar el motor. Añade `--plan` para simular.
@@ -247,6 +254,10 @@ Cada dominio tiene una carpeta propia. Pueden participar varios clientes en el m
 │   ├── domain.json           clasificación y etapas
 │   ├── GUIDE.md              instrucciones a pedido
 │   ├── policy.json           permisos de memoria y herramientas
+│   ├── models.json           asignaciones por cliente y tarea
+│   ├── hooks.json            controles de entrada
+│   ├── skills/               instrucciones de las herramientas
+│   ├── evals.json            casos de ejemplo
 │   ├── proposals/            propuestas locales, al recibir la primera
 │   └── brain/MEMORY.md       conocimiento confirmado de ese dominio
 ├── skills/                   skills instaladas por el motor
@@ -286,7 +297,7 @@ La propuesta permanece en el directorio privado. Aprobar dos veces no duplica el
 `fh eval` agrupa los últimos siete días por dominio, acción y etapa. Compara con los siete días anteriores. Los encargos sin dominio se agrupan en `_general`. Para cada grupo, `firstPassRate` es la cantidad de trabajos cuyo primer intento salió bien dividida por la cantidad de trabajos con intentos en la ventana. Tres reintentos de un trabajo cuentan como un trabajo. Dos trabajos distintos con fallos o bloqueos sugieren revisión.
 
 - **Flujo y skills.** El informe compara primeros intentos con y sin una sugerencia registrada, revisa la estructura de las skills locales y señala regresiones. La diferencia es observacional. Puede cambiar porque variaron las tareas. Un archivo válido no demuestra que la instrucción mejore resultados.
-- **Hooks y herramientas.** Se prueba el formato del recordatorio de Codex y de Claude con un encargo ficticio. Eso no verifica que el cliente haya instalado el hook. Las herramientas registradas y autorizadas ejecutan casos de prueba aislados. Una política defectuosa se informa sin detener las demás.
+- **Hooks y herramientas.** Se prueba el formato del recordatorio de Codex y de Claude con un encargo ficticio. Eso no verifica que el cliente haya instalado el hook. Cada especialidad autorizada ejecuta [casos locales con salidas conocidas](docs/domains.md#skills-controles-y-evaluación). La prueba de `count-bytes` usa OpenShell si está autorizado. Una política defectuosa se informa sin detener las demás.
 - **Decisión.** Reproduce el fallo con un caso pequeño. Si el resultado esperado es exacto, usa una herramienta o una validación. Si se repite un procedimiento que requiere criterio, prueba una skill. Un hook sirve cuando la comprobación depende de un evento del cliente. Prueba el cambio con el mismo caso y con otro que antes funcionaba. Si falla, conserva la versión anterior y ajusta el borrador. Retira una pieza solo tras comprobar que no empeora los casos que cubría.
 
 `fh eval --weekly` reemplaza el informe local de forma atómica, con permisos 0600. No modifica permisos ni publica, adopta o elimina skills. El historial de trabajo puede contener las evidencias que declaraste. Las operaciones de memoria y de herramientas registran metadatos sin copiar sus entradas al evento. Los informes agregados omiten notas, identificadores de encargo, argumentos y errores libres.

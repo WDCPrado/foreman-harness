@@ -1,0 +1,6 @@
+{
+  "beforeTool": {
+    "tool": "check-schedule",
+    "limit": 200
+  }
+}

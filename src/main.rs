@@ -1,5 +1,6 @@
 mod acp;
 mod brain;
+mod calculations;
 mod domain_memory;
 mod domains;
 mod evaluation;
@@ -11,6 +12,7 @@ mod memory_tests;
 mod model_route;
 mod obsidian;
 mod orchestrator;
+mod papers;
 mod private;
 mod profile;
 mod project_files;
@@ -19,6 +21,7 @@ mod sandbox;
 mod setup;
 mod skills;
 mod software;
+mod specialties;
 mod workflows;
 
 use anyhow::{bail, ensure, Context, Result};

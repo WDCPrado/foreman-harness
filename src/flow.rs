@@ -668,10 +668,9 @@ pub fn audit_model(
     result: &str,
 ) -> Result<()> {
     // Solo identificadores elegidos por el motor, nunca la petición del coordinador.
-    require(
-        crate::model_route::model(client, kind)? == model,
-        "Asignación de modelo inválida",
-    )?;
+    // Conservar la elección ya ejecutada incluso si la política cambió durante la llamada.
+    crate::model_route::model(client, kind)?;
+    crate::model_route::validate(client, model)?;
     let mut event = chat_event(job, client, "acp_model", None, started, result);
     event["model"] = json!(model);
     event["kind"] = json!(kind);
@@ -870,6 +869,7 @@ fn evaluate(home: &Path, db: &Connection, args: &[String]) -> Result<Value> {
         }
     }
     report["hooks"] = json!(hooks);
+    crate::specialties::diagnostics(home, &mut report)?;
     if !args.is_empty() {
         use std::io::Write;
         let file = home.join("evaluation.json");
