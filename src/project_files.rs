@@ -9,6 +9,7 @@
 //! Errors intentionally expose no local paths.
 //! This is not a transaction against hostile renames or writers holding old descriptors;
 //! a crash after exchange may also leave a displaced file. Keep the project trusted.
+use crate::safe::Publication;
 use anyhow::{bail, ensure, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -50,7 +51,13 @@ pub fn preview(root: &Path, tool: &str, input: &Value) -> Result<String> {
 /// `home` must already exist, be canonical, owned by this uid with mode 0700,
 /// outside Git and disjoint from the project. Writes create/use `home/recovery`
 /// (0700) on the same filesystem; no cross-device fallback or automatic cleanup.
-pub fn execute(root: &Path, tool: &str, input: &Value, home: &Path) -> Result<Value> {
+pub fn execute_checked(
+    root: &Path,
+    tool: &str,
+    input: &Value,
+    home: &Path,
+    publication: &mut Publication<'_>,
+) -> Result<Value> {
     guarded(|| {
         let request = Request::parse(tool, input)?;
         let project = Project::open(root)?;
@@ -63,7 +70,7 @@ pub fn execute(root: &Path, tool: &str, input: &Value, home: &Path) -> Result<Va
             }
             "write-file" => {
                 let recovery = recovery_directory(root, home)?;
-                project.write(&request, &recovery)
+                project.write(&request, &recovery, publication)
             }
             _ => bail!(DENIED),
         }
@@ -275,7 +282,7 @@ fn check_text(text: &str) -> Result<()> {
     ensure!(
         !lower.split("://").skip(1).any(|tail| {
             let authority = tail
-                .split(['/', '?', '#', '\n', '\r', '\t', ' ', '\"', '\''])
+                .split(['/', '?', '#', '\n', '\r', '\t', ' ', '\"'])
                 .next()
                 .unwrap_or("");
             authority.contains('@') || authority.contains("%40")
@@ -430,7 +437,11 @@ thread_local! {
     static COMMIT_HOOK: std::cell::RefCell<CommitHook> = std::cell::RefCell::new(None);
 }
 #[cfg(test)]
-fn commit_hook(phase: &str) {
+pub(crate) fn on_commit(phase: &'static str, f: impl FnOnce() + 'static) {
+    COMMIT_HOOK.with(|slot| *slot.borrow_mut() = Some((phase, Box::new(f))));
+}
+#[cfg(test)]
+pub(crate) fn commit_hook(phase: &str) {
     let hook = COMMIT_HOOK.with(|slot| {
         let mut slot = slot.borrow_mut();
         if slot.as_ref().is_some_and(|(name, _)| *name == phase) {
@@ -664,7 +675,12 @@ impl Project {
         files.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
         Ok(json!({"files": files, "truncated": truncated}))
     }
-    fn write(&self, request: &Request<'_>, recovery_dir: &File) -> Result<Value> {
+    fn write(
+        &self,
+        request: &Request<'_>,
+        recovery_dir: &File,
+        publication: &mut Publication<'_>,
+    ) -> Result<Value> {
         let (parent, name) = self.parent(request.path)?;
         let original = self.base(&parent, &name, request.base)?;
         let text = request.text.ok_or_else(|| anyhow::anyhow!(DENIED))?;
@@ -710,20 +726,26 @@ impl Project {
         if let Some(original) = original {
             // Disarm automatic deletion BEFORE exchange: on every later error the
             // displaced inode survives. Never roll back over a possible third writer.
-            let (proposed, recovery) = stage.keep().map_err(|_| anyhow::anyhow!(DENIED))?;
-            let recovery_name = recovery
+            let recovery_name = stage
+                .path()
                 .file_name()
                 .and_then(|s| s.to_str())
-                .ok_or_else(|| anyhow::anyhow!(DENIED))?;
+                .ok_or_else(|| anyhow::anyhow!(DENIED))?
+                .to_owned();
             #[cfg(test)]
             commit_hook("before-exchange");
-            exchange(recovery_dir, recovery_name, &parent, &name)?;
+            // El temporal solo queda desarmado tras autorizar la publicación.
+            let proposed = publication.publish(|| {
+                let (proposed, _) = stage.keep().map_err(|_| anyhow::anyhow!(DENIED))?;
+                exchange(recovery_dir, &recovery_name, &parent, &name)?;
+                Ok(proposed)
+            })?;
             parent.sync_all()?;
             recovery_dir.sync_all()?;
             #[cfg(test)]
             commit_hook("after-exchange");
             let displaced = self
-                .base(recovery_dir, recovery_name, request.base)?
+                .base(recovery_dir, &recovery_name, request.base)?
                 .ok_or_else(|| anyhow::anyhow!(DENIED))?;
             ensure!(
                 same_file(&original, &displaced)
@@ -743,14 +765,32 @@ impl Project {
             // Retain even a clean base. Deleting it could discard a later write
             // through an old descriptor or a replacement of the recovery name.
         } else {
-            stage
-                .persist_noclobber(destination)
-                .map_err(|_| anyhow::anyhow!(DENIED))?;
+            #[cfg(test)]
+            commit_hook("before-create");
+            publication.publish(|| {
+                stage
+                    .persist_noclobber(destination)
+                    .map_err(|_| anyhow::anyhow!(DENIED))?;
+                Ok(())
+            })?;
+            #[cfg(test)]
+            commit_hook("after-create");
         }
         parent.sync_all()?;
         recovery_dir.sync_all()?;
         Ok(json!({"path": request.path, "sha256": digest(text)}))
     }
+}
+
+#[cfg(test)]
+fn execute(root: &Path, tool: &str, input: &Value, home: &Path) -> Result<Value> {
+    execute_checked(
+        root,
+        tool,
+        input,
+        home,
+        &mut Publication::new(&std::sync::atomic::AtomicBool::new(false)),
+    )
 }
 
 #[cfg(test)]

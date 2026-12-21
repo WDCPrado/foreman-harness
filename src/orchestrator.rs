@@ -27,6 +27,7 @@ pub struct Session {
     selected: Option<Value>,
     previous: Option<Value>,
     reads: HashMap<String, Value>,
+    changes: Vec<&'static str>,
 }
 
 fn clients(home: &std::path::Path) -> Result<Vec<String>> {
@@ -56,6 +57,7 @@ impl Session {
             selected: None,
             previous: None,
             reads: HashMap::new(),
+            changes: Vec::new(),
         })
     }
     pub fn options(&self) -> Result<Value> {
@@ -165,6 +167,7 @@ impl Session {
                     "Falta evidencia breve"
                 );
                 let updated = flow::chat_complete(&self.home, &self.scope(cancel), &job, arg)?;
+                self.changes.push("La etapa ya se confirmó.");
                 self.clear();
                 if updated["status"] == "Done" {
                     self.work = None;
@@ -176,6 +179,10 @@ impl Session {
         Ok(self.status())
     }
 
+    pub fn change_notice(&self) -> Option<String> {
+        (!self.changes.is_empty()).then(|| self.changes.join(" "))
+    }
+
     pub fn prompt(
         &mut self,
         text: &str,
@@ -183,6 +190,7 @@ impl Session {
         mut permit: impl FnMut(&str, &str, &str) -> Result<bool>,
         mut generate: impl FnMut(&str, &str, &AtomicBool) -> Result<String>,
     ) -> Result<String> {
+        self.changes.clear();
         ensure!(!text.is_empty() && text.len() <= 65536, "Revisa el mensaje");
         ensure!(!cancel.load(Ordering::Acquire), "Turno cancelado");
         if text.starts_with('/') {
@@ -214,7 +222,14 @@ impl Session {
                 .map(|(status, _)| *status)
                 .unwrap_or("failed"),
         )?;
-        answer.map(|(_, text)| text)
+        answer.map(|(status, text)| {
+            if status != "ok" {
+                if let Some(changes) = self.change_notice() {
+                    return format!("{changes} {text}").trim_end().to_owned();
+                }
+            }
+            text
+        })
     }
 
     fn check(&self, job: &Value, cancel: &AtomicBool) -> Result<()> {
@@ -310,7 +325,25 @@ impl Session {
                 let tool = decision["tool"].as_str().unwrap_or("");
                 let domain = decision["domain"].as_str().unwrap_or("");
                 let start = Instant::now();
-                let result = self.perform(job, &decision, cancel, permit);
+                let mut publication = crate::safe::Publication::new(cancel);
+                let result = self.perform(job, &decision, cancel, permit, &mut publication);
+                if publication.applied() {
+                    let note=match (tool,decision["input"]["sha256"].is_null()){
+                        ("memory-propose",_)=>"Se guardó una propuesta de memoria pendiente de aprobación.",
+                        ("write-file",true)=>"Se aplicó la creación de un archivo.",
+                        _=>"Se aplicó el reemplazo del archivo. Revisa el destino y la copia desplazada en recovery/ del directorio privado de Foreman.",
+                    };
+                    self.changes.push(note);
+                    if result.is_err() {
+                        self.changes.push("La verificación posterior falló. Comprueba los cambios antes de reintentar.");
+                        self.clear();
+                    }
+                }
+                let status = match (result.is_ok(), publication.applied()) {
+                    (true, _) => "ok",
+                    (false, true) => "applied_unverified",
+                    (false, false) => "blocked",
+                };
                 let action = match tool {
                     "memory-read" => "memory_read",
                     "memory-propose" => "memory_propose",
@@ -320,17 +353,32 @@ impl Session {
                     "write-file" => "write_file",
                     _ => "acp_tool",
                 };
-                flow::audit(
+                if flow::audit(
                     &self.home,
                     job,
                     &self.model,
                     action,
                     Some(domain),
                     start,
-                    if result.is_ok() { "ok" } else { "blocked" },
-                )?;
+                    status,
+                )
+                .is_err()
+                {
+                    let outcome = if status == "applied_unverified" {
+                        status
+                    } else {
+                        "failed"
+                    };
+                    return Ok((
+                        outcome,
+                        "Falló la auditoría de la operación. El turno se detuvo.".into(),
+                    ));
+                }
                 let Ok(data) = result else {
-                    return Ok(("blocked","Foreman bloqueó la operación. Revisa el dominio, la etapa y el permiso. No se reintentó con otro cliente.".into()));
+                    if publication.applied() {
+                        return Ok((status, String::new()));
+                    }
+                    return Ok((status,"Foreman bloqueó la operación. Revisa el dominio, la etapa y el permiso. No se reintentó con otro cliente.".into()));
                 };
                 results.push(json!({"tool":tool,"domain":domain,"path":decision["input"]["path"],"data":data}));
             } else {
@@ -360,6 +408,7 @@ impl Session {
         decision: &Value,
         cancel: &AtomicBool,
         permit: &mut Permission<'_>,
+        publication: &mut crate::safe::Publication<'_>,
     ) -> Result<Value> {
         let tool = decision["tool"].as_str().context("Falta herramienta")?;
         let domain = decision["domain"].as_str().context("Falta dominio")?;
@@ -432,13 +481,14 @@ impl Session {
                         clients(&self.home)?.contains(&self.model),
                         "Cliente deshabilitado"
                     );
-                    domain_memory::apply(
+                    domain_memory::apply_checked(
                         &self.home,
                         job,
                         tool.trim_start_matches("memory-"),
                         &data,
                         &self.model,
                         None,
+                        publication,
                     )
                 })
             }
@@ -456,7 +506,7 @@ impl Session {
                             && clients(&self.home)?.contains(&self.model),
                         "Permiso revocado"
                     );
-                    project_files::execute(&self.root, tool, input, &self.home)
+                    project_files::execute_checked(&self.root, tool, input, &self.home, publication)
                 })?;
                 if tool == "read-file" {
                     self.reads.insert(path.into(), output["sha256"].clone());
@@ -517,7 +567,12 @@ pub fn chat(args: &[String]) -> Result<()> {
         );
         match result {
             Ok(response) => println!("{}", printable(&response)),
-            Err(_) => eprintln!("Foreman detuvo el turno. Revisa /status y /help."),
+            Err(_) => {
+                if let Some(note) = session.change_notice() {
+                    eprintln!("{note}");
+                }
+                eprintln!("Foreman detuvo el turno. Revisa /status y /help.");
+            }
         }
     }
     Ok(())

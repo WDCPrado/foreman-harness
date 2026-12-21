@@ -654,6 +654,10 @@ pub fn audit(
 ) -> Result<()> {
     let mut event = json!({"work":job["work"],"action":action,"date":crate::safe::now(),"step":job["step"],
         "client":client,"source":job["channel"],"durationMs":started.elapsed().as_millis(),"result":result});
+    if result == "applied_unverified" {
+        event["result"] = json!("failed");
+        event["effect"] = json!("applied_unverified");
+    }
     if let Some(id) = domain.filter(|id| {
         job["domains"]
             .as_array()

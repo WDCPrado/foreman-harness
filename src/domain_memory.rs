@@ -64,13 +64,20 @@ fn read(path: &Path, limit: usize) -> Result<String> {
     String::from_utf8(bytes).context("Memoria con texto inválido")
 }
 
-fn atomic(path: &Path, content: &str) -> Result<()> {
+fn atomic(path: &Path, content: &str, publication: &mut safe::Publication<'_>) -> Result<()> {
     safe::file_exists(path)?;
     let parent = path.parent().context("Ruta de memoria inválida")?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     temp.write_all(content.as_bytes())?;
     temp.as_file().sync_all()?;
-    temp.persist(path)?;
+    #[cfg(test)]
+    crate::project_files::commit_hook("before-proposal");
+    publication.publish(|| {
+        temp.persist(path)?;
+        Ok(())
+    })?;
+    #[cfg(test)]
+    crate::project_files::commit_hook("after-proposal");
     File::open(parent)?.sync_all()?;
     Ok(())
 }
@@ -140,6 +147,26 @@ pub fn apply(
     input: &Value,
     actor: &str,
     approval: Option<bool>,
+) -> Result<Value> {
+    apply_checked(
+        home,
+        job,
+        sub,
+        input,
+        actor,
+        approval,
+        &mut safe::Publication::new(&std::sync::atomic::AtomicBool::new(false)),
+    )
+}
+
+pub fn apply_checked(
+    home: &Path,
+    job: &Value,
+    sub: &str,
+    input: &Value,
+    actor: &str,
+    approval: Option<bool>,
+    publication: &mut safe::Publication<'_>,
 ) -> Result<Value> {
     let keys: &[&str] = match sub {
         "propose" => &["work", "domain", "note"],
@@ -242,7 +269,11 @@ pub fn apply(
                 serde_json::from_str(&read(&path, RECORD_LIMIT)?).context("Propuesta inválida")?;
             ensure!(previous == record, "La propuesta no coincide");
         } else {
-            atomic(&path, &(serde_json::to_string(&record)? + "\n"))?;
+            atomic(
+                &path,
+                &(serde_json::to_string(&record)? + "\n"),
+                publication,
+            )?;
         }
         return Ok(json!({"id":id,"status":"pending"}));
     }
@@ -288,7 +319,7 @@ pub fn apply(
             content.len() <= INDEX_LIMIT,
             "El índice de memoria supera el límite"
         );
-        atomic(&index, &content)?;
+        atomic(&index, &content, publication)?;
     }
     Ok(json!({"id":id,"status":"approved"}))
 }

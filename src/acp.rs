@@ -139,17 +139,33 @@ impl Chat {
                 crate::inference::generate,
             );
             let mut ready = idle.lock().unwrap();
+            let changes = session.change_notice();
             *ready = Some(session);
-            if turn.cancel.load(Ordering::Acquire) {
-                let _ = reply(&id, json!({"stopReason":"cancelled"}));
-            } else {
-                let text = answer.unwrap_or_else(|_| "Foreman detuvo el turno. Revisa /status, los permisos y la configuración local.".into());
-                let _ =
-                    message(&sid, &text).and_then(|_| reply(&id, json!({"stopReason":"end_turn"})));
+            let (text, reason) =
+                turn_response(answer, changes, turn.cancel.load(Ordering::Acquire));
+            if let Some(text) = text {
+                let _ = message(&sid, &text);
             }
+            let _ = reply(&id, json!({"stopReason":reason}));
         }));
         Ok(())
     }
+}
+
+// Una cancelación puede interrumpir el siguiente paso sin deshacer el anterior.
+pub(crate) fn turn_response(
+    answer: Result<String>,
+    changes: Option<String>,
+    cancelled: bool,
+) -> (Option<String>, &'static str) {
+    if cancelled {
+        return (changes, "cancelled");
+    }
+    let text=answer.unwrap_or_else(|_|{
+        let notice=changes.map_or(String::new(),|note|format!("{note} "));
+        format!("{notice}Foreman detuvo el turno. Revisa /status, los permisos y la configuración local.")
+    });
+    (Some(text), "end_turn")
 }
 
 #[derive(Default)]

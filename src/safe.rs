@@ -8,6 +8,34 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
+// Último punto de cancelación antes de publicar un archivo. Si falla un
+// sync o una verificación posterior, el cambio ya fue visible en disco.
+pub struct Publication<'a> {
+    cancel: &'a std::sync::atomic::AtomicBool,
+    applied: bool,
+}
+
+impl<'a> Publication<'a> {
+    pub fn new(cancel: &'a std::sync::atomic::AtomicBool) -> Self {
+        Self {
+            cancel,
+            applied: false,
+        }
+    }
+    pub fn publish<T>(&mut self, commit: impl FnOnce() -> Result<T>) -> Result<T> {
+        ensure!(
+            !self.cancel.load(std::sync::atomic::Ordering::Acquire),
+            "Turno cancelado"
+        );
+        let result = commit()?;
+        self.applied = true;
+        Ok(result)
+    }
+    pub fn applied(&self) -> bool {
+        self.applied
+    }
+}
+
 pub fn home() -> Result<PathBuf> {
     let root = PathBuf::from(env::var("HOME")?);
     ensure!(root.is_absolute(), "HOME debe ser absoluto");

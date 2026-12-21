@@ -24,6 +24,7 @@ fn fixture() -> (TempDir, Session) {
         work: None,
         selected: None,
         reads: HashMap::new(),
+        changes: Vec::new(),
         previous: None,
     };
     (tmp, session)
@@ -273,4 +274,256 @@ fn una_propuesta_no_se_aprueba_ni_se_escribe_con_bloqueo_ajeno() {
         )))
         .unwrap()
         .contains("bloqueó"));
+}
+
+#[test]
+fn las_credenciales_con_apostrofo_no_llegan_al_modelo_ni_a_la_auditoria() {
+    let (_tmp, mut s) = fixture();
+    set_tools(&s.home, json!(["read-file"]));
+    fs::write(
+        s.root.join("demo.txt"),
+        "postgresql://demo:pa'ss@localhost/db",
+    )
+    .unwrap();
+    let mut calls = 0;
+    let out = s
+        .prompt(
+            "software",
+            &AtomicBool::new(false),
+            |_, _, _| Ok(true),
+            |_, prompt, _| {
+                calls += 1;
+                assert!(
+                    !prompt.contains("pa'ss"),
+                    "El proveedor recibió credenciales"
+                );
+                Ok(request("read-file", json!({"path":"demo.txt"})))
+            },
+        )
+        .unwrap();
+    assert!(out.contains("bloqueó") && calls == 1);
+    assert!(!events(&s).to_string().contains("pa'ss"));
+}
+
+fn edit_script(n: usize) -> String {
+    match n {
+        1 => request("read-file", json!({"path":"demo.txt"})),
+        2 => request(
+            "write-file",
+            json!({"path":"demo.txt","text":"cambio","sha256":format!("{:x}",<sha2::Sha256 as sha2::Digest>::digest(b"reservado"))}),
+        ),
+        _ => "fin".into(),
+    }
+}
+
+#[test]
+fn una_escritura_aplicada_con_conflicto_se_informa_y_cuenta_como_fallo_de_verificacion() {
+    let (_tmp, mut s) = fixture();
+    set_tools(&s.home, json!(["read-file", "write-file"]));
+    let path = s.root.join("demo.txt");
+    let other = path.clone();
+    project_files::on_commit("before-exchange", move || {
+        fs::write(other, "ajeno").unwrap()
+    });
+    let mut calls = 0;
+    let answer = s
+        .prompt(
+            "software",
+            &AtomicBool::new(false),
+            |_, _, _| Ok(true),
+            |_, _, _| {
+                calls += 1;
+                Ok(edit_script(calls))
+            },
+        )
+        .unwrap();
+    assert_eq!(fs::read_to_string(path).unwrap(), "cambio");
+    let copy = fs::read_dir(s.home.join("recovery"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(fs::read_to_string(copy.path()).unwrap(), "ajeno");
+    assert!(
+        answer.contains("aplicó") && answer.contains("recovery") && !answer.contains("bloqueó"),
+        "{answer}"
+    );
+    assert_eq!(calls, 2);
+    let history = events(&s);
+    for event in history.as_array().unwrap().iter().rev().take(2) {
+        assert_eq!(event["result"], "failed");
+        assert_eq!(event["effect"], "applied_unverified");
+    }
+    assert!(!history.to_string().contains("demo.txt"));
+}
+
+#[test]
+fn cancelar_durante_la_preparacion_no_publica_archivos_ni_propuestas() {
+    for phase in ["before-create", "before-exchange", "before-proposal"] {
+        let (_tmp, mut s) = fixture();
+        set_tools(&s.home, json!(["read-file", "write-file"]));
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let late = cancel.clone();
+        project_files::on_commit(phase, move || late.store(true, Ordering::Release));
+        let mut calls = 0;
+        let _ = s.prompt(
+            "software",
+            &cancel,
+            |_, _, _| Ok(true),
+            |_, _, _| {
+                calls += 1;
+                Ok(match phase {
+                    "before-create" => request(
+                        "write-file",
+                        json!({"path":"nuevo.txt","text":"nuevo","sha256":null}),
+                    ),
+                    "before-proposal" => request("memory-propose", json!({"note":"ejemplo"})),
+                    _ => edit_script(calls),
+                })
+            },
+        );
+        assert!(cancel.load(Ordering::Acquire), "{phase}");
+        assert!(!s.root.join("nuevo.txt").exists());
+        assert_eq!(
+            fs::read_to_string(s.root.join("demo.txt")).unwrap(),
+            "reservado"
+        );
+        for dir in ["domains/software/proposals", "recovery"] {
+            if let Ok(mut entries) = fs::read_dir(s.home.join(dir)) {
+                assert!(entries.next().is_none(), "{phase}");
+            }
+        }
+    }
+}
+
+#[test]
+fn acp_informa_lo_que_quedo_guardado_antes_de_confirmar_la_cancelacion_tardia() {
+    for phase in ["after-create", "after-exchange", "after-proposal"] {
+        let (_tmp, mut s) = fixture();
+        s.channel = "acp";
+        set_tools(&s.home, json!(["read-file", "write-file"]));
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let late = cancel.clone();
+        project_files::on_commit(phase, move || late.store(true, Ordering::Release));
+        let mut calls = 0;
+        let result = s.prompt(
+            "software",
+            &cancel,
+            |_, _, _| Ok(true),
+            |_, _, _| {
+                calls += 1;
+                Ok(match phase {
+                    "after-create" => request(
+                        "write-file",
+                        json!({"path":"nuevo.txt","text":"nuevo","sha256":null}),
+                    ),
+                    "after-proposal" => {
+                        request("memory-propose", json!({"note":"ejemplo privado"}))
+                    }
+                    _ => edit_script(calls),
+                })
+            },
+        );
+        let (notice, reason) =
+            crate::acp::turn_response(result, s.change_notice(), cancel.load(Ordering::Acquire));
+        assert_eq!(reason, "cancelled");
+        let note = notice.unwrap();
+        assert!(!note.contains("ejemplo privado") && !note.contains("demo.txt"));
+        match phase {
+            "after-create" => {
+                assert!(note.contains("creación"));
+                assert_eq!(
+                    fs::read_to_string(s.root.join("nuevo.txt")).unwrap(),
+                    "nuevo"
+                );
+            }
+            "after-proposal" => {
+                assert!(note.contains("propuesta"));
+                assert_eq!(
+                    fs::read_dir(s.home.join("domains/software/proposals"))
+                        .unwrap()
+                        .count(),
+                    1
+                );
+            }
+            _ => {
+                assert!(note.contains("recovery"));
+                assert_eq!(
+                    fs::read_to_string(s.root.join("demo.txt")).unwrap(),
+                    "cambio"
+                );
+            }
+        }
+        let history = events(&s);
+        assert_eq!(
+            history.as_array().unwrap().iter().rev().nth(1).unwrap()["result"],
+            "ok"
+        );
+        assert_eq!(calls, if phase == "after-exchange" { 2 } else { 1 });
+        s.prompt("/status", &AtomicBool::new(false), no_consent, no_model)
+            .unwrap();
+        assert!(s.change_notice().is_none());
+    }
+}
+
+#[test]
+fn el_aviso_sobrevive_al_fallo_del_modelo_o_al_limite_de_turnos() {
+    for limit in [false, true] {
+        let (_tmp, mut s) = fixture();
+        set_tools(&s.home, json!(["read-file", "write-file"]));
+        let mut calls = 0;
+        let out = s
+            .prompt(
+                "software",
+                &AtomicBool::new(false),
+                |_, _, _| Ok(true),
+                |_, _, _| {
+                    calls += 1;
+                    match calls {
+                        1 => Ok(request(
+                            "write-file",
+                            json!({"path":"nuevo.txt","text":"nuevo","sha256":null}),
+                        )),
+                        _ if limit => Ok(request("read-file", json!({"path":"demo.txt"}))),
+                        _ => bail!("error de prueba"),
+                    }
+                },
+            )
+            .unwrap();
+        assert_eq!(calls, if limit { 6 } else { 2 });
+        assert!(out.contains("creación"), "{out}");
+        assert!(out.contains(if limit { "límite" } else { "inferencia" }));
+        assert_eq!(
+            fs::read_to_string(s.root.join("nuevo.txt")).unwrap(),
+            "nuevo"
+        );
+    }
+}
+
+#[test]
+fn si_falla_el_evento_de_escritura_el_turno_conserva_el_efecto_y_avisa() {
+    let (_tmp, mut s) = fixture();
+    set_tools(&s.home, json!(["read-file", "write-file"]));
+    let db = s.home.join("flow.sqlite");
+    let path = s.root.join("demo.txt");
+    project_files::on_commit("before-exchange", move || fs::write(path, "ajeno").unwrap());
+    let mut calls = 0;
+    let out=s.prompt("software",&AtomicBool::new(false),|tool,_,_|{
+        if tool=="write-file"{
+            Connection::open(&db)?.execute_batch("CREATE TRIGGER fail_write BEFORE INSERT ON events WHEN json_extract(NEW.data,'$.action')='write_file' BEGIN SELECT RAISE(FAIL,'fallo simulado'); END;")?;
+        }
+        Ok(true)
+    },|_,_,_|{
+        calls+=1;
+        Ok(edit_script(calls))
+    }).unwrap();
+    assert!(
+        out.contains("recovery") && out.contains("auditoría"),
+        "{out}"
+    );
+    let history = events(&s);
+    let turn = history.as_array().unwrap().last().unwrap();
+    assert_eq!(turn["action"], "acp_prompt");
+    assert_eq!(turn["result"], "failed");
+    assert_eq!(turn["effect"], "applied_unverified");
 }
