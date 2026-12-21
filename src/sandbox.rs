@@ -31,7 +31,12 @@ pub fn action(input: &Value) -> &'static str {
     }
 }
 
-pub fn run(home: &Path, job: &Value, input: &Value) -> Result<Value> {
+pub fn run(
+    home: &Path,
+    job: &Value,
+    input: &Value,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Value> {
     let domain = input["domain"].as_str().context("Indica el dominio")?;
     ensure!(
         job["work"] == input["work"]
@@ -57,7 +62,7 @@ pub fn run(home: &Path, job: &Value, input: &Value) -> Result<Value> {
     if tool != TOOL {
         return specialties::find(domain, tool)
             .context("Herramienta no registrada")?
-            .run(home, &input["input"]);
+            .run(home, &input["input"], check);
     }
     ensure!(
         input["input"].as_object().unwrap().len() == 1,

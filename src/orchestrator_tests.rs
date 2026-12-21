@@ -2727,3 +2727,138 @@ fn una_preferencia_malformada_o_enlazada_nunca_activa_full() {
     assert!(crate::permission_mode::command(&s.home, &["auto".into()]).is_err());
     assert_eq!(fs::read_to_string(&remote).unwrap(), r#"{"mode":"full"}"#);
 }
+
+// Se puede revocar incluso al mostrar el progreso. Antes de entregar datos,
+// enviar una consulta o publicar una propuesta, debe seguir vigente el permiso.
+#[test]
+fn revocar_al_anunciar_el_modelo_evita_que_reciba_la_nota_previa() {
+    for at_sqlite in [false, true] {
+        use std::sync::atomic::AtomicUsize;
+        let (_tmp, mut s) = fixture();
+        notas_de_dominio(&mut s);
+        let home = s.home.clone();
+        let seen = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = seen.clone();
+        s.on_call = Some(Box::new(move |event| {
+            if matches!(event, Activity::Model { .. })
+                && counter.fetch_add(1, Ordering::Relaxed) == 1
+            {
+                let home = home.clone();
+                let revoke = move || {
+                    crate::permission_mode::command(&home, &["preguntar".into()]).unwrap();
+                };
+                if at_sqlite {
+                    project_files::on_commit("revision-obtenida", revoke);
+                } else {
+                    revoke();
+                }
+            }
+        }));
+        let mut calls = 0;
+        let result = s.prompt(
+            "software",
+            &AtomicBool::new(false),
+            no_consent,
+            |_, _, prompt, _| {
+                calls += 1;
+                assert!(
+                    !prompt.contains("INDICE-LOCAL"),
+                    "se entregó el índice privado al proveedor"
+                );
+                Ok(request("project-note", json!({})))
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(seen.load(Ordering::Relaxed), 2);
+        assert_eq!(calls, 1);
+        assert_eq!(
+            crate::permission_mode::command(&s.home, &[]).unwrap()["mode"],
+            "preguntar"
+        );
+    }
+}
+
+#[test]
+fn revocar_antes_de_publicar_la_propuesta_impide_guardarla() {
+    for phase in ["transaccion-memoria", "before-proposal"] {
+        let (_tmp, mut s) = fixture();
+        notas_de_dominio(&mut s);
+        let home = s.home.clone();
+        project_files::on_commit(phase, move || {
+            crate::permission_mode::command(&home, &["preguntar".into()]).unwrap();
+        });
+        let _ = s.prompt(
+            "software",
+            &AtomicBool::new(false),
+            no_consent,
+            |_, _, _, _| {
+                Ok(request(
+                    "memory-propose",
+                    json!({"note":"propuesta de prueba"}),
+                ))
+            },
+        );
+        assert_eq!(
+            crate::permission_mode::command(&s.home, &[]).unwrap()["mode"],
+            "preguntar"
+        );
+        assert_eq!(
+            fs::read_dir(s.home.join("domains/software/proposals")).map_or(0, Iterator::count),
+            0
+        );
+        assert!(s.changes.is_empty());
+    }
+}
+
+#[test]
+fn revocar_o_cancelar_al_anunciar_la_busqueda_impide_enviarla() {
+    for revoke in [true, false] {
+        let (_tmp, mut s) = fixture();
+        let domain = "ai-research";
+        domains::command(&s.home, &["init".into()], &json!({"id":domain})).unwrap();
+        let mut policy = domains::policy(&s.home, domain).unwrap();
+        policy["tools"] = json!(["search-papers"]);
+        fs::write(
+            s.home.join("domains/ai-research/policy.json"),
+            policy.to_string(),
+        )
+        .unwrap();
+        crate::permission_mode::command(&s.home, &["full".into()]).unwrap();
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let home = s.home.clone();
+        s.on_call = Some(Box::new(move |event| {
+            if matches!(event, Activity::Executing) {
+                if revoke {
+                    crate::permission_mode::command(&home, &["preguntar".into()]).unwrap();
+                } else {
+                    flag.store(true, Ordering::Release);
+                }
+            }
+        }));
+        project_files::on_commit("before-crossref", || {
+            panic!("la consulta alcanzó el transporte")
+        });
+        let _=s.prompt("publicaciones de IA",&cancel,no_consent,|_,_,_,_|{
+            Ok(json!({"action":"tool","domain":domain,"tool":"search-papers","input":{"query":"public test"}}).to_string())
+        });
+        let log = events(&s);
+        let event = log
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["action"] == "run_search_papers")
+            .unwrap();
+        assert_eq!(
+            event["result"],
+            if revoke { "blocked" } else { "cancelled" }
+        );
+        assert_eq!(cancel.load(Ordering::Acquire), !revoke);
+        if revoke {
+            assert_eq!(
+                crate::permission_mode::command(&s.home, &[]).unwrap()["mode"],
+                "preguntar"
+            );
+        }
+    }
+}

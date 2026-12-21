@@ -147,10 +147,10 @@ impl Specialty {
         }
     }
 
-    pub fn run(&self, home: &Path, input: &Value) -> Result<Value> {
+    pub fn run(&self, home: &Path, input: &Value, check: &dyn Fn() -> Result<()>) -> Result<Value> {
         let limit = self.limit(&domains::memory_folder(home, self.domain)?)?;
         let result = if self.tool == "search-papers" {
-            papers::search(papers::query(input, limit)?)?
+            papers::search(papers::query(input, limit)?, check)?
         } else {
             calculations::run(self.tool, input, limit)?
         };

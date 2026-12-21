@@ -32,7 +32,7 @@ pub fn query(input: &Value, limit: usize) -> Result<&str> {
 }
 
 /// No hereda proxy, credenciales, certificados del sistema ni URLs del cliente.
-pub fn search(text: &str) -> Result<Value> {
+pub fn search(text: &str, check: &dyn Fn() -> Result<()>) -> Result<Value> {
     // Revalidación para quienes llamen esta función sin pasar por `query`.
     query(&json!({"query": text}), QUERY_LIMIT)?;
     let agent = ureq::Agent::config_builder()
@@ -44,6 +44,43 @@ pub fn search(text: &str) -> Result<Value> {
         .user_agent("Foreman/0.3 (public metadata)")
         .build()
         .new_agent();
+    let text = text.to_owned();
+    interruptible(agent, check, move |agent| fetch(agent, &text))
+}
+
+// Un agente HTTP por búsqueda. Al retirar el permiso, cierra también el socket
+// que espera cabeceras o cuerpo. No se reutiliza la conexión en otro chat.
+fn interruptible(
+    agent: ureq::Agent,
+    check: &dyn Fn() -> Result<()>,
+    request: impl FnOnce(ureq::Agent) -> Result<Value> + Send + 'static,
+) -> Result<Value> {
+    use std::sync::mpsc::{sync_channel, RecvTimeoutError};
+    let (tx, rx) = sync_channel(1);
+    let worker = agent.clone();
+    check()?;
+    #[cfg(test)]
+    crate::project_files::commit_hook("before-crossref");
+    std::thread::Builder::new().spawn(move || {
+        let _ = tx.send(request(worker));
+    })?;
+    loop {
+        let received = rx.recv_timeout(Duration::from_millis(50));
+        if let Err(error) = check() {
+            agent.shutdown();
+            return Err(error);
+        }
+        match received {
+            Ok(response) => return response,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(anyhow!("La consulta de Crossref se interrumpió"))
+            }
+        }
+    }
+}
+
+fn fetch(agent: ureq::Agent, text: &str) -> Result<Value> {
     // `query` codifica los parámetros; nunca se concatena texto a la URL.
     let mut response = agent
         .get("https://api.crossref.org/works")
@@ -147,6 +184,53 @@ fn doi_url(doi: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelar_una_busqueda_en_curso_cierra_el_socket_antes_del_timeout() {
+        use std::io::Read;
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Instant;
+        // El servidor local recibe la consulta y espera sin responder.
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", socket.local_addr().unwrap());
+        let received = AtomicBool::new(false);
+        let agent = ureq::Agent::config_builder()
+            .proxy(None)
+            .timeout_global(Some(Duration::from_secs(5)))
+            .build()
+            .new_agent();
+        std::thread::scope(|scope| {
+            let peer = scope.spawn(|| {
+                let (mut tcp, _) = socket.accept().unwrap();
+                tcp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut buf = [0u8; 1024];
+                let mut n = 0;
+                while !buf[..n].ends_with(b"\r\n\r\n") {
+                    let read = tcp.read(&mut buf[n..]).unwrap();
+                    assert!(read > 0);
+                    n += read;
+                }
+                received.store(true, Ordering::Release);
+                assert_eq!(tcp.read(&mut buf).unwrap(), 0, "sigue abierta la conexión");
+            });
+            let start = Instant::now();
+            let result = interruptible(
+                agent,
+                &|| {
+                    ensure!(!received.load(Ordering::Acquire), "permiso retirado");
+                    Ok(())
+                },
+                move |client| {
+                    client.get(url).call()?;
+                    Ok(Value::Null)
+                },
+            );
+            assert_eq!(result.unwrap_err().to_string(), "permiso retirado");
+            peer.join().unwrap();
+            assert!(start.elapsed() < Duration::from_secs(2));
+        });
+    }
 
     // Tabla: consulta única, pública, no vacía, sin controles, máximo básico
     // y local (incluidos los bordes). Respuesta: DOI único y URL del host fijo.

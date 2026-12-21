@@ -1,5 +1,5 @@
-//! Contrato: solo terminal admite FIFO (16 en cola o respuestas diferidas), nunca comandos ni cambios
-//! de cliente; cancelar termina pendientes y permiso; Linear conserva rechazo.
+//! Solo terminal admite FIFO (16 pendientes o completados) y difiere hasta 16 rechazos
+//! de prompt por lote. Cancelar termina pendientes y permiso. Linear rechaza de inmediato.
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -140,6 +140,15 @@ impl Acp {
         assert_eq!(ask["method"], "session/request_permission");
         ask
     }
+    // El lector procesa el cambio de modo después de los prompts. Su respuesta
+    // delimita qué recibió Toad mientras el permiso seguía pendiente.
+    fn busy_barrier(&mut self, id: u64, sid: &str) -> Vec<Value> {
+        self.send(json!({"jsonrpc":"2.0","id":id,"method":"session/set_mode",
+            "params":{"sessionId":sid,"modeId":"claude"}}));
+        let (busy, notices) = self.response(id);
+        assert!(busy.get("error").is_some());
+        notices
+    }
 }
 impl Drop for Acp {
     fn drop(&mut self) {
@@ -169,6 +178,96 @@ fn terminal_anuncia_modos_y_sincroniza_seleccion_por_ambos_caminos() {
     assert!(acp.response(5).0.get("error").is_some());
 }
 
+// Tabla Toad: con permiso pendiente, solo avisos; al cerrar el lote,
+// un resultado por mensaje admitido y un error por cada rechazo.
+fn restricciones_toad(antes: &[Value], despues: &[Value], rechazados: &[u64]) -> Vec<&'static str> {
+    let mut fallos = vec![];
+    if antes.iter().any(|v| v.get("id").is_some()) {
+        fallos.push("Toad perdió Esc durante el turno");
+    }
+    let respuestas = despues
+        .iter()
+        .filter(|v| v.get("id").is_some())
+        .collect::<Vec<_>>();
+    if respuestas.len() != rechazados.len()
+        || rechazados.iter().any(|id| {
+            respuestas
+                .iter()
+                .filter(|v| v["id"] == *id && v["error"]["code"] == -32602)
+                .count()
+                != 1
+        })
+    {
+        fallos.push("Falta un rechazo o se respondió dos veces");
+    }
+    fallos
+}
+
+#[test]
+fn modelo_toad_conserva_esc_hasta_el_cierre_y_recibe_cada_error_una_vez() {
+    let rechazo = json!({"id":11,"error":{"code":-32602}});
+    let uno = std::slice::from_ref(&rechazo);
+    assert!(restricciones_toad(&[], uno, &[11]).is_empty());
+    assert_eq!(
+        restricciones_toad(uno, &[], &[11]),
+        [
+            "Toad perdió Esc durante el turno",
+            "Falta un rechazo o se respondió dos veces"
+        ]
+    );
+    assert_eq!(
+        restricciones_toad(&[], &[rechazo.clone(), rechazo], &[11]),
+        ["Falta un rechazo o se respondió dos veces"]
+    );
+}
+
+#[test]
+fn status_durante_un_permiso_conserva_esc_hasta_terminar_el_lote() {
+    let mut acp = Acp::start(&["--terminal"]);
+    let sid = acp.session(true);
+    let ask = acp.block(&sid);
+    acp.prompt(11, &sid, "/status");
+    let antes = acp.busy_barrier(12, &sid);
+    assert_eq!(restricciones_toad(&antes, &[], &[]), Vec::<&str>::new());
+    acp.send(json!({"jsonrpc":"2.0","id":ask["id"],"result":{"outcome":{"outcome":"selected","optionId":"reject"}}}));
+    let (reply, notices) = acp.response(10);
+    assert!(notices.iter().all(|v| v.get("id").is_none()));
+    assert_eq!(reply["result"]["stopReason"], "end_turn");
+    acp.prompt(13, &sid, "/status");
+    let (status, despues) = acp.response(13);
+    assert_eq!(
+        restricciones_toad(&antes, &despues, &[11]),
+        Vec::<&str>::new()
+    );
+    assert_eq!(status["result"]["stopReason"], "end_turn");
+}
+
+#[test]
+fn al_superar_dieciseis_rechazos_toad_cancela_el_lote_y_recupera_la_sesion() {
+    let mut acp = Acp::start(&["--terminal"]);
+    let sid = acp.session(true);
+    acp.block(&sid);
+    acp.prompt(11, &sid, "pendiente");
+    for id in 20..36 {
+        acp.prompt(id, &sid, "/status");
+    }
+    let antes = acp.busy_barrier(12, &sid);
+    assert_eq!(restricciones_toad(&antes, &[], &[]), Vec::<&str>::new());
+    acp.prompt(36, &sid, "/status");
+    for id in [10, 11] {
+        let (reply, notices) = acp.response(id);
+        assert!(notices.iter().all(|v| v.get("id").is_none()));
+        assert_eq!(reply["result"]["stopReason"], "cancelled");
+    }
+    acp.prompt(40, &sid, "/status");
+    let (status, despues) = acp.response(40);
+    assert_eq!(
+        restricciones_toad(&antes, &despues, &(20..=36).collect::<Vec<_>>()),
+        Vec::<&str>::new()
+    );
+    assert_eq!(status["result"]["stopReason"], "end_turn");
+}
+
 #[test]
 fn cola_terminal_es_acotada_y_cancelar_descarta_pendientes_y_permiso() {
     let mut acp = Acp::start(&["--terminal"]);
@@ -178,11 +277,9 @@ fn cola_terminal_es_acotada_y_cancelar_descarta_pendientes_y_permiso() {
         acp.prompt(id, &sid, "mensaje pendiente");
     }
     acp.prompt(36, &sid, "desborde");
-    assert!(acp.response(36).0.get("error").is_some());
     acp.prompt(37, &sid, "/model claude");
-    assert!(acp.response(37).0.get("error").is_some());
-    acp.send(json!({"jsonrpc":"2.0","id":38,"method":"session/set_mode","params":{"sessionId":sid,"modeId":"claude"}}));
-    assert!(acp.response(38).0.get("error").is_some());
+    let antes = acp.busy_barrier(38, &sid);
+    assert_eq!(restricciones_toad(&antes, &[], &[]), Vec::<&str>::new());
     acp.send(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":sid}}));
     let mut ids = vec![];
     while ids.len() < 17 {
@@ -196,7 +293,12 @@ fn cola_terminal_es_acotada_y_cancelar_descarta_pendientes_y_permiso() {
     assert_eq!(&ids[1..], &(20..36).collect::<Vec<_>>());
     acp.send(json!({"jsonrpc":"2.0","id":ask["id"],"result":{"outcome":{"outcome":"selected","optionId":"allow-once"}}}));
     acp.prompt(40, &sid, "/status");
-    assert_eq!(acp.response(40).0["result"]["stopReason"], "end_turn");
+    let (status, despues) = acp.response(40);
+    assert_eq!(
+        restricciones_toad(&antes, &despues, &[36, 37]),
+        Vec::<&str>::new()
+    );
+    assert_eq!(status["result"]["stopReason"], "end_turn");
     let next = acp.block(&sid);
     assert_ne!(ask["id"], next["id"]);
     assert_ne!(

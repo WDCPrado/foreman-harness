@@ -559,12 +559,14 @@ impl Session {
     fn check(&self, job: &Value, cancel: &AtomicBool) -> Result<()> {
         ensure!(!cancel.load(Ordering::Acquire), "Turno cancelado");
         ensure!(
-            clients(&self.home)?.contains(&self.model),
-            "Cliente deshabilitado"
-        );
-        ensure!(
             self.active()?["revision"] == job["revision"],
             "Cambió el alcance"
+        );
+        #[cfg(test)]
+        project_files::commit_hook("revision-obtenida");
+        ensure!(
+            clients(&self.home)?.contains(&self.model),
+            "Cliente deshabilitado"
         );
         Ok(())
     }
@@ -709,11 +711,15 @@ impl Session {
             .context("Modelo de dominio no disponible")?;
         // Una política o guía local puede cambiar sin incrementar la revisión de SQLite.
         let current = || -> Result<()> {
+            // Obtener la revisión puede esperar a SQLite. Después de la espera
+            // se releen las políticas y, al final, la señal de cancelación.
+            self.check(job, cancel)?;
             ensure!(
                 self.inference_context(job)? == *context,
                 "Cambió la autorización del dominio"
             );
-            self.check(job, cancel)
+            ensure!(!cancel.load(Ordering::Acquire), "Turno cancelado");
+            Ok(())
         };
         current()?;
         let start = Instant::now();
@@ -722,35 +728,39 @@ impl Session {
         let mut preview = answer_preview::Preview::default();
         let mut batch = String::new();
         let mut last_frame: Option<Instant> = None;
-        let output = generate(
-            &self.model,
-            model,
-            prompt,
-            cancel,
-            &mut |part| {
-                if kind == "coordinator" && !revoked && !part.is_empty() {
-                    if let Some(text) = preview.push(part) {
-                        batch.push_str(&text);
-                        // Agrupar deltas de la misma pantalla para no releer la
-                        // política y SQLite por cada token. El final se valida entero.
-                        if last_frame.is_some_and(|t| t.elapsed().as_millis() < 40) {
-                            return;
-                        }
-                        revoked = current().is_err();
-                        if !revoked {
-                            self.notify(Activity::AnswerDelta(&batch));
-                            batch.clear();
-                            last_frame = Some(Instant::now());
+        // El canal puede bloquear al anunciar el modelo. Revalidar después
+        // del aviso, antes de entregar el prompt con resultados privados.
+        let output = current().map(|()| {
+            generate(
+                &self.model,
+                model,
+                prompt,
+                cancel,
+                &mut |part| {
+                    if kind == "coordinator" && !revoked && !part.is_empty() {
+                        if let Some(text) = preview.push(part) {
+                            batch.push_str(&text);
+                            // Agrupar deltas de la misma pantalla para no releer la
+                            // política y SQLite por cada token. El final se valida entero.
+                            if last_frame.is_some_and(|t| t.elapsed().as_millis() < 40) {
+                                return;
+                            }
+                            revoked = current().is_err();
+                            if !revoked {
+                                self.notify(Activity::AnswerDelta(&batch));
+                                batch.clear();
+                                last_frame = Some(Instant::now());
+                            }
                         }
                     }
-                }
-            },
-            &mut |actual| self.notify(Activity::ModelInfo(actual)),
-        );
+                },
+                &mut |actual| self.notify(Activity::ModelInfo(actual)),
+            )
+        });
         // Incluso si el proveedor falla, comprobar revocación y cancelación al regresar.
         let result = current().and_then(|()| {
             ensure!(!revoked,"Cambió la autorización del dominio");
-            let raw = output.map_err(|_| ModelFailure(format!(
+            let raw = output?.map_err(|_| ModelFailure(format!(
                 "Falló la inferencia con {} y el modelo {model} ({kind}). Revisa la sesión, el modelo y Bubblewrap. Se detuvo el turno sin cambiar de proveedor.",
                 self.model
             )))?;
@@ -914,7 +924,9 @@ impl Session {
                     let tool = decision["tool"].as_str().unwrap_or("");
                     let domain = decision["domain"].as_str().unwrap_or("");
                     let start = Instant::now();
-                    let mut publication = crate::safe::Publication::new(cancel);
+                    let before_publish = || self.check_access(job, context, cancel);
+                    let mut publication =
+                        crate::safe::Publication::new(cancel).revalidate(&before_publish);
                     // Solo se emiten identificadores conocidos. El modelo podría
                     // intentar incluir texto libre en un nombre inventado.
                     let known = context.access.tools[domain]
@@ -932,7 +944,21 @@ impl Session {
                     });
                     let result =
                         self.perform(job, context, &decision, cancel, permit, &mut publication);
-                    if publication.applied() {
+                    let applied = publication.applied();
+                    if let Ok(output) = &result {
+                        let path = decision["input"]["path"].as_str().unwrap_or("");
+                        match tool {
+                            "read-file" => {
+                                self.reads.insert(path.into(), output["sha256"].clone());
+                            }
+                            "write-file" => {
+                                self.reads.remove(path);
+                            }
+                            "project-shell" if applied => self.reads.clear(),
+                            _ => {}
+                        }
+                    }
+                    if applied {
                         let note = match (tool, decision["input"]["sha256"].is_null()) {
                             ("project-shell",_) => "Se aplicaron cambios del comando al proyecto. Comprueba los archivos antes de repetirlo.",
                             ("memory-propose", _) => "Se guardó una propuesta de memoria pendiente de aprobación.",
@@ -963,7 +989,7 @@ impl Session {
                     } else {
                         None
                     };
-                    let status = match (result.is_ok(), publication.applied()) {
+                    let status = match (result.is_ok(), applied) {
                         (false, false) if cancel.load(Ordering::Acquire) => "cancelled",
                         (false, false)
                             if result.as_ref().is_err_and(|e| e.is::<progress::Stage>()) =>
@@ -1043,7 +1069,7 @@ impl Session {
                     let data = match result {
                         Ok(data) => data,
                         Err(error) => {
-                            if publication.applied() {
+                            if applied {
                                 return Ok((status, String::new()));
                             }
                             if let Some(stage) = error.downcast_ref::<progress::Stage>() {
@@ -1074,8 +1100,26 @@ impl Session {
         ))
     }
 
+    // También se usa dentro de while_current, donde SQLite ya mantiene la
+    // revisión del encargo. No abrir otra transacción desde esta comprobación.
+    fn check_access(
+        &self,
+        job: &Value,
+        context: &InferenceContext,
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        ensure!(!cancel.load(Ordering::Acquire), "Turno cancelado");
+        ensure!(
+            clients(&self.home)?.contains(&self.model)
+                && self.catalog(job, &self.disabled)? == context.access,
+            "Permiso revocado"
+        );
+        ensure!(!cancel.load(Ordering::Acquire), "Turno cancelado");
+        Ok(())
+    }
+
     fn perform(
-        &mut self,
+        &self,
         job: &Value,
         context: &InferenceContext,
         decision: &Value,
@@ -1200,6 +1244,7 @@ impl Session {
         }
         allowed()?;
         self.notify(Activity::Executing);
+        allowed()?;
         match tool {
             "project-shell" => {
                 ensure!(automatic, "Falta acceso al proyecto");
@@ -1219,16 +1264,11 @@ impl Session {
                     if !changes.is_empty() {
                         allowed()?;
                         flow::while_current(&self.home, job, cancel, || {
-                            ensure!(
-                                clients(&self.home)?.contains(&self.model)
-                                    && self.catalog(job, &self.disabled)? == context.access,
-                                "Permiso revocado"
-                            );
+                            self.check_access(job, context, cancel)?;
                             workspace
                                 .apply(&self.root, &self.home, &changes, publication)
                                 .context(progress::Stage::Apply)
                         })?;
-                        self.reads.clear();
                     }
                     result["changes"] = json!(changes.len());
                 }
@@ -1240,21 +1280,12 @@ impl Session {
                 Ok(result)
             }
             "project-note" => flow::while_current(&self.home, job, cancel, || {
-                ensure!(
-                    clients(&self.home)?.contains(&self.model),
-                    "Cliente deshabilitado"
-                );
-                let note = self.catalog(job, &self.disabled)?.note;
-                ensure!(note == context.access.note, "Cambió la nota autorizada");
-                let note = note.context("Falta nota")?;
+                self.check_access(job, context, cancel)?;
+                let note = context.access.note.as_ref().context("Falta nota")?;
                 project_files::read_note(&note.vault, Some((&note.id, note.name(input)?)))
             }),
             "general-read" => flow::while_current(&self.home, job, cancel, || {
-                ensure!(
-                    clients(&self.home)?.contains(&self.model)
-                        && self.catalog(job, &self.disabled)? == context.access,
-                    "Cambió el acceso a la memoria"
-                );
+                self.check_access(job, context, cancel)?;
                 let vault = context
                     .access
                     .general
@@ -1268,10 +1299,9 @@ impl Session {
                     data["note"] = input["note"].clone();
                 }
                 flow::while_current(&self.home, job, cancel, || {
-                    ensure!(
-                        clients(&self.home)?.contains(&self.model),
-                        "Cliente deshabilitado"
-                    );
+                    #[cfg(test)]
+                    project_files::commit_hook("transaccion-memoria");
+                    self.check_access(job, context, cancel)?;
                     domain_memory::apply_checked(
                         &self.home,
                         job,
@@ -1288,24 +1318,13 @@ impl Session {
                     &self.home,
                     job,
                     &json!({"domain":domain,"tool":tool,"work":job["work"],"input":input}),
+                    &|| self.check_access(job, context, cancel),
                 )
             }
-            _ => {
-                let output = flow::while_current(&self.home, job, cancel, || {
-                    ensure!(
-                        self.catalog(job, &self.disabled)? == context.access
-                            && clients(&self.home)?.contains(&self.model),
-                        "Permiso revocado"
-                    );
-                    project_files::execute_checked(&self.root, tool, input, &self.home, publication)
-                })?;
-                if tool == "read-file" {
-                    self.reads.insert(path.into(), output["sha256"].clone());
-                } else if tool == "write-file" {
-                    self.reads.remove(path);
-                }
-                Ok(output)
-            }
+            _ => flow::while_current(&self.home, job, cancel, || {
+                self.check_access(job, context, cancel)?;
+                project_files::execute_checked(&self.root, tool, input, &self.home, publication)
+            }),
         }
     }
 }

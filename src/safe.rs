@@ -13,6 +13,7 @@ use tempfile::NamedTempFile;
 pub struct Publication<'a> {
     cancel: &'a std::sync::atomic::AtomicBool,
     applied: bool,
+    before_first: Option<&'a dyn Fn() -> Result<()>>,
 }
 
 impl<'a> Publication<'a> {
@@ -20,9 +21,21 @@ impl<'a> Publication<'a> {
         Self {
             cancel,
             applied: false,
+            before_first: None,
         }
     }
+    pub fn revalidate(mut self, check: &'a dyn Fn() -> Result<()>) -> Self {
+        self.before_first = Some(check);
+        self
+    }
     pub fn publish<T>(&mut self, commit: impl FnOnce() -> Result<T>) -> Result<T> {
+        // La preparación puede esperar un bloqueo. Verifica el permiso antes
+        // del primer cambio visible, sin interrumpir una publicación por lotes.
+        if !self.applied {
+            if let Some(check) = self.before_first {
+                check()?;
+            }
+        }
         ensure!(
             !self.cancel.load(std::sync::atomic::Ordering::Acquire),
             "Turno cancelado"
@@ -119,4 +132,20 @@ pub fn space(c: char) -> bool {
 
 pub fn trim(text: &str) -> &str {
     text.trim_matches(space)
+}
+
+#[cfg(test)]
+#[test]
+fn cancelar_mientras_se_revalida_impide_el_primer_cambio_visible() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let cancel = AtomicBool::new(false);
+    let check = || {
+        cancel.store(true, Ordering::Release);
+        Ok(())
+    };
+    let mut write = Publication::new(&cancel).revalidate(&check);
+    assert!(write
+        .publish(|| -> Result<()> { panic!("se publicó después de cancelar") })
+        .is_err());
+    assert!(!write.applied());
 }

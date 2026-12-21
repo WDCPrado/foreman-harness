@@ -809,7 +809,7 @@ fn managed(
             ),
             ("run", []) => (
                 crate::sandbox::action(input).to_string(),
-                crate::sandbox::run(home, &job, input),
+                crate::sandbox::run(home, &job, input, &|| Ok(())),
             ),
             _ => (
                 cmd.to_string(),

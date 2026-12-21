@@ -30,6 +30,14 @@ fn error(id: &Value, code: i32, message: &str) -> Result<()> {
     send(json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}}))
 }
 
+fn invalid_params(id: &Value) -> Result<()> {
+    error(
+        id,
+        -32602,
+        "Revisa la sesión, el perfil local y los parámetros",
+    )
+}
+
 pub fn token() -> Result<String> {
     let mut bytes = [0; 16];
     File::open("/dev/urandom")?.read_exact(&mut bytes)?;
@@ -280,6 +288,7 @@ struct ChatState {
     turn: Arc<Turn>,
     queue: VecDeque<QueuedPrompt>,
     completed: VecDeque<(Value, &'static str)>,
+    rejected: Vec<Value>,
 }
 
 impl ChatState {
@@ -352,6 +361,27 @@ impl StreamedAnswer {
 }
 
 impl Chat {
+    // En Toad 0.6.20 incluso un error de session/prompt desactiva Esc.
+    // Los rechazos solo guardan el ID y no quitan cupos a los mensajes válidos.
+    fn defer_rejection(&mut self, id: &Value) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.idle.is_some() {
+            return false;
+        }
+        if state.rejected.len() < QUEUE_LIMIT {
+            state.rejected.push(id.clone());
+            return true;
+        }
+        // Con el registro lleno, cancelar antes de esperar: el trabajador
+        // podría estar esperando un permiso que solo este lector puede resolver.
+        state.turn.cancel();
+        drop(state);
+        if let Some(worker) = self.thread.take() {
+            let _ = worker.join();
+        }
+        false
+    }
+
     fn cancel(&self) {
         let state = self.state.lock().unwrap();
         state.turn.cancel();
@@ -506,6 +536,9 @@ impl Chat {
                     for (id, reason) in state.completed.drain(..) {
                         let _ = reply(&id, json!({"stopReason":reason}));
                     }
+                    for id in state.rejected.drain(..) {
+                        let _ = invalid_params(&id);
+                    }
                     state.idle = Some(session);
                     break;
                 }
@@ -610,6 +643,7 @@ impl Server {
                             turn: Turn::new(self.terminal),
                             queue: VecDeque::new(),
                             completed: VecDeque::new(),
+                            rejected: Vec::new(),
                         })),
                         terminal: self.terminal,
                         thread: None,
@@ -627,11 +661,18 @@ impl Server {
                 | "session/set_model"
                 | "session/set_config_option"
                 | "session/set_mode"),
-            ) => self
-                .chats
-                .get_mut(sid)
-                .context("Sesión desconocida")?
-                .request(id, method, params),
+            ) => {
+                let chat = self.chats.get_mut(sid).context("Sesión desconocida")?;
+                let result = chat.request(id, method, params);
+                if result.is_err()
+                    && self.terminal
+                    && method == "session/prompt"
+                    && chat.defer_rejection(id)
+                {
+                    return Ok(());
+                }
+                result
+            }
             _ => error(id, -32601, "Método no disponible"),
         }
     }
@@ -679,11 +720,7 @@ pub fn serve(args: &[String]) -> Result<()> {
         match serde_json::from_slice::<Value>(&buffer) {
             Ok(req) => {
                 if server.handle(&req).is_err() {
-                    error(
-                        &req["id"],
-                        -32602,
-                        "Revisa la sesión, el perfil local y los parámetros",
-                    )?;
+                    invalid_params(&req["id"])?;
                 }
             }
             Err(_) => error(&Value::Null, -32700, "JSON inválido")?,
@@ -880,6 +917,7 @@ mod tests {
             turn: Turn::new(true),
             queue: VecDeque::new(),
             completed: VecDeque::new(),
+            rejected: Vec::new(),
         };
         let mut first = state();
         let second = state();
@@ -928,6 +966,7 @@ mod tests {
                 completed: (0..QUEUE_LIMIT - 1)
                     .map(|id| (json!(id), "end_turn"))
                     .collect(),
+                rejected: Vec::new(),
             })),
         };
         let params = json!({"sessionId":"prueba","prompt":[{"type":"text","text":"B"}]});

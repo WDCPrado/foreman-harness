@@ -13,9 +13,9 @@ Desde un clon con `fh setup` completado, ejecuta `./install-desktop.sh`. Requier
 | Alternar la barra lateral | Ctrl+B |
 | Consultar carpeta, accesos y modelos | `/status`, `/permisos`, `/models` |
 | Retomar un encargo de esta carpeta | `/work ID` |
-| Cancelar el turno y vaciar la cola | Esc |
+| Cancelar el turno y vaciar la cola | Esc dos veces en menos de tres segundos |
 
-Toad abre `fh acp --terminal` en el mismo directorio. Puedes escribir durante la respuesta y enviar hasta 16 mensajes adicionales en una tanda. El motor los procesa por orden. Espera a que termine para cambiar de modelo o enviar comandos de sesión. Para ver un diagnóstico semanal usa `fh eval` en la terminal. Linear sigue con `fh acp` y una petición simultánea por sesión.
+Toad abre `fh acp --terminal` en el mismo directorio. Puedes escribir durante la respuesta y enviar hasta 16 mensajes adicionales en una tanda. El motor los procesa por orden. Espera a que termine para cambiar de modelo o enviar comandos de sesión. Los comandos y mensajes que exceden la cola se rechazan al cerrar el turno para mantener Esc disponible. Si se acumulan más de 16 rechazos en una tanda, Foreman cancela esa tanda. Para ver un diagnóstico semanal usa `fh eval` en la terminal. Linear sigue con `fh acp` y una petición simultánea por sesión.
 
 El hilo muestra la coordinación una vez por turno, los subagentes, el tipo de operación, la duración y el resultado. La terminal recibe fragmentos de la respuesta del coordinador. Cuando el proveedor informa del modelo resuelto, Foreman actualiza el título. Los argumentos, los resultados internos y el razonamiento privado se omiten. Si el contexto supera 256 KiB, el motor retira contenidos de resultados antiguos, conserva su estado y avisa de la compactación. Conserva el último resultado completo. Al cancelar, revisa cualquier aviso de cambios ya aplicados.
 
@@ -84,7 +84,7 @@ La integración inicial usa las rutas de Arch Linux `/usr/bin/bwrap`, `/usr/lib/
 
 ### Quién concede acceso
 
-Ejecuta `fh permisos` en tu terminal para consultar el modo. Se guarda en el archivo privado `permissions.json` del perfil. Toad, `fh chat` y Linear consultan la misma preferencia si comparten `FH_HOME`. El motor vuelve a comprobarla antes de actuar. Un cambio durante una inferencia invalida esa operación.
+Ejecuta `fh permisos` en tu terminal para consultar el modo. Se guarda en el archivo privado `permissions.json` del perfil. Toad, `fh chat` y Linear consultan la misma preferencia si comparten `FH_HOME`. El motor vuelve a comprobarla antes de actuar. Un cambio durante una inferencia invalida esa operación. Si retiras el permiso o cancelas una búsqueda de Crossref en curso, Foreman corta la espera. Una consulta ya enviada puede haber llegado al servicio.
 
 | Selección en tu terminal | Acciones sin confirmación |
 | --- | --- |
