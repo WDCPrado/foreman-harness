@@ -17,7 +17,13 @@ impl Session {
     pub(super) fn permissions(&self) -> Result<String> {
         let job = self.permission_job()?;
         let access = self.catalog(&job, &self.disabled)?;
-        let mode = format!("Permisos · {}", access.mode.label());
+        let mut mode = format!("Permisos · {}", access.mode.label());
+        if self.disabled.contains("session-mcp") {
+            mode.push_str("\nConexiones MCP de la sesión y descargas desactivadas.");
+            if access.mode == crate::permission_mode::Mode::Cliente {
+                mode.push_str("\nHerramientas nativas adicionales desactivadas.");
+            }
+        }
         if self.work.is_none() && self.selected.is_none() && job["domains"] == json!([]) {
             return Ok(format!("{mode}\nSin encargo. Usa /new software y luego /permisos para consultar la política antes de empezar."));
         }
@@ -127,7 +133,7 @@ impl Session {
                 .map(str::to_owned)
                 .collect()
         };
-        if base.tools.as_object().is_none_or(|v| v.is_empty()) {
+        if base.tools.as_object().is_none_or(|v| v.is_empty()) && !self.native_enabled() {
             return Ok("Comando no disponible. Selecciona un dominio.".into());
         }
         let names = names_for(&base);
@@ -151,6 +157,9 @@ impl Session {
                         .map(str::to_owned),
                 );
                 next.extend(names.iter().cloned());
+                if self.native_enabled() {
+                    next.insert("session-mcp".to_owned());
+                }
                 false
             }
             ["quitar", name] if names.contains(*name) || PROJECT_ACTIONS.contains(name) => {
@@ -188,7 +197,16 @@ impl Session {
                 .cloned()
                 .collect::<Vec<_>>()
                 .join(", ");
-            let detail=format!("Durante esta conversación, incluyendo cambios de cliente y de dominio. Repositorio {}. Quitar restricciones de {restored}. Accesos que se recuperan ahora [{extra}]. Siguen vigentes las políticas locales. Las operaciones autónomas no volverán a pedir confirmación.",
+            let native = if self.disabled.contains("session-mcp") && !next.contains("session-mcp") {
+                if after.mode == crate::permission_mode::Mode::Cliente {
+                    "Se reactivan los MCP de sesión, los adjuntos de Linear y las herramientas nativas del cliente. Estas últimas pueden usar la red sin confirmación de Foreman. "
+                } else {
+                    "Se reactivan los MCP de sesión y los adjuntos de Linear con confirmación por operación. "
+                }
+            } else {
+                ""
+            };
+            let detail=format!("{native}Durante esta conversación, incluyendo cambios de cliente y de dominio. Repositorio {}. Quitar restricciones de {restored}. Accesos que se recuperan ahora [{extra}]. Siguen vigentes las políticas locales. Las operaciones autónomas no volverán a pedir confirmación.",
                 json!(self.root));
             accepted = permit(
                 "permission-restore",

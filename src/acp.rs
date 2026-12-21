@@ -444,7 +444,7 @@ impl Chat {
             );
         }
         let mut prompt = String::new();
-        let mut image = false;
+        let mut attachment = false;
         for block in params["prompt"].as_array().context("Falta el mensaje")? {
             if self.native && block["type"] == "image" {
                 ensure!(
@@ -454,7 +454,11 @@ impl Chat {
                         && block["data"].is_string(),
                     "Imagen no válida"
                 );
-                image = true;
+                attachment = true;
+                continue;
+            }
+            if self.native && matches!(block["type"].as_str(), Some("resource" | "resource_link")) {
+                attachment = true;
                 continue;
             }
             if self.terminal && block["type"] == "resource" {
@@ -464,20 +468,12 @@ impl Chat {
             prompt.push_str(block["text"].as_str().context("Se requiere texto")?);
         }
         ensure!(
-            (image || !prompt.trim().is_empty()) && prompt.len() <= 65536,
+            (attachment || !prompt.trim().is_empty()) && prompt.len() <= 65536,
             "Mensaje vacío o demasiado largo"
         );
         let queued = QueuedPrompt {
             blocks: if self.native {
-                Value::Array(
-                    params["prompt"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .filter(|block| block["type"] != "resource")
-                        .cloned()
-                        .collect(),
-                )
+                params["prompt"].clone()
             } else {
                 Value::Null
             },
@@ -536,7 +532,10 @@ impl Chat {
                                 stop = Some(reason);
                                 String::new()
                             }
-                            Err(err) if err.is::<crate::orchestrator::ModelUnavailable>() => {
+                            Err(err)
+                                if err.is::<crate::orchestrator::ModelUnavailable>()
+                                    || err.is::<crate::attachments::Failure>() =>
+                            {
                                 stop = Some("failed");
                                 err.to_string()
                             }
@@ -550,10 +549,14 @@ impl Chat {
                         };
                         (Ok(answer), changes)
                     } else if text == "/mcp" || text.starts_with("/mcp ") {
-                        let answer = mcp.inspect(text[4..].trim(), &turn.cancel, |name| {
+                        let answer = if !session.session_connections() {
+                            Ok("Conexiones MCP desactivadas en este chat.".to_owned())
+                        } else {
+                            mcp.inspect(text[4..].trim(), &turn.cancel, |name| {
                         turn.permission(&sid, "mcp-list", &format!("Consultar catálogo local de {name}"),
                             "Contar las herramientas de la primera página. No se ejecutará ninguna.")
-                    });
+                    })
+                        };
                         (answer, None)
                     } else {
                         let observer = turn.clone();
@@ -716,7 +719,7 @@ impl Server {
                 reply(
                     id,
                     json!({"protocolVersion":1,"agentInfo":{"name":"foreman","title":"Foreman","version":env!("CARGO_PKG_VERSION")},
-                    "agentCapabilities":{"loadSession":false,"promptCapabilities":if self.native {json!({"image":true})}else{json!({})},"mcpCapabilities":{"http":true}},"authMethods":[]}),
+                    "agentCapabilities":{"loadSession":false,"promptCapabilities":if self.native {json!({"image":true,"embeddedContext":true})}else{json!({})},"mcpCapabilities":{"http":true}},"authMethods":[]}),
                 )
             }
             _ if !self.initialized => error(id, -32002, "Inicializa ACP primero"),
@@ -747,7 +750,10 @@ impl Server {
                     Chat {
                         models_only: self.models_only,
                         native: session.native_enabled(),
-                        mcp: Arc::new(crate::mcp_http::Servers::from_acp(&params["mcpServers"])),
+                        mcp: Arc::new(crate::mcp_http::Servers::from_acp(
+                            &params["mcpServers"],
+                            session.native_enabled(),
+                        )),
                         state: Arc::new(Mutex::new(ChatState {
                             published: options["configOptions"].clone(),
                             idle: Some(session),
@@ -1089,7 +1095,7 @@ mod tests {
         let mut chat = Chat {
             models_only: false,
             native: false,
-            mcp: Arc::new(crate::mcp_http::Servers::from_acp(&json!([]))),
+            mcp: Arc::new(crate::mcp_http::Servers::from_acp(&json!([]), false)),
             terminal: true,
             thread: None,
             sender: None,

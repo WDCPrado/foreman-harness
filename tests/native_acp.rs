@@ -2122,3 +2122,88 @@ fn fh038_corruptos_y_referencias_exteriores_fallan_antes_del_modelo_y_el_chat_co
 }
 
 include!("cases/capabilities.rs");
+
+#[test]
+fn fh038_una_referencia_fuera_del_proyecto_no_inicia_un_encargo_y_el_excel_del_repo_se_lee() {
+    use base64::Engine;
+    let mut acp = Acp::iniciar(&[], &[CODEX]);
+    let home = acp.casa.path();
+    for d in [
+        "repo/.git",
+        "data/domains",
+        "data/domains/software",
+        "data/domains/software/brain",
+    ] {
+        let dir = home.join(d);
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    archivo(
+        &home.join("repo/.git/HEAD"),
+        "ref: refs/heads/main\n",
+        0o600,
+    );
+    let software = home.join("data/domains/software");
+    archivo(
+        &software.join("domain.json"),
+        r#"{"id":"software","title":"Software","keywords":["bug"]}"#,
+        0o600,
+    );
+    archivo(&software.join("GUIDE.md"), "Guía de prueba", 0o600);
+    archivo(
+        &software.join("policy.json"),
+        r#"{"memory":{"readers":["cli"],"proposers":["cli"],"writers":["cli"]},"tools":[],"projectTools":["list-files","read-file"],"autonomousProject":true}"#,
+        0o600,
+    );
+    let path = home.join("repo/libro.xlsx");
+    fs::write(
+        &path,
+        base64::prelude::BASE64_STANDARD
+            .decode(archivos_fh038()["xlsx"].as_str().unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    let blocks = |path: &Path| json!([{"type":"text","text":"FH038 revisa el bug"},{"type":"resource_link","name":"libro.xlsx","uri":format!("file://{}",path.display())}]);
+    let sid = acp.sesion("codex");
+    for wrong in [
+        Path::new("/fuera/otro.xlsx"),
+        path.with_file_name("inexistente.xlsx").as_path(),
+    ] {
+        assert!(acp.prompt(&sid, blocks(wrong)).0["error"].is_object());
+        acp.local(&sid, "/status", "sin encargo activo");
+    }
+    let (res, avisos) = acp.prompt(&sid, blocks(&path));
+    assert_eq!(res["result"]["stopReason"], "end_turn", "{avisos:?}");
+    assert!(restricciones_adjuntos_fh038(
+        &observacion_fh038(&avisos)["recursos"],
+        &["CELDA_FH038"]
+    )
+    .is_empty());
+}
+
+#[test]
+fn fh038_restaurar_cliente_advierte_del_acceso_de_red_y_rechazar_mantiene_la_restriccion() {
+    let mut acp = Acp::iniciar(&[], &[CODEX]);
+    archivo(
+        &acp.casa.path().join("data/permissions.json"),
+        r#"{"mode":"cliente"}"#,
+        0o600,
+    );
+    let sid = acp.sesion("codex");
+    acp.local(&sid, "/permisos quitar todo", "desactivadas");
+    acp.id += 1;
+    acp.enviar(json!({"jsonrpc":"2.0","id":acp.id,"method":"session/prompt","params":{"sessionId":sid,"prompt":texto("/permisos inicial")}}));
+    let permiso = acp.siguiente(Instant::now() + Duration::from_secs(3));
+    assert_eq!(permiso["method"], "session/request_permission");
+    let detalle = permiso["params"]["toolCall"]["content"][0]["content"]["text"]
+        .as_str()
+        .unwrap();
+    assert!(detalle.contains("herramientas nativas") && detalle.contains("usar la red"));
+    fh038_decidir(&mut acp, &permiso, false);
+    terminar_preview(&acp, vec![permiso]);
+    acp.local(
+        &sid,
+        "/permisos",
+        "Herramientas nativas adicionales desactivadas",
+    );
+}

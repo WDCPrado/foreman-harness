@@ -756,6 +756,55 @@ impl Session {
         self.active()
     }
 
+    fn check_tool(
+        &self,
+        job: &Value,
+        context: &InferenceContext,
+        cancel: &AtomicBool,
+        domain: &str,
+        tool: &str,
+    ) -> Result<()> {
+        self.check(job, cancel)?;
+        self.validate_tool(job, context, domain, tool)
+    }
+
+    fn validate_tool(
+        &self,
+        job: &Value,
+        context: &InferenceContext,
+        domain: &str,
+        tool: &str,
+    ) -> Result<()> {
+        if matches!(
+            tool,
+            "list-files"
+                | "read-file"
+                | "write-file"
+                | "project-note"
+                | "run-command"
+                | "project-shell"
+        ) {
+            let vault = private::vault(&self.home, &private::load_profile(&self.home)?)?;
+            for private in [&self.home, &vault] {
+                ensure!(
+                    !self.root.starts_with(private) && !private.starts_with(&self.root),
+                    "Carpeta privada"
+                );
+            }
+        }
+        ensure!(
+            self.inference_context(job)? == *context,
+            "Cambió la autorización del dominio"
+        );
+        ensure!(
+            context.access.tools[domain]
+                .as_array()
+                .is_some_and(|tools| tools.iter().any(|t| t == tool)),
+            "Operación no autorizada"
+        );
+        Ok(())
+    }
+
     fn check(&self, job: &Value, cancel: &AtomicBool) -> Result<()> {
         ensure!(!cancel.load(Ordering::Acquire), "Turno cancelado");
         ensure!(
@@ -1362,37 +1411,7 @@ impl Session {
         let tool = decision["tool"].as_str().context("Falta herramienta")?;
         let domain = decision["domain"].as_str().context("Falta dominio")?;
         let input = &decision["input"];
-        let allowed = || -> Result<()> {
-            self.check(job, cancel)?;
-            if matches!(
-                tool,
-                "list-files"
-                    | "read-file"
-                    | "write-file"
-                    | "project-note"
-                    | "run-command"
-                    | "project-shell"
-            ) {
-                let vault = private::vault(&self.home, &private::load_profile(&self.home)?)?;
-                for private in [&self.home, &vault] {
-                    ensure!(
-                        !self.root.starts_with(private) && !private.starts_with(&self.root),
-                        "Carpeta privada"
-                    );
-                }
-            }
-            ensure!(
-                self.inference_context(job)? == *context,
-                "Cambió la autorización del dominio"
-            );
-            ensure!(
-                context.access.tools[domain]
-                    .as_array()
-                    .is_some_and(|tools| tools.iter().any(|t| t == tool)),
-                "Operación no autorizada"
-            );
-            Ok(())
-        };
+        let allowed = || self.check_tool(job, context, cancel, domain, tool);
         allowed()?;
         let path = input["path"].as_str().unwrap_or("");
         let detail = match tool {

@@ -1,9 +1,9 @@
-//! MCP HTTP de Linear. La sesión ACP conserva los destinos en memoria.
-//! El catálogo requiere consentimiento. El puente nativo solo permite abrir previews.
+//! MCP HTTP local. La sesión ACP conserva los destinos en memoria.
+//! Cada operación nativa requiere consentimiento; Workbench solo abre previews.
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::{BufRead, BufReader, Read},
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
@@ -12,24 +12,99 @@ use std::{
 const VERSION: &str = "2025-03-26";
 const MAX_BODY: u64 = 1024 * 1024;
 
-pub struct Servers(BTreeMap<&'static str, Endpoint>);
+pub struct Servers(BTreeMap<String, Endpoint>, bool);
 
 impl Servers {
-    pub fn from_acp(value: &Value) -> Self {
+    pub fn from_acp(value: &Value, native: bool) -> Self {
         let mut servers = BTreeMap::new();
-        for name in ["linear", "linear_workbench"] {
-            let mut matches = value
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|v| v["name"] == name);
-            if let Some(server) = matches.next().and_then(Endpoint::parse) {
-                if matches.next().is_none() {
-                    servers.insert(name, server);
+        let entries = value.as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let mut counts = BTreeMap::new();
+        let mut workbench_urls = BTreeSet::new();
+        for entry in entries {
+            if let Some(name) = entry["name"]
+                .as_str()
+                .filter(|name| valid_server_name(name))
+            {
+                *counts.entry(name).or_insert(0usize) += 1;
+                if name == "linear_workbench" {
+                    if let Some(url) = Endpoint::url(entry) {
+                        workbench_urls.insert(url);
+                    }
                 }
             }
         }
-        Self(servers)
+        for entry in entries {
+            let Some(name) = entry["name"].as_str() else {
+                continue;
+            };
+            if (!native && !matches!(name, "linear" | "linear_workbench"))
+                || counts.get(name) != Some(&1)
+            {
+                continue;
+            }
+            if let Some(endpoint) = Endpoint::parse(entry) {
+                // El destino reservado sigue siendo Workbench aunque cambie el alias o bearer.
+                if name != "linear_workbench" && workbench_urls.contains(&endpoint.url) {
+                    continue;
+                }
+                servers.insert(name.to_owned(), endpoint);
+            }
+        }
+        Self(servers, native)
+    }
+
+    pub fn session_names(&self) -> Vec<String> {
+        self.0
+            .keys()
+            .filter(|name| self.1 && name.as_str() != "linear_workbench")
+            .cloned()
+            .collect()
+    }
+
+    pub fn session_operation(
+        &self,
+        tool: &str,
+        input: &Value,
+        cancel: &AtomicBool,
+        revalidate: impl Fn() -> Result<()>,
+    ) -> Result<Value> {
+        let name = input["server"].as_str().context("Falta servidor")?;
+        ensure!(
+            self.1 && name != "linear_workbench",
+            "Servidor no disponible"
+        );
+        let server = self.0.get(name).context("Servidor no disponible")?;
+        let (method, params) = match tool {
+            "list" => (
+                "tools/list",
+                match input.get("cursor") {
+                    Some(cursor) => json!({"cursor":cursor}),
+                    None => json!({}),
+                },
+            ),
+            "call" => (
+                "tools/call",
+                json!({"name":input["tool"],"arguments":input["arguments"]}),
+            ),
+            _ => bail!("Operación inválida"),
+        };
+        let mut reply = server.request(
+            cancel,
+            json!({"jsonrpc":"2.0","method":method,"id":2,"params":params}),
+            revalidate,
+        )?;
+        // Solo los campos públicos del resultado MCP; nunca metadatos de transporte.
+        let fields: &[&str] = if tool == "list" {
+            &["tools", "nextCursor"]
+        } else {
+            &["content", "isError", "structuredContent"]
+        };
+        reply
+            .as_object_mut()
+            .context("Resultado inválido")?
+            .retain(|key, _| fields.contains(&key.as_str()));
+        strip_metadata(&mut reply);
+        Ok(json!({"source":"session_mcp","server":name,"data":reply}))
     }
 
     pub fn has_preview(&self) -> bool {
@@ -40,7 +115,7 @@ impl Servers {
         &self,
         url: &str,
         cancel: &AtomicBool,
-        revalidate: impl FnOnce() -> Result<()>,
+        revalidate: impl Fn() -> Result<()>,
     ) -> Result<()> {
         ensure!(valid_preview_url(url), "URL inválida");
         let server = self.0.get("linear_workbench").context("Sin Workbench")?;
@@ -63,11 +138,16 @@ impl Servers {
         consent: impl FnOnce(&str) -> Result<bool>,
     ) -> Result<String> {
         if name.is_empty() {
-            let names = self.0.keys().copied().collect::<Vec<_>>().join(", ");
+            let names = self
+                .0
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
             return Ok(if names.is_empty() {
                 "Esta sesión no tiene servidores MCP locales compatibles.".into()
             } else {
-                format!("Servidores locales de Linear · {names}. Usa /mcp <nombre> para comprobar el catálogo.")
+                format!("Servidores MCP de la sesión · {names}. Usa /mcp <nombre> para comprobar el catálogo.")
             });
         }
         let Some(server) = self.0.get(name) else {
@@ -132,10 +212,7 @@ struct Endpoint {
 }
 
 impl Endpoint {
-    fn parse(value: &Value) -> Option<Self> {
-        if value["type"] != "http" {
-            return None;
-        }
+    fn url(value: &Value) -> Option<String> {
         let url = value["url"].as_str()?;
         let (port, path) = url.strip_prefix("http://127.0.0.1:")?.split_once('/')?;
         let port = port.parse::<std::num::NonZeroU16>().ok()?;
@@ -150,6 +227,14 @@ impl Endpoint {
                 return None;
             }
         }
+        Some(format!("http://127.0.0.1:{port}/{path}"))
+    }
+
+    fn parse(value: &Value) -> Option<Self> {
+        if value["type"] != "http" {
+            return None;
+        }
+        let url = Self::url(value)?;
         let [header] = value["headers"].as_array()?.as_slice() else {
             return None;
         };
@@ -165,7 +250,7 @@ impl Endpoint {
             return None;
         }
         Some(Self {
-            url: format!("http://127.0.0.1:{port}/{path}"),
+            url,
             authorization: authorization.into(),
         })
     }
@@ -183,7 +268,7 @@ impl Endpoint {
         &self,
         cancel: &AtomicBool,
         operation: Value,
-        revalidate: impl FnOnce() -> Result<()>,
+        revalidate: impl Fn() -> Result<()>,
     ) -> Result<Value> {
         let agent = ureq::Agent::config_builder()
             .proxy(None)
@@ -193,6 +278,7 @@ impl Endpoint {
             .build()
             .new_agent();
         let post = |body: Value, session: Option<&str>, protocol: Option<&str>| {
+            revalidate()?;
             ensure!(!cancel.load(Ordering::Acquire), "Cancelado");
             let mut request = agent
                 .post(&self.url)
@@ -241,7 +327,25 @@ impl Endpoint {
         ensure!(ack.status().as_u16() == 202, "Inicio rechazado");
         // La negociación pudo esperar aunque el consentimiento ya esté resuelto.
         revalidate()?;
-        result(send(operation)?, 2, |id| pong(id, Some(protocol)))
+        let method = operation["method"]
+            .as_str()
+            .context("Operación inválida")?
+            .to_owned();
+        let mut reply = result(send(operation)?, 2, |id| pong(id, Some(protocol)))?;
+        validate_reply(&method, &reply)?;
+        strip_metadata(&mut reply);
+        for private in [
+            Some(self.url.as_str()),
+            Some(self.authorization.as_str()),
+            self.authorization.strip_prefix("Bearer "),
+            session.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            ensure!(!contains_private(&reply, private), "Respuesta privada");
+        }
+        Ok(reply)
     }
 }
 
@@ -312,4 +416,200 @@ fn result(
         "Respuesta inválida"
     );
     Ok(value["result"].take())
+}
+
+fn strip_metadata(value: &mut Value) {
+    match value {
+        Value::Object(object) => {
+            object.remove("_meta");
+            for child in object.values_mut() {
+                strip_metadata(child);
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                strip_metadata(child);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn valid_server_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn contains_private(value: &Value, private: &str) -> bool {
+    match value {
+        Value::String(text) => text.contains(private),
+        Value::Number(n) => n.to_string().contains(private),
+        Value::Object(object) => object
+            .iter()
+            .any(|(key, child)| key.contains(private) || contains_private(child, private)),
+        Value::Array(items) => items.iter().any(|child| contains_private(child, private)),
+        _ => false,
+    }
+}
+
+fn validate_reply(method: &str, reply: &Value) -> Result<()> {
+    let valid = match method {
+        "tools/list" => {
+            reply["tools"].as_array().is_some_and(|tools| {
+                tools.iter().all(|tool| {
+                    tool["name"].as_str().is_some_and(|name| !name.is_empty())
+                        && tool["inputSchema"].is_object()
+                        && tool["inputSchema"]["type"] == "object"
+                        && tool.get("description").is_none_or(Value::is_string)
+                })
+            }) && reply.get("nextCursor").is_none_or(Value::is_string)
+        }
+        "tools/call" => {
+            reply["content"].as_array().is_some_and(|items| {
+                items.iter().all(|item| match item["type"].as_str() {
+                    Some("text") => item["text"].is_string(),
+                    Some("image" | "audio") => {
+                        item["data"].is_string() && item["mimeType"].is_string()
+                    }
+                    Some("resource_link") => item["uri"].is_string() && item["name"].is_string(),
+                    Some("resource") => {
+                        item["resource"]["uri"].is_string()
+                            && (item["resource"]["text"].is_string()
+                                || item["resource"]["blob"].is_string())
+                    }
+                    _ => false,
+                })
+            }) && reply.get("isError").is_none_or(Value::is_boolean)
+                && reply.get("structuredContent").is_none_or(Value::is_object)
+        }
+        _ => false,
+    };
+    ensure!(valid, "Resultado MCP inválido");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn endpoint(name: &str, port: &str) -> Value {
+        json!({"name":name,"type":"http","url":format!("http://127.0.0.1:{port}/mcp/demo"),
+            "headers":[{"name":"Authorization","value":"Bearer ficticio"}]})
+    }
+
+    // Tabla manual: un alias del destino Workbench nunca pertenece al catálogo genérico.
+    #[test]
+    fn alias_del_destino_workbench_se_excluyen_incluso_con_otro_bearer() {
+        let mut alias = endpoint("alias", "01234");
+        alias["headers"][0]["value"] = json!("Bearer otro-ficticio");
+        let servers = Servers::from_acp(
+            &json!([
+                endpoint("linear_workbench", "1234"),
+                alias,
+                endpoint("linear", "1235")
+            ]),
+            true,
+        );
+        assert_eq!(servers.session_names(), vec!["linear"]);
+        assert!(servers.has_preview());
+        let cancel = AtomicBool::new(false);
+        assert!(servers
+            .session_operation("call", &json!({"server":"alias"}), &cancel, || panic!(
+                "Un alias no puede iniciar HTTP"
+            ))
+            .is_err());
+    }
+
+    #[test]
+    fn cabeceras_incompatibles_no_habilitan_un_alias_de_workbench() {
+        let mut wb = endpoint("linear_workbench", "1234");
+        wb["headers"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name":"extra","value":"1"}));
+        let servers = Servers::from_acp(&json!([wb, endpoint("alias", "1234")]), true);
+        assert!(servers.session_names().is_empty());
+        assert!(!servers.has_preview());
+        assert!(contains_private(
+            &json!({"structuredContent":{"id":739152846.0}}),
+            "739152846"
+        ));
+        assert!(contains_private(
+            &json!({"structuredContent":{"id":739152846}}),
+            "739152846"
+        ));
+    }
+
+    #[test]
+    fn duplicados_y_entradas_largas_no_habilitan_destinos_ambiguos() {
+        let mut entries = vec![
+            endpoint("linear_workbench", "1234"),
+            endpoint("linear_workbench", "1235"),
+            endpoint("alias", "1235"),
+            endpoint("repetido", "1236"),
+            endpoint("repetido", "1237"),
+        ];
+        entries.extend((0..10000).map(|_| endpoint("repetido", "1236")));
+        entries.push(endpoint("independiente", "1238"));
+        let servers = Servers::from_acp(&json!(entries), true);
+        assert_eq!(servers.session_names(), vec!["independiente"]);
+        assert!(!servers.has_preview());
+        assert!(
+            Servers::from_acp(&json!([endpoint("independiente", "1238")]), false)
+                .session_names()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn secretos_con_escapes_se_detectan_en_textos_y_claves_decodificados() {
+        for secret in [r"ses\demo", "ses\"demo", r"Bearer cred\demo", "ses\tdemo"] {
+            let encoded =
+                json!({"content":[{"type":"text","text":format!("prefijo {secret}")}]}).to_string();
+            let decoded: Value = serde_json::from_str(&encoded).unwrap();
+            assert!(contains_private(&decoded, secret));
+            let mut keyed = json!({});
+            keyed[secret] = json!([1]);
+            assert!(contains_private(&keyed, secret));
+            assert!(!contains_private(
+                &json!({"content":[{"type":"text","text":"café 🧭"}]}),
+                secret
+            ));
+        }
+    }
+
+    #[test]
+    fn respuestas_ausentes_o_mal_tipadas_no_confirman_una_operacion() {
+        for (method, reply) in [
+            ("tools/list", json!({})),
+            ("tools/call", json!({})),
+            ("tools/list", json!({"tools":[{"name":"demo"}]})),
+            ("tools/list", json!({"tools":[],"nextCursor":3})),
+            ("tools/call", json!({"content":[{"type":"text","text":42}]})),
+            ("tools/call", json!({"content":[],"isError":"false"})),
+            ("tools/call", json!({"content":[],"structuredContent":[]})),
+        ] {
+            assert!(validate_reply(method, &reply).is_err(), "{method}: {reply}");
+        }
+        for (method, reply) in [
+            (
+                "tools/list",
+                json!({"tools":[{"name":"demo","inputSchema":{"type":"object"}}],"nextCursor":"siguiente"}),
+            ),
+            (
+                "tools/call",
+                json!({"content":[{"type":"text","text":"café 🧭"}],"isError":false}),
+            ),
+            ("tools/call", json!({"content":[],"isError":true})),
+            (
+                "tools/call",
+                json!({"content":[],"structuredContent":{"demo":1}}),
+            ),
+        ] {
+            assert!(validate_reply(method, &reply).is_ok(), "{method}: {reply}");
+        }
+    }
 }

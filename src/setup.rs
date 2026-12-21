@@ -152,7 +152,9 @@ pub fn doctor(home: &Path) -> Result<Value> {
     };
     let mut checks = inspect(home, &p, &p, false);
     checks.push(check("domains", || domains::check(home)));
-    Ok(report(home, &p, checks))
+    let mut result = report(home, &p, checks);
+    result["adapters"] = crate::adapters::check(home)?["adapters"].take();
+    Ok(result)
 }
 fn record(home: &Path, id: &str, status: &Value) -> Result<()> {
     let path = home.join("setup.jsonl");

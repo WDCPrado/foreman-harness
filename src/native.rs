@@ -1,6 +1,7 @@
 //! Un proceso ACP por conversación. El cliente lleva el historial y las decisiones.
 //! El único canal de operaciones sobre datos del host es el catálogo del encargo.
 use super::*;
+use crate::attachments::{self, Reference};
 use std::{
     io::{BufRead, BufReader, ErrorKind, Read},
     os::{
@@ -170,11 +171,49 @@ impl Turn<'_> {
     fn mcp(&mut self, request: &Value, context: &InferenceContext) -> Result<Option<Value>> {
         self.current(context)?;
         let mut stop = false;
-        let response = native_tools::respond_with_preview(
+        let mcp = self.mcp.filter(|_| self.session.session_connections());
+        let servers = mcp.map(|mcp| mcp.session_names()).unwrap_or_default();
+        let response = native_tools::respond_with_servers(
             request,
             context,
-            self.mcp.is_some_and(|mcp| mcp.has_preview()),
+            mcp.is_some_and(|mcp| mcp.has_preview()),
+            &servers,
             |domain, tool, input| {
+                if domain == "session_mcp" {
+                    let started = Instant::now();
+                    let mut status = "blocked";
+                    let output = (|| {
+                        self.current(context)?;
+                        let allowed = (self.permit)(
+                            "session_mcp",
+                            "Operación MCP externa",
+                            &visible_controls(&json!({"operation":tool,"input":input}).to_string()),
+                        )?;
+                        self.current(context)?;
+                        ensure!(allowed, "Operación rechazada");
+                        status = "failed";
+                        mcp.context("Sin servidor")?.session_operation(
+                            tool,
+                            &input,
+                            self.cancel,
+                            || self.current(context),
+                        )
+                    })();
+                    flow::audit(
+                        &self.session.home,
+                        self.job,
+                        &self.session.model,
+                        "session_mcp",
+                        None,
+                        started,
+                        if output.as_ref().is_ok_and(|v| v["data"]["isError"] != true) {
+                            "ok"
+                        } else {
+                            status
+                        },
+                    )?;
+                    return output;
+                }
                 if domain == "workbench" && tool == "preview" {
                     let url = input["url"].as_str().context("Falta URL")?;
                     let allowed =
@@ -238,13 +277,66 @@ fn check_selected_model(started: &Value, client: &str, requested: &str) -> Resul
     Ok(())
 }
 
+// La confirmación es el único evento que muestra argumentos. No copiar
+// credenciales ni metadatos del adaptador al historial o a la actividad.
+fn permission_detail(call: &Value) -> Option<String> {
+    let title = call["title"].as_str()?.trim();
+    if title.is_empty() {
+        return None;
+    }
+    let mut detail = title.to_owned();
+    if let Some(input) = call.get("rawInput").filter(|v| !v.is_null()) {
+        let safe = [
+            "command",
+            "cmd",
+            "args",
+            "cwd",
+            "url",
+            "path",
+            "file_path",
+            "query",
+            "pattern",
+            "destination",
+        ];
+        let object = input.as_object()?;
+        for key in safe {
+            if let Some(value) = object.get(key) {
+                detail.push_str(&format!("\n{key} = {value}"));
+            }
+        }
+        if detail == title && !object.is_empty() {
+            return None;
+        }
+    }
+    if detail == title
+        && matches!(
+            title.to_ascii_lowercase().as_str(),
+            "bash" | "shell" | "exec" | "command"
+        )
+    {
+        return None;
+    }
+    // Una URL firmada dentro de una orden podría ocultar argumentos
+    // o comandos posteriores al enmascararla. No autorizar a ciegas.
+    if attachments::signed_link(&detail) {
+        return None;
+    }
+    let detail = visible_controls(&detail);
+    (detail.len() <= 8192).then_some(detail)
+}
+
 impl Bridge {
     fn start(turn: &mut Turn<'_>, context: InferenceContext) -> Result<Self> {
         let dir = tempfile::Builder::new().prefix("fh-acp-").tempdir()?;
         let socket = dir.path().join("mcp.sock");
         let listener = UnixListener::bind(&socket)?;
         listener.set_nonblocking(true)?;
-        let guide = domains::guide_text(&context.scope);
+        let client_tools = context.access.mode == crate::permission_mode::Mode::Cliente
+            && turn.session.session_connections();
+        let mut guide = domains::guide_text(&context.scope);
+        if client_tools {
+            guide.push_str("\n/work es temporal. Para consultar y modificar el proyecto real usa las herramientas MCP de Foreman.\n");
+        }
         if !guide.is_empty() {
             use std::os::unix::fs::OpenOptionsExt;
             std::fs::OpenOptions::new()
@@ -263,6 +355,7 @@ impl Bridge {
             &turn.session.model,
             &model,
             &socket,
+            client_tools,
         )?;
         let mut child = command
             .stdin(Stdio::piped())
@@ -299,8 +392,19 @@ impl Bridge {
             new["mcpServers"] = json!([{"name":"foreman","command":"/usr/bin/socat",
                 "args":["STDIO","UNIX-CONNECT:/run/foreman.sock"],"env":[]}]);
             new["_meta"] = json!({"claudeCode":{"options":{"model":model,
-                "tools":["Agent","TodoWrite","TaskCreate","TaskList","TaskUpdate","TaskGet","ToolSearch"],
+                "permissionMode":"default",
                 "allowedTools":["mcp__foreman__*"],"allowDangerouslySkipPermissions":false}}});
+            if !client_tools {
+                new["_meta"]["claudeCode"]["options"]["tools"] = json!([
+                    "Agent",
+                    "TodoWrite",
+                    "TaskCreate",
+                    "TaskList",
+                    "TaskUpdate",
+                    "TaskGet",
+                    "ToolSearch"
+                ]);
+            }
         }
         let started = bridge.request(turn, "session/new", new)?;
         check_selected_model(&started, &turn.session.model, &model)?;
@@ -470,17 +574,17 @@ impl Bridge {
                 }
                 Some("session/request_permission") if ours => {
                     let p = &frame["params"];
-                    let title = p["toolCall"]["title"].as_str().unwrap_or("");
+                    let detail = permission_detail(&p["toolCall"]);
                     let once = p["options"]
                         .as_array()
                         .and_then(|opts| opts.iter().find(|o| o["kind"] == "allow_once"))
                         .and_then(|o| o["optionId"].as_str());
                     let mut outcome = json!({"outcome":"cancelled"});
-                    if let Some(id) = once {
+                    if let (Some(id), Some(detail)) = (once, detail) {
                         if (turn.permit)(
                             "native",
                             "Permitir una vez en el cliente aislado",
-                            &visible_controls(title),
+                            &detail,
                         )? {
                             outcome = json!({"outcome":"selected","optionId":id});
                         }
@@ -547,14 +651,93 @@ fn question_excerpt(blocks: &Value) -> String {
         .flatten()
         .filter_map(visible_text)
         .collect();
+    attachments::redact_links(&mut question);
     let start = question.ceil_char_boundary(question.len().saturating_sub(EXCERPT_BYTES));
     question.drain(..start);
     question
 }
 
 impl Session {
+    pub(crate) fn session_connections(&self) -> bool {
+        !self.disabled.contains("session-mcp")
+    }
+
     pub(crate) fn native_enabled(&self) -> bool {
         enabled(&self.home)
+    }
+
+    fn read_reference(
+        &mut self,
+        reference: Reference<'_>,
+        project: Option<&(Value, InferenceContext)>,
+        name: &str,
+        cancel: &AtomicBool,
+        permit: &mut Permission<'_>,
+    ) -> Result<(Vec<u8>, String)> {
+        match reference {
+            Reference::Linear(url) => {
+                // Rechazar un enlace en un chat nuevo no crea un encargo ni fija un dominio.
+                let check = || -> Result<()> {
+                    ensure!(
+                        self.session_connections()
+                            && !cancel.load(Ordering::Acquire)
+                            && clients(&self.home)?.contains(&self.model),
+                        attachments::Failure
+                    );
+                    if self.work.is_some() {
+                        self.active()?;
+                    }
+                    Ok(())
+                };
+                check()?;
+                let id = url.split('?').next().unwrap().rsplit('/').next().unwrap();
+                let detail=format!("Descargar {name} desde uploads.linear.app (archivo {id}) y compartir el contenido con {} en este chat.",self.model);
+                ensure!(
+                    permit("attachment", "Leer adjunto de Linear", &detail)?,
+                    attachments::Failure
+                );
+                check()?;
+                attachments::download(url)
+            }
+            Reference::Project(path) => {
+                let relative = std::path::Path::new(path)
+                    .strip_prefix(&self.root)?
+                    .to_str()
+                    .context("Ruta inválida")?;
+                let id = self.root_id.context("Sin proyecto")?;
+                let (job, context) = project.context("Sin autorización del proyecto")?;
+                let check = || {
+                    if self.work.is_some() {
+                        return self.check_tool(job, context, cancel, "software", "read-file");
+                    }
+                    ensure!(
+                        !cancel.load(Ordering::Acquire)
+                            && clients(&self.home)?.contains(&self.model),
+                        attachments::Failure
+                    );
+                    self.validate_tool(job, context, "software", "read-file")
+                };
+                check()?;
+                if !context
+                    .access
+                    .automatic
+                    .contains(&("software".into(), "read-file".into()))
+                {
+                    ensure!(
+                        permit(
+                            "read-file",
+                            "Leer adjunto del proyecto",
+                            &visible_controls(&format!("read-file {}", json!(relative)))
+                        )?,
+                        attachments::Failure
+                    );
+                    check()?;
+                }
+                let bytes = project_files::attachment(&self.root, id, relative)?;
+                check()?;
+                Ok((bytes, String::new()))
+            }
+        }
     }
 
     pub(crate) fn native_prompt(
@@ -567,6 +750,31 @@ impl Session {
         mut event: impl FnMut(Value) -> Result<()>,
     ) -> Result<&'static str> {
         self.changes.clear();
+        let start = Instant::now();
+        // Conservar el alcance de la primera lectura hasta el envío, incluso
+        // si se espera aprobación para un segundo adjunto.
+        let mut project_access = None;
+        let prepared = attachments::prepare(blocks, cancel, |reference, name| {
+            if matches!(reference, Reference::Project(_)) && project_access.is_none() {
+                // Todavía no crear el encargo. Una referencia inválida o
+                // rechazada no debe fijar el dominio del siguiente mensaje.
+                let job = if self.work.is_some() {
+                    self.active()?
+                } else {
+                    json!({"domains": self.route(text,self.selected.as_ref())?})
+                };
+                let context = self.inference_context(&job)?;
+                project_access = Some((job, context));
+            }
+            self.read_reference(
+                reference,
+                project_access.as_ref(),
+                name,
+                cancel,
+                &mut permit,
+            )
+        });
+        let blocks = &prepared.map_err(|_| attachments::Failure)?;
         let job = match self.prepare_job(text, cancel) {
             Ok(job) => job,
             Err(error) => {
@@ -578,9 +786,32 @@ impl Session {
                 return Err(error);
             }
         };
-        let mut recent = self.handoff.take();
-        let start = Instant::now();
+        if blocks
+            .as_array()
+            .is_some_and(|v| v.iter().any(|b| b["type"] == "resource"))
+        {
+            flow::audit(
+                &self.home,
+                &job,
+                &self.model,
+                "attachment_read",
+                None,
+                start,
+                "ok",
+            )?;
+        }
         let context = self.inference_context(&job)?;
+        if let Some((initial, before)) = project_access {
+            ensure!(
+                initial["domains"] == job["domains"]
+                    && before.access == context.access
+                    && (initial.get("revision").is_none()
+                        || initial["revision"] == job["revision"]),
+                attachments::Failure
+            );
+            self.check_tool(&job, &context, cancel, "software", "read-file")?;
+        }
+        let mut recent = self.handoff.take();
         let configured_model = context.scope["models"]["coordinator"]
             .as_str()
             .context("Falta el modelo")?
@@ -648,6 +879,7 @@ impl Session {
             };
             recent = recent.or(turn.pending);
             if reason == "end_turn" && !cancel.load(Ordering::Acquire) {
+                attachments::redact_links(&mut answer);
                 let question = question_excerpt(blocks);
                 if !question.is_empty() || !answer.is_empty() {
                     recent
@@ -679,5 +911,33 @@ impl Session {
             status,
         )?;
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn la_confirmacion_identifica_el_comando_sin_publicar_el_entorno() {
+        let signed = json!({"title":"Bash","rawInput":{"command":
+            "echo https://uploads.linear.app/a/b/c?signature=FICTICIA;pwd"}});
+        assert!(permission_detail(&signed).is_none());
+        for command in ["pwd", "mkdir /tmp/demo"] {
+            let call =
+                json!({"title":"Bash","rawInput":{"command":command,"env":{"KEY":"privado"}}});
+            let info = permission_detail(&call).unwrap();
+            assert!(info.contains(command) && !info.contains("privado"));
+        }
+        assert!(permission_detail(&json!({"title":"Bash"})).is_none());
+    }
+
+    #[test]
+    fn omitir_un_bloque_privado_no_reconstruye_la_firma_en_el_traspaso() {
+        let question = question_excerpt(&json!([
+            {"type":"text","text":"Lee https://uploads.linear.app/a/b/c?"},
+            {"type":"text","text":" ","annotations":{"audience":["assistant"]}},
+            {"type":"text","text":"signature=FICTICIA"}
+        ]));
+        assert_eq!(question, "Lee foreman://attachment");
     }
 }

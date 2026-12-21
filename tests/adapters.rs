@@ -200,6 +200,7 @@ fn cada_cliente_reporta_hook_ausente_rechaza_el_del_otro_y_reconoce_el_correcto(
             "Un hook del otro cliente no adapta {cliente}"
         );
         fixture.hook(cliente, correcto);
+        assert_eq!(fixture.diagnostico(&[cliente])["ok"], true);
         assert!(
             !falta(&fixture.diagnostico(&[cliente]), cliente, "hook"),
             "Corregir el hook quita ese faltante"
@@ -222,5 +223,115 @@ fn modo_nativo_reporta_lanzador_ausente_para_ambos_clientes_del_perfil() {
             !falta(&salida, cliente, "hook"),
             "El hook correcto no figura como faltante"
         );
+    }
+}
+
+#[test]
+fn hooks_respetan_comillas_path_y_wrapper_sin_ejecutarlos() {
+    let f = Fixture::nueva(&["claude"], false);
+    for (command, installed) in [
+        ("\"$HOME/bin/fh\" hook", true),
+        ("'${HOME}/bin/fh' hook", false),
+        ("'' fh hook", false),
+        ("/inexistente/fh hook", false),
+        ("flujo-log hook foreman -- fh hook", false),
+    ] {
+        f.hook("claude", command);
+        assert_eq!(
+            !falta(&f.diagnostico(&["claude"]), "claude", "hook"),
+            installed,
+            "{command}"
+        );
+    }
+    escribir(
+        &f.casa.path().join("bin/flujo-log"),
+        "#!/bin/sh\nexit 99\n",
+        0o700,
+    );
+    f.hook("claude", "flujo-log hook foreman -- fh hook");
+    assert_eq!(f.diagnostico(&["claude"])["ok"], true);
+    fs::remove_file(f.casa.path().join("bin/fh")).unwrap();
+    f.hook("claude", "fh hook");
+    assert!(falta(&f.diagnostico(&["claude"]), "claude", "hook"));
+}
+
+#[test]
+fn configuraciones_desactivadas_enlaces_fifo_y_archivos_grandes_no_instalan_hook() {
+    let f = Fixture::nueva(&["claude"], false);
+    let path = f.casa.path().join(".claude/settings.json");
+    f.hook("claude", "fh hook");
+    let mut v: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    v["disableAllHooks"] = json!(true);
+    escribir(&path, &v.to_string(), 0o600);
+    assert!(falta(&f.diagnostico(&["claude"]), "claude", "hook"));
+    fs::remove_file(&path).unwrap();
+    let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: name conserva una cadena C válida durante mkfifo.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    assert!(falta(&f.diagnostico(&["claude"]), "claude", "hook"));
+    fs::remove_file(&path).unwrap();
+    f.hook("claude", "fh hook");
+    let target = f.casa.path().join("saved.json");
+    fs::rename(&path, &target).unwrap();
+    std::os::unix::fs::symlink(target, &path).unwrap();
+    assert!(falta(&f.diagnostico(&["claude"]), "claude", "hook"));
+    fs::remove_file(&path).unwrap();
+    escribir(&path, &" ".repeat(1024 * 1024 + 1), 0o600);
+    assert!(falta(&f.diagnostico(&["claude"]), "claude", "hook"));
+}
+
+#[test]
+fn adaptadores_ficticios_y_oficiales_distinguen_instalacion_completa_y_parcial() {
+    let f = Fixture::nueva(&["codex", "claude"], true);
+    f.hook("codex", "fh hook --codex");
+    f.hook("claude", "fh hook");
+    let native = f.casa.path().join("data/native");
+    escribir(&native.join("bin/codex-acp"), "#!/bin/sh\nexit 99\n", 0o755);
+    let partial = f.diagnostico(&["codex", "claude"]);
+    assert!(!falta(&partial, "codex", "adapter"));
+    assert!(falta(&partial, "claude", "adapter"));
+    escribir(
+        &native.join("bin/claude-agent-acp"),
+        "#!/bin/sh\nexit 99\n",
+        0o755,
+    );
+    assert_eq!(f.diagnostico(&["codex", "claude"])["ok"], true);
+    fs::set_permissions(
+        native.join("bin/codex-acp"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    assert!(falta(
+        &f.diagnostico(&["codex", "claude"]),
+        "codex",
+        "adapter"
+    ));
+    fs::set_permissions(
+        native.join("bin/codex-acp"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    escribir(&native.join(".foreman"), "", 0o600);
+    for adapter in ["codex-acp", "claude-agent-acp"] {
+        let dir = native
+            .join("node_modules/@agentclientprotocol")
+            .join(adapter)
+            .join("dist");
+        fs::create_dir_all(&dir).unwrap();
+        escribir(&dir.join("index.js"), "// ficticio", 0o600);
+    }
+    assert_eq!(f.diagnostico(&["codex", "claude"])["ok"], true);
+    for (client, adapter) in [("codex", "codex-acp"), ("claude", "claude-agent-acp")] {
+        let entry = native
+            .join("node_modules/@agentclientprotocol")
+            .join(adapter)
+            .join("dist/index.js");
+        fs::remove_file(&entry).unwrap();
+        assert!(falta(
+            &f.diagnostico(&["codex", "claude"]),
+            client,
+            "adapter"
+        ));
+        escribir(&entry, "// ficticio", 0o600);
     }
 }

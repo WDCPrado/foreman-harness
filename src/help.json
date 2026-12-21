@@ -1,12 +1,12 @@
 {
   "pair": "Ejecuta cd ~/Projects && fh pair para elegir entre proyectos en OpenCode por Tailscale. Para compartir solo una carpeta, ejecuta fh pair allí. En el PC abre el proyecto con fh tui --opencode. Desde donde generaste el QR, fh pair --stop desconecta el teléfono y cierra las sesiones compartidas.",
-  "permisos": "fh permisos [preguntar|auto|full|politica]. Preferencia de este perfil para OpenCode, Toad, chat y Linear. /permisos muestra las acciones activas en el chat.",
+  "permisos": "fh permisos [preguntar|auto|full|cliente|politica]. Preferencia de este perfil para OpenCode, Toad, chat y Linear. En ACP nativo, cliente permite que cada CLI gestione sus herramientas y su red. /permisos muestra las acciones activas en el chat.",
   "tui": "fh tui [--opencode] [codex|claude]. Instala OpenCode con ./install-desktop.sh --opencode o Toad con ./install-desktop.sh. Cambia de cliente con el selector de la interfaz. /status muestra el cliente y /permisos los accesos",
   "chat": "Conversación en terminal con el mismo motor de ACP. fh chat [codex|claude], /help y /exit",
   "acp": "Agente opcional de Foreman por stdio para Linear. Usa fh linear agent para ver la configuración. Instala sesiones nativas con ./install-native.sh. Comandos del chat en /help",
   "install": "Enlaza el ejecutable en ~/.local/bin/fh",
   "setup": "Instala o repara. --next recibe {answers} por stdin. --plan anticipa cambios. --json lee el perfil. --edit lo cambia. --obsidian none|existing|install",
-  "doctor": "Comprueba la instalación sin modificarla. profile muestra las respuestas privadas",
+  "doctor": "Comprueba la instalación sin modificarla. --adapters señala los hooks y adaptadores pendientes por cliente. profile muestra las respuestas privadas",
   "query": "JSON por stdin o argumento. {} lista los trabajos. {\"work\":\"ID\"} indica acciones e historial",
   "execute": {
     "create": "work, title. Opcional domains en lugar de detectar por título y code A–G en software. En repos con linear.json añade card al crear e iniciar casos A–F",
@@ -33,5 +33,5 @@
   "remember": "{\"note\":\"...\"} agrega una nota al brain local. section y title son opcionales. Una memoria externa usa su propia herramienta",
   "memory": "read {work,domain} | propose por stdin {work,domain,note} | approve {work,domain,id}. Requiere dominio asignado y trabajo en curso",
   "run": "JSON por stdin {work,domain,tool,input}. Requiere trabajo activo y autorización del dominio. cash-flow, check-schedule y diff-stat calculan localmente. search-papers envía input.query a Crossref. count-bytes requiere OpenShell",
-  "eval": "Prueba los casos locales habilitados y compara los últimos siete días con la semana anterior, sin llamar a modelos. --weekly guarda evaluation.json en el directorio privado"
+  "eval": "Revisa las adaptaciones del perfil, prueba los casos locales habilitados y compara los últimos siete días con la semana anterior, sin llamar a modelos. --weekly guarda evaluation.json en el directorio privado"
 }

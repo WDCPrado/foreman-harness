@@ -30,10 +30,21 @@ pub(crate) enum Client {
 impl Client {
     pub(crate) fn validated(name: &str, model: &str) -> Result<Self> {
         crate::model_route::validate_runtime(name, model)?;
+        Self::from_name(name)
+    }
+
+    pub(crate) fn from_name(name: &str) -> Result<Self> {
         match name {
             "codex" => Ok(Self::Codex),
             "claude" => Ok(Self::Claude),
             _ => bail!("Cliente de inferencia no permitido"),
+        }
+    }
+
+    pub(crate) fn adapter(self) -> &'static str {
+        match self {
+            Self::Codex => "codex-acp",
+            Self::Claude => "claude-agent-acp",
         }
     }
 

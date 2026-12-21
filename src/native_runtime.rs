@@ -6,31 +6,40 @@ use std::{path::Path, process::Command};
 use {
     crate::inference::{linux, Client},
     anyhow::{ensure, Context},
-    std::os::unix::fs::{FileTypeExt, MetadataExt},
+    std::{
+        io::ErrorKind,
+        os::unix::fs::{FileTypeExt, MetadataExt},
+    },
 };
 
-pub(crate) fn command(home: &Path, client: &str, model: &str, socket: &Path) -> Result<Command> {
+pub(crate) fn command(
+    home: &Path,
+    client: &str,
+    model: &str,
+    socket: &Path,
+    client_tools: bool,
+) -> Result<Command> {
     #[cfg(target_os = "linux")]
     {
         let client = Client::validated(client, model)?;
         let auth = linux::checked_auth(client)?;
-        isolated(home, client, model, socket, &auth)
+        isolated(home, client, model, socket, &auth, client_tools)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (home, client, model, socket);
+        let _ = (home, client, model, socket, client_tools);
         anyhow::bail!("Los adaptadores ACP aislados requieren Linux")
     }
 }
 
 #[cfg(target_os = "linux")]
-fn codex_config(model: &str) -> String {
+fn codex_config(model: &str, client_tools: bool) -> String {
     // Con "never", Codex rechaza incluso MCP sin una autorización por servidor.
     // session/new solo admite command, args y env para un servidor stdio.
-    serde_json::json!({
+    let mut config = serde_json::json!({
         "model": model,
         "sandbox_mode": "read-only",
-        "approval_policy": "never",
+        "approval_policy": if client_tools {"on-request"} else {"never"},
         "mcp_servers": {
             "foreman": {
                 "command": "/usr/bin/socat",
@@ -38,32 +47,95 @@ fn codex_config(model: &str) -> String {
                 "default_tools_approval_mode": "approve"
             }
         },
-        "web_search": "disabled",
-        "features": {
-            "shell_tool": false,
-            "shell_snapshot": false,
-            "unified_exec": false,
-            "unified_exec_tty": false,
-            "code_mode": false,
-            "code_mode_host": false,
-            "incremental_tools": false,
-            "view_image": false,
-            "image_generation": false,
-            "browser_use": false,
-            "browser_use_external": false,
-            "browser_use_full_cdp_access": false,
-            "browser_annotation_api": false,
-            "in_app_browser": false,
-            "computer_use": false,
-            "standalone_web_search": false,
-            "apps": false,
-            "plugins": false,
-            "remote_plugin": false,
-            "hooks": true,
-            "multi_agent": true
+        "features": {"hooks":true,"multi_agent":true}
+    });
+    // Dejar que el CLI decida qué herramientas trae cada versión. Solo
+    // restringir su catálogo cuando Foreman debe mediar las operaciones.
+    if !client_tools {
+        config["web_search"] = serde_json::json!("disabled");
+        for feature in [
+            "shell_tool",
+            "shell_snapshot",
+            "unified_exec",
+            "unified_exec_tty",
+            "code_mode",
+            "code_mode_host",
+            "incremental_tools",
+            "view_image",
+            "image_generation",
+            "browser_use",
+            "browser_use_external",
+            "browser_use_full_cdp_access",
+            "browser_annotation_api",
+            "in_app_browser",
+            "computer_use",
+            "standalone_web_search",
+            "apps",
+            "plugins",
+            "remote_plugin",
+        ] {
+            config["features"][feature] = false.into();
         }
-    })
-    .to_string()
+    }
+    config.to_string()
+}
+
+/// Inspecciona solo la instalación ACP; no accede a credenciales ni IPC.
+pub(crate) fn checked_adapter(home: &Path, client: crate::inference::Client) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let runtime = home.join("native");
+        let bin = runtime.join("bin");
+        let modules = runtime.join("node_modules");
+        crate::safe::dir(&bin, false)
+            .context("Falta la instalación nativa de ACP o es insegura")?;
+        // SAFETY: geteuid no recibe punteros ni modifica memoria.
+        let uid = unsafe { libc::geteuid() };
+        for dir in [home, &runtime, &bin, &modules] {
+            let meta = match dir.symlink_metadata() {
+                Err(e) if dir == modules && e.kind() == ErrorKind::NotFound => continue,
+                result => result?,
+            };
+            ensure!(
+                meta.is_dir()
+                    && meta.uid() == uid
+                    && meta.mode() & 0o022 == 0
+                    && (dir != runtime || meta.mode() & 0o7777 == 0o700),
+                "Directorio de ACP no confiable"
+            );
+        }
+        let entry = bin
+            .join(client.adapter())
+            .symlink_metadata()
+            .context("Falta el adaptador ACP")?;
+        ensure!(
+            entry.is_file()
+                && entry.uid() == uid
+                && entry.nlink() == 1
+                && entry.mode() & 0o7777 == 0o755,
+            "Adaptador ACP no confiable"
+        );
+        if runtime.join(".foreman").symlink_metadata().is_ok() {
+            let script = modules
+                .join("@agentclientprotocol")
+                .join(client.adapter())
+                .join("dist/index.js");
+            crate::safe::dir(script.parent().context("Entrada ACP inválida")?, false)?;
+            let meta = script
+                .symlink_metadata()
+                .context("Falta la entrada del adaptador ACP")?;
+            ensure!(
+                meta.is_file() && meta.uid() == uid && meta.mode() & 0o022 == 0,
+                "Entrada del adaptador ACP no confiable"
+            );
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (home, client);
+        anyhow::bail!("Los adaptadores ACP aislados requieren Linux")
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -73,46 +145,25 @@ fn isolated(
     model: &str,
     socket: &Path,
     auth: &Path,
+    client_tools: bool,
 ) -> Result<Command> {
-    use std::io::ErrorKind;
-    let (adapter, guide_name) = match client {
-        Client::Codex => ("codex-acp", "/work/AGENTS.md"),
-        Client::Claude => ("claude-agent-acp", "/work/CLAUDE.md"),
+    let guide_name = match client {
+        Client::Codex => "/work/AGENTS.md",
+        Client::Claude => "/work/CLAUDE.md",
     };
     for path in ["/usr", "/usr/bin/node", "/usr/bin/socat"] {
         linux::trusted_system(Path::new(path))?;
     }
+    checked_adapter(home, client)?;
     let runtime = home.join("native");
-    let bin = runtime.join("bin");
-    let modules = runtime.join("node_modules");
     let ipc = socket.parent().context("Ruta MCP inválida")?;
-    crate::safe::dir(&bin, false).context("Falta la instalación nativa de ACP o es insegura")?;
     crate::safe::dir(ipc, false)?;
     // SAFETY: geteuid no recibe punteros ni modifica memoria.
     let uid = unsafe { libc::geteuid() };
-    for dir in [home, &runtime, &bin, &modules, ipc] {
-        let meta = match dir.symlink_metadata() {
-            Err(e) if dir == modules && e.kind() == ErrorKind::NotFound => continue,
-            result => result?,
-        };
-        ensure!(
-            meta.is_dir()
-                && meta.uid() == uid
-                && meta.mode() & 0o022 == 0
-                && (dir != runtime || meta.mode() & 0o7777 == 0o700),
-            "Directorio de ACP no confiable"
-        );
-    }
-    let entry = bin
-        .join(adapter)
-        .symlink_metadata()
-        .context("Falta el adaptador ACP")?;
+    let meta = ipc.symlink_metadata()?;
     ensure!(
-        entry.is_file()
-            && entry.uid() == uid
-            && entry.nlink() == 1
-            && entry.mode() & 0o7777 == 0o755,
-        "Adaptador ACP no confiable"
+        meta.is_dir() && meta.uid() == uid && meta.mode() & 0o022 == 0,
+        "Directorio de ACP no confiable"
     );
     let endpoint = socket.symlink_metadata()?;
     ensure!(
@@ -175,7 +226,7 @@ fn isolated(
             cmd.args(["--setenv", "CODEX_HOME", "/home/inference/.codex"])
                 .args(["--setenv", "CODEX_PATH", client.executable()])
                 .args(["--setenv", "CODEX_CONFIG"])
-                .arg(codex_config(model));
+                .arg(codex_config(model, client_tools));
         }
         Client::Claude => {
             cmd.args(["--setenv", "CLAUDE_CONFIG_DIR", "/home/inference/.claude"])
@@ -186,7 +237,7 @@ fn isolated(
         }
     }
     cmd.arg("--")
-        .arg(Path::new("/opt/foreman/bin").join(adapter));
+        .arg(Path::new("/opt/foreman/bin").join(client.adapter()));
     Ok(cmd)
 }
 
@@ -220,7 +271,7 @@ mod tests {
         let auth = home.join("auth");
         fs::write(&auth, "{}")?;
         mode(&auth, 0o600)?;
-        let prepare = || isolated(home, Client::Codex, "gpt-6-luna", &socket, &auth);
+        let prepare = || isolated(home, Client::Codex, "gpt-6-luna", &socket, &auth, false);
         // Modelo · permisos de native, bin y ejecutable → se permite preparar.
         for (root, dir, file, allowed) in [
             (0o700, 0o755, 0o755, true),
@@ -235,7 +286,7 @@ mod tests {
             assert_eq!(prepare().is_ok(), allowed, "{root:o}/{dir:o}/{file:o}");
         }
         mode(&launcher, 0o755)?;
-        assert!(isolated(home, Client::Codex, "gpt-6-luna", &auth, &auth).is_err());
+        assert!(isolated(home, Client::Codex, "gpt-6-luna", &auth, &auth, false).is_err());
         let modules = runtime.join("node_modules");
         symlink(&bin, &modules)?;
         assert!(prepare().is_err());
@@ -277,7 +328,7 @@ mod tests {
                     fs::write(&path, "dominio")?;
                     mode(&path, 0o600)?;
                 }
-                let mut cmd = isolated(home, client, model, &socket, &auth)?;
+                let mut cmd = isolated(home, client, model, &socket, &auth, false)?;
                 let out = cmd.output()?;
                 assert!(
                     out.status.success(),

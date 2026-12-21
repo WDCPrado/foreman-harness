@@ -14,6 +14,7 @@ pub enum Mode {
     Preguntar,
     Auto,
     Full,
+    Cliente,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -29,6 +30,7 @@ impl Mode {
             Self::Preguntar => "Solicitar aprobación",
             Self::Auto => "Aprobar por mí",
             Self::Full => "Acceso completo al proyecto",
+            Self::Cliente => "Herramientas nativas y permisos del cliente",
         }
     }
 
@@ -58,8 +60,9 @@ impl Mode {
                 self != Self::Politica || policy["autonomousTools"] == true
             }
             "project-note" | "memory-read" => self != Self::Politica,
-            "memory-propose" | "general-read" => matches!(self, Self::Auto | Self::Full),
-            "search-papers" => self == Self::Full,
+            "memory-propose" | "general-read" => {
+                matches!(self, Self::Auto | Self::Full | Self::Cliente)
+            }
             _ => false,
         }
     }
@@ -70,10 +73,10 @@ pub fn command(home: &Path, args: &[String]) -> Result<Value> {
     if !args.is_empty() {
         ensure!(
             args.len() == 1,
-            "Usa fh permisos [preguntar|auto|full|politica]"
+            "Usa fh permisos [preguntar|auto|full|cliente|politica]"
         );
         mode = serde_json::from_value(json!(args[0]))
-            .context("Usa fh permisos [preguntar|auto|full|politica]")?;
+            .context("Usa fh permisos [preguntar|auto|full|cliente|politica]")?;
         let mut tmp = tempfile::NamedTempFile::new_in(home)?;
         serde_json::to_writer(&mut tmp, &Settings { mode })?;
         writeln!(tmp)?;
@@ -84,7 +87,8 @@ pub fn command(home: &Path, args: &[String]) -> Result<Value> {
         json!({"mode":mode,"nombre":mode.label(),"alcance":"Foreman en OpenCode, Toad, chat y Linear con este perfil. Solo el proyecto activo y las herramientas habilitadas. Cerebro general de solo lectura.",
         "opciones":{"preguntar":"Confirma el índice general, propuestas y consultas externas.",
         "auto":"Aprueba las lecturas autorizadas y propuestas locales. Confirma consultas externas.",
-        "full":"Aprueba también búsquedas públicas habilitadas. Los comandos siguen en el proyecto sin red.",
+        "full":"Acceso al proyecto sin red. Las consultas externas piden confirmación.",
+        "cliente":"En ACP nativo cada CLI habilita sus herramientas en el sandbox y controla sus salidas. Pueden usar red sin pedir permiso a Foreman. Las operaciones externas de Foreman siguen pidiendo confirmación.",
         "politica":"Usa los valores del dominio."}}),
     )
 }

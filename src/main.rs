@@ -1,4 +1,6 @@
 mod acp;
+mod adapters;
+mod attachments;
 mod brain;
 mod calculations;
 mod domain_memory;
@@ -143,6 +145,10 @@ fn run(cmd: &str, mut args: Vec<String>) -> Result<Value> {
             Value::Null
         };
         return setup::run(&home, &args, &data);
+    }
+    if cmd == "doctor" && args.iter().any(|a| a == "--adapters") {
+        ensure!(args == ["--adapters"], "Usa fh doctor --adapters");
+        return adapters::check(&home);
     }
     if cmd == "doctor" {
         return setup::doctor(&home);

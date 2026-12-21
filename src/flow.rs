@@ -891,6 +891,7 @@ fn evaluate(home: &Path, db: &Connection, args: &[String]) -> Result<Value> {
         }
     }
     report["hooks"] = json!(hooks);
+    report["adapters"] = crate::adapters::check(home)?["adapters"].take();
     crate::specialties::diagnostics(home, &mut report)?;
     if !args.is_empty() {
         use std::io::Write;

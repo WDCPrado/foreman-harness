@@ -263,12 +263,20 @@ fn allowed_name(name: &str) -> bool {
 
 fn check_text(text: &str) -> Result<()> {
     ensure!(text.len() <= MAX_TEXT, DENIED);
+    check_content(text)
+}
+
+pub fn check_content(text: &str) -> Result<()> {
     ensure!(
         !text
             .chars()
             .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')),
         DENIED
     );
+    check_sensitive(text)
+}
+
+pub fn check_sensitive(text: &str) -> Result<()> {
     let lower = text.to_ascii_lowercase();
     ensure!(
         ![
@@ -511,18 +519,37 @@ fn regular(meta: &Metadata) -> Result<()> {
     );
     Ok(())
 }
+// Mismos filtros y descriptores que read-file. Solo el extractor de adjuntos
+// puede consumir bytes no UTF-8 y no se registra una base de escritura.
+pub fn attachment(root: &Path, id: (u64, u64), path: &str) -> Result<Vec<u8>> {
+    guarded(|| {
+        let input = json!({"path":path});
+        let request = Request::parse("read-file", &input)?;
+        let project = Project::open(root)?;
+        let dir = project.root.metadata()?;
+        ensure!((dir.dev(), dir.ino()) == id, DENIED);
+        let (parent, name) = project.parent(request.path)?;
+        let (bytes, _) = read_bytes(&parent, &name, crate::attachments::LIMIT)?;
+        Ok(bytes)
+    })
+}
+
 fn read_text(parent: &File, name: &str) -> Result<(String, Metadata)> {
+    let (bytes, after) = read_bytes(parent, name, MAX_TEXT)?;
+    let text = String::from_utf8(bytes)?;
+    check_text(&text)?;
+    Ok((text, after))
+}
+
+fn read_bytes(parent: &File, name: &str, limit: usize) -> Result<(Vec<u8>, Metadata)> {
     let mut file = open_at(parent, name, libc::O_RDONLY)?;
     let before = file.metadata()?;
     regular(&before)?;
     ensure!(before.dev() == parent.metadata()?.dev(), DENIED);
-    ensure!(before.len() <= MAX_TEXT as u64, DENIED);
+    ensure!(before.len() <= limit as u64, DENIED);
     let mut bytes = Vec::new();
-    (&mut file)
-        .take(MAX_TEXT as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    let text = String::from_utf8(bytes)?;
-    check_text(&text)?;
+    (&mut file).take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= limit, DENIED);
     let after = file.metadata()?;
     ensure!(
         same_file(&before, &after)
@@ -534,7 +561,7 @@ fn read_text(parent: &File, name: &str) -> Result<(String, Metadata)> {
         DENIED
     );
     regular(&after)?;
-    Ok((text, after))
+    Ok((bytes, after))
 }
 
 struct Project {
@@ -844,6 +871,21 @@ mod tests {
         fs::create_dir(dir.path().join(".git")).unwrap();
         dir
     }
+    #[test]
+    fn las_referencias_de_adjuntos_solo_leen_archivos_regulares_del_proyecto() {
+        let dir = project();
+        let root = dir.path();
+        fs::write(root.join(".git/HEAD"), "ref: refs/heads/main").unwrap();
+        let id = repository_id(root).unwrap();
+        fs::write(root.join("hoja.xlsx"), [0xff, 0x10]).unwrap();
+        assert_eq!(attachment(root, id, "hoja.xlsx").unwrap(), [0xff, 0x10]);
+        symlink("hoja.xlsx", root.join("enlace.xlsx")).unwrap();
+        for path in ["../hoja.xlsx", "enlace.xlsx", ".git/HEAD", "/hoja.xlsx"] {
+            assert!(attachment(root, id, path).is_err());
+        }
+        assert!(attachment(root, (0, 0), "hoja.xlsx").is_err());
+    }
+
     fn private_home() -> TempDir {
         let home = tempdir().unwrap();
         fs::set_permissions(home.path(), fs::Permissions::from_mode(0o700)).unwrap();

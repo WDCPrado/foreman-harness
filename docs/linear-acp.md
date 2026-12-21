@@ -25,7 +25,7 @@ El modelo inicial sigue la configuración del dominio si está disponible. Si el
 En una sesión nativa, Foreman avisa del cambio. Con tu próximo mensaje entrega al nuevo cliente un extracto de las preguntas y respuestas visibles del mismo chat. Es un adjunto separado que se envía una sola vez. Elegir de nuevo el modelo activo conserva su sesión. El selector de cada interfaz llega al mismo motor por ACP. Si tu interfaz ofrece tanto modos como modelos, `fh acp --models-only` publica un solo selector.
 
 - El extracto vive en memoria y conserva hasta ocho intercambios terminados, con un máximo de 16 KiB en total. Guarda los últimos 2 KiB de cada pregunta para conservar el pedido que sigue a las instrucciones de Linear, y los primeros 2 KiB de cada respuesta. El texto puede contener información privada que hayas escrito o que aparezca en una respuesta.
-- Se excluyen imágenes, razonamiento privado, llamadas y resultados internos. Los permisos puntuales y las lecturas previas no se transfieren. Foreman comprueba que los clientes sigan habilitados y con el mismo acceso al encargo.
+- Se excluyen los adjuntos originales, enlaces firmados de Linear, imágenes, razonamiento privado, llamadas y resultados internos. Si el asistente citó una celda en su respuesta visible, esa cita sí puede viajar. Los permisos puntuales y las lecturas previas no se transfieren. Foreman comprueba que los clientes sigan habilitados y con el mismo acceso al encargo.
 - Usa `/new` **antes** de cambiar si prefieres empezar sin compartir texto. Retomar un encargo con `/work`, modificar los permisos del chat o cerrar el proceso también descarta el extracto.
 
 ## Interfaz de terminal
@@ -47,7 +47,7 @@ Toad abre `fh acp --terminal` en el mismo directorio. Puedes escribir durante la
 
 En el modo clásico el hilo muestra la coordinación una vez por turno, los subagentes, el tipo de operación, la duración y el resultado. La terminal recibe fragmentos de la respuesta del coordinador. Cuando el proveedor informa del modelo resuelto, Foreman actualiza el título. Los argumentos, los resultados internos y el razonamiento privado se omiten. Si el contexto supera 256 KiB, el motor retira contenidos de resultados antiguos, conserva su estado y avisa de la compactación. Conserva el último resultado completo. Al cancelar, revisa cualquier aviso de cambios ya aplicados.
 
-**Alcance del cliente.** Toad es un programa local. Su función manual `!` ejecuta órdenes con tu usuario fuera del sandbox de Foreman. Las menciones `@archivo` pueden hacer que Toad lea un archivo. El motor ignora esos adjuntos y usa solo el texto y los accesos del proyecto. Una solicitud mayor de 1 MiB en modo clásico o 16 MiB en modo nativo cierra la conexión de terminal. Evita adjuntar archivos grandes. Los límites del motor se aplican a las acciones que pide el modelo.
+**Alcance del cliente.** Toad es un programa local. Su función manual `!` ejecuta órdenes con tu usuario fuera del sandbox de Foreman. Las menciones `@archivo` pueden hacer que Toad lea un archivo. En ACP nativo, la interfaz puede enviar el contenido de ese archivo al modelo. En el modo clásico se ignoran los recursos adjuntos de terminal. Una solicitud mayor de 1 MiB en modo clásico o 16 MiB en modo nativo cierra la conexión de terminal. Evita adjuntar archivos grandes. Los límites del motor se aplican a las acciones que pide el modelo.
 
 ## Usar Foreman OpenCode desde un iPhone
 
@@ -90,9 +90,22 @@ El equipo puede figurar como conectado aunque Linear haya omitido un agente. Al 
 
 Para descubrir modelos, Foreman consulta los catálogos locales sin iniciar inferencias. En una conversación ACP, `/mcp` muestra los servidores locales compatibles que Linear adjuntó a esa sesión. Con `/mcp linear` o `/mcp linear_workbench` puedes comprobar la conexión. Previa autorización por única vez, Foreman inicia MCP y cuenta las herramientas de la primera página de `tools/list`. Rechazar o cancelar la autorización evita la conexión.
 
-Solo se admiten los dos nombres reservados, por HTTP en `127.0.0.1` con autenticación Bearer, sin proxy ni redirecciones. El motor conserva los datos de conexión en memoria durante la sesión. Descarta servidores externos y órdenes de inicio. Las credenciales y el catálogo completo quedan fuera del modelo.
+En ACP nativo, el modelo puede solicitar el catálogo de un servidor de la sesión con `session_mcp_list` y llamar una herramienta con `session_mcp_call`. Foreman pide permiso en cada operación, incluso en `full`. El resultado identifica su origen con `source: session_mcp` y el nombre del servidor. La autorización de una llamada no se transfiere a la siguiente ni a otro modelo.
+
+La interfaz debe adjuntar los servidores al crear el chat. Se aceptan nombres únicos, HTTP en `127.0.0.1`, ruta `/mcp` o `/mcp/<id>` y una cabecera de autorización Bearer. Foreman mantiene la conexión y las credenciales en el PC. Descarta destinos remotos y órdenes de inicio. En modo clásico solo se inspeccionan `linear` y `linear_workbench`.
 
 En una sesión nativa que recibe `linear_workbench` válido, Foreman ofrece `workbench_preview` para abrir una vista previa de una URL HTTPS o HTTP local. Muestra el destino y pide autorización en cada apertura, incluso con acceso completo al proyecto. Solo permite `add_artifact` de tipo `preview`. El modelo recibe el estado de la operación. Las demás interfaces necesitan que su cliente adjunte ese servidor para disponer de la misma función.
+
+## Adjuntos en ACP nativo
+
+El mensaje del usuario y los documentos se entregan por separado. El cliente recibe el texto extraído como datos externos con el origen `attachment`, `linear` o `project`. Un comando dentro de una celda queda como contenido del documento. Si una interfaz pega todo como texto corriente, Foreman no puede determinar quién escribió cada frase.
+
+- **Contenido adjunto**. La interfaz entrega bytes o texto en un recurso ACP. Foreman los procesa sin abrir la ruta que figure en el recurso. Al adjuntarlo compartes el contenido con el proveedor del modelo elegido.
+- **Enlace firmado de Linear**. Foreman pide permiso para descargar cada archivo de `uploads.linear.app` y enviarlo al modelo. Sustituye el enlace en el mensaje por una referencia local. Una firma vencida requiere volver a adjuntar el archivo.
+- **Referencia local**. Un enlace `file://` sin contenido requiere acceso a `read-file` en el proyecto activo. Se comprueban la ruta, los permisos y la política de lectura del proyecto.
+- **Formatos y límites**. Texto UTF-8, CSV, XLSX y DOCX con Python 3, y PDF con texto mediante `pdftotext`. La extracción se ejecuta en el PC sin red y sin ejecutar macros. Hasta ocho documentos por turno, 10 MiB en total y 256 KiB de texto por documento con aviso de recorte. El límite de la línea ACP incluye la codificación base64. La interfaz debe enviar los archivos al motor.
+
+Para probarlo, adjunta una planilla ficticia con un valor único en A3 de la segunda hoja y pide esa celda. Cambia de modelo con el selector del mismo hilo y pide repetir la respuesta. Prueba también a rechazar una descarga en un chat nuevo y comprueba con `/status` que sigue sin encargo.
 
 ## Comprobar el recorrido
 
@@ -135,10 +148,13 @@ Ejecuta `fh permisos` en tu terminal para consultar el modo. Se guarda en el arc
 | --- | --- |
 | `fh permisos preguntar` · Solicitar aprobación | Proyecto con autonomía, cálculos locales, índice del dominio y notas del proyecto. Confirma las propuestas de memoria, el índice general y las consultas externas. |
 | `fh permisos auto` · Aprobar por mí | También propuestas pendientes del dominio y lectura autorizada del índice general. Las consultas externas siguen pidiendo aprobación. |
-| `fh permisos full` · Acceso completo al proyecto | También búsquedas públicas de Crossref si están habilitadas en Investigación. |
+| `fh permisos full` · Acceso completo al proyecto | Mantiene los accesos locales de `auto`. Las consultas externas de Foreman, incluido Crossref, requieren confirmación en el chat. |
+| `fh permisos cliente` · Herramientas nativas | En ACP nativo conserva los accesos locales de `full` y deja que el CLI gestione sus herramientas propias y sus permisos de red. |
 | `fh permisos politica` | Vuelve a las reglas por dominio de la instalación original. Es el valor predeterminado si no existe el archivo. |
 
-La decisión es determinista según la operación y los permisos locales. El modo nunca añade una herramienta ausente, habilita otro repositorio, escribe el cerebro general ni da red a Bash. El modelo carece de una herramienta para cambiar la preferencia del equipo. Cualquier proceso del mismo usuario que tenga acceso directo a la carpeta privada puede modificarla.
+Con `cliente`, Codex usa su política de aprobación bajo demanda y Claude sus permisos predeterminados. Cada adaptador decide qué herramientas ofrece. Su entorno tiene acceso de red y a las credenciales de su cliente. Las herramientas nativas pueden salir a internet sin pedir permiso a Foreman. La carpeta `/work` es temporal y el proyecto real se opera mediante el MCP de Foreman. La configuración personal y los plugins instalados fuera del aislamiento no se copian. Para volver al catálogo restringido ejecuta `fh permisos full`. Cambia de perfil entre turnos y abre un chat nuevo para probarlo.
+
+En el chat, `/permisos quitar todo` también desactiva el catálogo nativo ampliado, las descargas de Linear y las conexiones MCP de sesión. `/permisos inicial` pide confirmación para restaurarlos. El comando de proyecto `project-shell` sigue sin red en todos los perfiles. El modelo carece de una herramienta para cambiar la preferencia del equipo. Cualquier proceso del mismo usuario que tenga acceso directo a la carpeta privada puede modificarla.
 
 En Linear, Toad y `fh chat`, envía las siguientes órdenes como mensajes independientes. Se procesan localmente. Las restricciones de conversación se reinician al abrir otra sesión.
 
