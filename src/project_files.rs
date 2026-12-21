@@ -78,8 +78,28 @@ pub fn execute_checked(
 }
 
 // Do not leak absolute paths, OS errors, rejected contents or credential fragments.
+// Solo la vista previa de una lectura con ruta válida distingue estos casos.
+// El resto, incluidos enlaces, metadatos inseguros y secretos, falla cerrado.
+#[derive(Debug)]
+pub enum ReadIssue {
+    Missing,
+    TooLarge,
+}
+impl std::fmt::Display for ReadIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(DENIED)
+    }
+}
+impl std::error::Error for ReadIssue {}
+
 fn guarded<T>(operation: impl FnOnce() -> Result<T>) -> Result<T> {
-    operation().map_err(|_| anyhow::anyhow!(DENIED))
+    operation().map_err(|e| {
+        if e.is::<ReadIssue>() {
+            e
+        } else {
+            anyhow::anyhow!(DENIED)
+        }
+    })
 }
 
 struct Request<'a> {
@@ -530,7 +550,7 @@ impl Drop for Project {
     }
 }
 impl Project {
-    fn open(root: &Path) -> Result<Self> {
+    fn inspect(root: &Path) -> Result<Self> {
         ensure!(
             cfg!(target_os = "linux") && root.is_absolute() && root.parent().is_some(),
             DENIED
@@ -564,12 +584,17 @@ impl Project {
             kind == libc::S_IFDIR || (kind == libc::S_IFREG && marker.st_nlink == 1),
             DENIED
         );
+        Ok(Self { root: dir })
+    }
+
+    fn open(root: &Path) -> Result<Self> {
+        let project = Self::inspect(root)?;
         // Serialize this adapter's operations; other editors need not honor flock.
         ensure!(
-            unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
+            unsafe { libc::flock(project.root.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
             DENIED
         );
-        Ok(Self { root: dir })
+        Ok(project)
     }
     fn directory(&self, path: &str) -> Result<File> {
         let mut dir = self.root.try_clone()?;
@@ -591,8 +616,20 @@ impl Project {
             self.directory(request.path)?;
             return Ok(());
         }
-        let (parent, name) = self.parent(request.path)?;
+        let (parent, name) = match self.parent(request.path) {
+            Err(e)
+                if request.tool == "read-file"
+                    && e.downcast_ref::<std::io::Error>()
+                        .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                return Err(ReadIssue::Missing.into())
+            }
+            result => result?,
+        };
         if stat_at(&parent, &name)?.is_none() {
+            if request.tool == "read-file" {
+                return Err(ReadIssue::Missing.into());
+            }
             ensure!(
                 request.tool == "write-file" && request.base.is_none(),
                 DENIED
@@ -601,6 +638,9 @@ impl Project {
             let file = open_at(&parent, &name, libc::O_PATH)?;
             let meta = file.metadata()?;
             regular(&meta)?;
+            if request.tool == "read-file" && meta.len() > MAX_TEXT as u64 {
+                return Err(ReadIssue::TooLarge.into());
+            }
             ensure!(meta.len() <= MAX_TEXT as u64, DENIED);
             ensure!(
                 request.tool != "write-file" || request.base.is_some(),
@@ -1509,7 +1549,7 @@ mod tests {
 /// Los permisos automáticos requieren una raíz Git real. No se ejecuta git
 /// ni se cargan su configuración o sus hooks. Fijamos la identidad del directorio.
 pub fn repository_id(root: &Path) -> Option<(u64, u64)> {
-    let project = Project::open(root).ok()?;
+    let project = Project::inspect(root).ok()?;
     let meta = project.root.metadata().ok()?;
     let git = open_at(&project.root, ".git", libc::O_DIRECTORY | libc::O_RDONLY);
     if let Ok(dir) = git {
@@ -1530,7 +1570,7 @@ pub fn project_index(root: &Path, policy: &Value, client: &str) -> Option<String
         return None;
     }
     let map = policy["projectNotes"].as_object()?;
-    let project = Project::open(root).ok()?;
+    let project = Project::inspect(root).ok()?;
     if let Some(id) = map.get(root.to_str()?) {
         return id.as_str().map(str::to_owned);
     }
@@ -1547,7 +1587,7 @@ fn linked_clone(project: &Project, root: &Path) -> Option<std::path::PathBuf> {
     if !clone.is_absolute() || link != clone.join(".git/worktrees").join(key) {
         return None;
     }
-    let main = Project::open(clone).ok()?;
+    let main = Project::inspect(clone).ok()?;
     let dir = open_at(
         &main.root,
         &format!(".git/worktrees/{key}"),
@@ -1612,3 +1652,16 @@ mod project_index_tests {
 #[path = "project_workspace.rs"]
 mod project_workspace;
 pub use project_workspace::{workspace, Workspace};
+
+#[cfg(test)]
+#[test]
+fn una_consulta_de_identidad_no_pierde_el_repo_si_otro_turno_tiene_el_bloqueo() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir(root.join(".git")).unwrap();
+    fs::write(root.join(".git/HEAD"), "ref: refs/heads/main").unwrap();
+    let expected = repository_id(root).unwrap();
+    let _busy = Project::open(root).unwrap();
+    assert!(Project::open(root).is_err());
+    assert_eq!(repository_id(root), Some(expected));
+}

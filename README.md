@@ -60,6 +60,8 @@ fh context '{"work":"P-2"}'
 
 Sustituye `P-2` por un ID de la lista. Para que los recordatorios y las comprobaciones de archivos usen el proyecto correcto, trabaja desde su carpeta. En el chat de Foreman usa `/status`, `/route Revisar el presupuesto de la clínica`, `/work P-2` y `/help`. Con un perfil y una terminal interactiva, `fh` abre [Ratatui](docs/linear-acp.md#interfaz-de-terminal). Sin perfil mantiene la entrevista inicial. Con el perfil configurado y la entrada o salida redirigida mantiene el listado JSON.
 
+La conversación ocupa el ancho de la terminal. La cabecera muestra el cliente, el modelo y el proyecto. Al trabajar, puedes seguir la respuesta en directo y ver qué subagentes y herramientas se usaron, con su duración y resultado.
+
 En la interfaz, **Ctrl+K** elige cliente, **Ctrl+R** retoma un encargo de la carpeta y **Esc** cancela el turno o rechaza la solicitud visible. Escribe `/permisos` para ver qué puede hacer el cliente sin preguntarte. Con [autonomía de proyecto](docs/linear-acp.md#autonomía-de-proyecto), Software puede explorar, editar y probar el repositorio activo en cualquier etapa. Para dejar el chat en modo de lectura sobre el proyecto, usa `/permisos quitar write-file`. Para recuperar los permisos iniciales, usa `/permisos inicial` y confirma.
 
 ### Desde el teléfono con Linear

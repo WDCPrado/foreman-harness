@@ -1,7 +1,7 @@
 //! Interfaz de terminal. Cada mensaje usa la misma sesión que el chat y ACP.
 mod view;
 
-use super::{client_label, clients, terminal_session, Session};
+use super::{client_label, clients, terminal_session, Activity, Session};
 use crate::{acp, flow, safe};
 use anyhow::{ensure, Context, Result};
 use crossterm::{
@@ -89,6 +89,7 @@ struct ContextBar {
     work: Option<String>,
     step: Option<String>,
     domains: Vec<String>,
+    coordinator: String,
 }
 impl ContextBar {
     fn from_job(job: &Value) -> Self {
@@ -96,13 +97,12 @@ impl ContextBar {
             work: job["work"].as_str().map(String::from),
             step: job["step"].as_str().map(String::from),
             domains: serde_json::from_value(job["domains"].clone()).unwrap_or_default(),
+            coordinator: String::new(),
         }
     }
     fn refresh(session: &Session) -> Self {
-        if let Ok(job) = session.active() {
-            return Self::from_job(&job);
-        }
-        Self {
+        let job = session.work.as_ref().and_then(|_| session.active().ok());
+        let mut context = job.as_ref().map(Self::from_job).unwrap_or_else(|| Self {
             work: session.work.clone(),
             step: session.work.as_ref().map(|_| "fuera de curso".to_owned()),
             domains: session
@@ -110,7 +110,18 @@ impl ContextBar {
                 .clone()
                 .and_then(|d| serde_json::from_value(d).ok())
                 .unwrap_or_default(),
+            coordinator: String::new(),
+        });
+        if session.work.is_none() || job.is_some() {
+            if let Ok(models) = crate::model_route::assignments(
+                &session.home,
+                &session.model,
+                &serde_json::json!(context.domains),
+            ) {
+                context.coordinator = models["coordinator"].as_str().unwrap_or_default().into();
+            }
         }
+        context
     }
 }
 
@@ -129,7 +140,11 @@ struct Permission {
 }
 
 enum Update {
-    Call(ContextBar, String),
+    Call(ContextBar, &'static str, String),
+    ModelInfo(String),
+    Tool(String),
+    Finished(&'static str, Duration),
+    Text(String),
     Ask(Permission),
 }
 
@@ -141,10 +156,27 @@ struct Turn {
 }
 
 impl Turn {
+    #[cfg(test)]
     fn start(
+        session: Session,
+        text: String,
+        mut generate: impl FnMut(&str, &str, &str, &AtomicBool) -> Result<String> + Send + 'static,
+    ) -> Self {
+        Self::stream(session, text, move |c, m, p, f, _, _| generate(c, m, p, f))
+    }
+    fn stream(
         mut session: Session,
         text: String,
-        generate: impl FnMut(&str, &str, &str, &AtomicBool) -> Result<String> + Send + 'static,
+        mut generate: impl FnMut(
+                &str,
+                &str,
+                &str,
+                &AtomicBool,
+                &mut dyn FnMut(&str),
+                &mut dyn FnMut(&str),
+            ) -> Result<String>
+            + Send
+            + 'static,
     ) -> Self {
         let (tx, updates) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -152,21 +184,26 @@ impl Turn {
         let started = Instant::now();
         let worker = thread::spawn(move || {
             let events = tx.clone();
-            session.on_call = Some(Box::new(move |job, kind, model| {
-                let label = match kind {
-                    "coordinator" => "Coordinación",
-                    "implement" => "Implementación",
-                    "research" => "Investigación",
-                    "tests" => "Pruebas",
-                    "review" => "Revisión",
-                    _ => kind,
+            session.on_call = Some(Box::new(move |event| {
+                let update = match event {
+                    Activity::Model { job, kind, model } => Update::Call(
+                        ContextBar::from_job(job),
+                        super::role(kind),
+                        model.to_owned(),
+                    ),
+                    Activity::ModelInfo(model) => Update::ModelInfo(model.into()),
+                    Activity::Executing => return,
+                    Activity::AnswerDelta(text) => Update::Text(text.into()),
+                    Activity::Tool { name, domain } => Update::Tool(if domain.is_empty() {
+                        name.into()
+                    } else {
+                        format!("{name} · {domain}")
+                    }),
+                    Activity::Finished { status, elapsed } => Update::Finished(status, elapsed),
                 };
-                let _ = events.send(Update::Call(
-                    ContextBar::from_job(job),
-                    format!("{label} · {model}"),
-                ));
+                let _ = events.send(update);
             }));
-            let result = session.prompt(
+            let result = session.prompt_stream(
                 &text,
                 &flag,
                 |_, title, detail| {
@@ -190,7 +227,7 @@ impl Turn {
                     }
                     Ok(false)
                 },
-                generate,
+                &mut generate,
             );
             session.on_call = None;
             (session, result)
@@ -209,12 +246,17 @@ struct App {
     session: Option<Session>,
     turn: Option<Turn>,
     client: String,
+    folder: String,
+    active: Option<(&'static str, String)>,
+    partial: String,
+    delegates: usize,
     context: ContextBar,
     log: Vec<(String, String)>,
     input: Editor,
     permission: Option<Permission>,
     menu: Option<Menu>,
     scroll: usize,
+    max_scroll: usize,
     calls: usize,
     elapsed: u64,
 }
@@ -233,6 +275,15 @@ impl App {
     fn new(session: Session) -> Self {
         Self {
             client: session.model.clone(),
+            folder: session
+                .root
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            active: None,
+            partial: String::new(),
+            delegates: 0,
             context: ContextBar::refresh(&session),
             session: Some(session),
             turn: None,
@@ -241,13 +292,13 @@ impl App {
             permission: None,
             menu: None,
             scroll: 0,
+            max_scroll: 0,
             calls: 0,
             elapsed: 0,
         }
     }
 
     fn push(&mut self, label: &str, text: impl Into<String>) {
-        self.scroll = 0;
         self.log.push((label.into(), text.into()));
         let mut bytes = 0;
         let keep = self
@@ -270,6 +321,14 @@ impl App {
             } else {
                 client_label(&self.client)
             },
+            folder: &self.folder,
+            model: &self.context.coordinator,
+            active: self
+                .active
+                .as_ref()
+                .map(|(kind, detail)| (*kind, detail.as_str())),
+            partial: &self.partial,
+            delegates: self.delegates,
             work: self.context.work.as_deref(),
             step: self.context.step.as_deref(),
             domains: &self.context.domains,
@@ -277,6 +336,7 @@ impl App {
             input: &self.input.text,
             cursor: self.input.cursor,
             scroll: self.scroll,
+            max_scroll: self.max_scroll,
             busy: self.turn.is_some(),
             calls: self.calls,
             elapsed: self.elapsed,
@@ -307,10 +367,52 @@ impl App {
         for update in turn.updates.try_iter().collect::<Vec<_>>() {
             dirty = true;
             match update {
-                Update::Call(context, message) => {
-                    self.context = context;
+                Update::Call(mut context, role, model) => {
                     self.calls += 1;
-                    self.push("Modelo", message);
+                    self.partial.clear();
+                    self.active = Some(if role == "Coordinación" {
+                        context.coordinator = model.clone();
+                        ("Coordinación", model)
+                    } else {
+                        self.delegates += 1;
+                        context.coordinator = std::mem::take(&mut self.context.coordinator);
+                        ("Subagente", format!("{role} · {model}"))
+                    });
+                    self.context = context;
+                }
+                Update::ModelInfo(model) => {
+                    if let Some((kind, detail)) = &mut self.active {
+                        if *kind == "Coordinación" {
+                            self.context.coordinator.clone_from(&model);
+                            *detail = model;
+                        } else if *kind == "Subagente" {
+                            if let Some((role, _)) = detail.split_once(" · ") {
+                                *detail = format!("{role} · {model}");
+                            }
+                        }
+                    }
+                }
+                Update::Tool(detail) => self.active = Some(("Herramienta", detail)),
+                Update::Text(text) if !cancelled => self.partial.push_str(&text),
+                Update::Text(_) => (),
+                Update::Finished(status, elapsed) => {
+                    if let Some((label, detail)) = self.active.take() {
+                        let state = match status {
+                            "ok" => "Listo",
+                            "blocked" => "Bloqueado",
+                            "applied_unverified" => "Aplicado sin verificar",
+                            "cancelled" => "Cancelado",
+                            _ => "Falló",
+                        };
+                        let duration = if elapsed.as_secs() == 0 {
+                            format!("{} ms", elapsed.as_millis())
+                        } else {
+                            format!("{:.1} s", elapsed.as_secs_f32())
+                        };
+                        if label != "Coordinación" || state != "Listo" {
+                            self.push(label, format!("{detail} · {state} · {duration}"));
+                        }
+                    }
                 }
                 Update::Ask(p) if !cancelled => {
                     self.permission = Some(p);
@@ -323,13 +425,23 @@ impl App {
         if !finished {
             return Ok(dirty);
         }
+        self.partial.clear();
+        self.active = None;
         let turn = self.turn.take().unwrap();
         let (session, result) = turn
             .worker
             .join()
             .map_err(|_| anyhow::anyhow!("Se interrumpió la sesión"))?;
-        self.context = ContextBar::refresh(&session);
+        let mut context = ContextBar::refresh(&session);
+        if self.calls > 0
+            && self.context.work == context.work
+            && !self.context.coordinator.is_empty()
+        {
+            context.coordinator = std::mem::take(&mut self.context.coordinator);
+        }
+        self.context = context;
         if self.permission.take().is_some() {
+            self.scroll = 0;
             self.input = Editor::default();
         }
         if cancelled || result.is_err() {
@@ -466,6 +578,7 @@ impl App {
             || session.model != self.client
         {
             self.log.clear();
+            self.delegates = 0;
             self.calls = 0;
             self.elapsed = 0;
         }
@@ -478,13 +591,15 @@ impl App {
     }
 
     fn start_turn(&mut self, text: &str) {
+        self.scroll = 0;
         self.push("Tú", text);
         self.calls = 0;
         self.elapsed = 0;
-        self.turn = Some(Turn::start(
+        self.delegates = 0;
+        self.turn = Some(Turn::stream(
             self.session.take().unwrap(),
             text.to_owned(),
-            crate::inference::generate,
+            crate::inference::generate_stream,
         ));
     }
 
@@ -498,6 +613,7 @@ impl App {
     }
 
     fn command(&mut self, command: &str) {
+        self.scroll = 0;
         let mut words = command.split_whitespace();
         if words.next() == Some("/permisos") && words.next().is_some() {
             self.start_turn(command);
@@ -551,6 +667,7 @@ impl App {
                     let accepted = key.code == KeyCode::Enter && self.input.text == p.code;
                     let sent = p.reply.send(accepted).is_ok();
                     self.permission = None;
+                    self.scroll = 0;
                     self.input = Editor::default();
                     self.push(
                         "Permiso",
@@ -683,7 +800,12 @@ pub fn run(args: &[String]) -> Result<()> {
     loop {
         let mut max = 0;
         let frame = terminal.draw(|frame| max = view::draw(frame, &app.view()))?;
-        app.scroll = app.scroll.min(max);
+        if app.permission.is_none() && app.scroll > 0 {
+            app.scroll = max.saturating_sub(app.max_scroll.saturating_sub(app.scroll));
+        } else {
+            app.scroll = app.scroll.min(max);
+        }
+        app.max_scroll = max;
         let page = (frame.area.height as usize).saturating_sub(15).max(1);
         loop {
             if shutdown.requested.load(Ordering::Acquire) {
@@ -706,3 +828,6 @@ pub fn run(args: &[String]) -> Result<()> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod activity_tests;

@@ -651,3 +651,22 @@ fn fh027_sigterm_restaura_termios_cursor_y_pantalla_alternativa() {
     }
     casa.no_provider();
 }
+
+// FH-028: antes de /models o de cualquier inferencia, el modelo ya es visible.
+#[test]
+fn fh028_modelo_del_coordinador_visible_al_arrancar_y_cambiar_cliente() {
+    for (client, model, other, other_model) in [
+        ("codex", "gpt-6.3-astra", "claude", "opus"),
+        ("claude", "opus", "codex", "gpt-6.3-astra"),
+    ] {
+        let casa = Casa::new(&["codex", "claude"]);
+        let mut tui = Terminal::start(&casa, &["tui", client]);
+        tui.ready(client);
+        tui.screen_contains(model, 1);
+        tui.command(&format!("/model {other}"), other_model);
+        tui.screen_contains(other_model, 1);
+        tui.screen_contains(model, 0);
+        tui.finish(b"/exit\r");
+        casa.no_provider();
+    }
+}

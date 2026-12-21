@@ -10,10 +10,15 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 const ORANGE: Color = Color::Rgb(255, 91, 48);
-const MEASURE: u16 = 84;
+const MINT: Color = Color::Rgb(105, 202, 173);
 
 pub(super) struct View<'a> {
     pub client: &'a str,
+    pub folder: &'a str,
+    pub model: &'a str,
+    pub active: Option<(&'a str, &'a str)>,
+    pub partial: &'a str,
+    pub delegates: usize,
     pub work: Option<&'a str>,
     pub step: Option<&'a str>,
     pub domains: &'a [String],
@@ -21,6 +26,7 @@ pub(super) struct View<'a> {
     pub input: &'a str,
     pub cursor: usize,
     pub scroll: usize,
+    pub max_scroll: usize,
     pub busy: bool,
     pub elapsed: u64,
     pub calls: usize,
@@ -37,7 +43,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, v: &View<'_>) -> usize {
         return 0;
     }
     let margin = if area.width >= 48 { 2 } else { 0 };
-    let width = area.width.saturating_sub(margin * 2).min(MEASURE);
+    let width = area.width.saturating_sub(margin * 2);
     let pane = Rect::new(
         area.x + (area.width - width) / 2,
         area.y,
@@ -62,14 +68,21 @@ pub(super) fn draw(frame: &mut Frame<'_>, v: &View<'_>) -> usize {
     let available = pane
         .height
         .saturating_sub(header_h + help_h + status_h + separator_h);
-    let (input_lines, caret) = text_rows(v.input, width.max(1) as usize, Some(v.cursor));
+    let gutter = if width >= 24 { 2 } else { 0 };
+    let (input_lines, caret) = text_rows(v.input, (width - gutter).max(1) as usize, Some(v.cursor));
     let input_h = (input_lines.len().min(6) as u16).min((available / 3).max(1));
     let body_h = available.saturating_sub(input_h);
     let body = Rect::new(pane.x, pane.y + header_h, width, body_h);
     let status = Rect::new(pane.x, body.bottom(), width, status_h);
     let separator = Rect::new(pane.x, status.bottom(), width, separator_h);
-    let input = Rect::new(pane.x, separator.bottom(), width, input_h);
+    let input = Rect::new(pane.x + gutter, separator.bottom(), width - gutter, input_h);
     let help = Rect::new(pane.x, input.bottom(), width, help_h);
+    if gutter > 0 && (!v.busy || v.permission.is_some()) && v.menu.is_none() {
+        frame.render_widget(
+            Paragraph::new("❯").style(accent()),
+            Rect::new(pane.x, input.y, gutter, 1),
+        );
+    }
     header(frame, Rect::new(pane.x, pane.y, width, header_h), v);
 
     let max_scroll = if let Some((title, detail, code)) = v.permission {
@@ -89,12 +102,8 @@ pub(super) fn draw(frame: &mut Frame<'_>, v: &View<'_>) -> usize {
         render_lines(frame, body, lines, v.scroll.min(max));
         max
     } else if let Some((title, clients, selected)) = v.menu {
-        let mut lines = vec![
-            styled(title, strong()),
-            styled("↑/↓ elegir · Enter confirmar · Esc cerrar", muted()),
-            Line::default(),
-        ];
-        let mut selected_row = 3;
+        let mut lines = vec![styled(title, strong()), Line::default()];
+        let mut selected_row = 2;
         for (index, client) in clients.iter().enumerate() {
             if index == selected {
                 selected_row = lines.len();
@@ -120,49 +129,69 @@ pub(super) fn draw(frame: &mut Frame<'_>, v: &View<'_>) -> usize {
             .min(lines.len().saturating_sub(body.height as usize));
         render_lines(frame, body, lines, start);
         0
-    } else if v.log.is_empty() {
+    } else if v.log.is_empty() && !v.busy {
         let mut lines = vec![
             Line::default(),
             styled("¿En qué trabajamos?", strong()),
             Line::default(),
         ];
-        append(
-            &mut lines,
-            "Foreman elige los dominios. Consulta los accesos del chat con /permisos.",
-            width,
-            Style::default(),
-        );
-        lines.push(Line::default());
-        for hint in [
-            "Ctrl+K  Elegir cliente",
-            "Ctrl+R  Ver encargos",
-            "/work   Retomar por ID",
-            "/models Modelos disponibles",
-            "/permisos Acceso en esta etapa",
-            "/new    Nueva conversación",
-            "/eval   Último diagnóstico",
-            "/help   Ayuda y comandos",
+        for (command, description) in [
+            ("/models", "Ver modelos por tarea"),
+            ("/permisos", "Consultar y ajustar accesos"),
+            ("/work", "Retomar un encargo"),
+            ("/new", "Empezar otra conversación"),
+            ("/eval", "Último diagnóstico"),
         ] {
-            append(&mut lines, hint, width, muted());
+            if width >= 44 {
+                lines.push(Line::from(vec![
+                    Span::styled(format!("  {command:<12}"), strong()),
+                    Span::styled(description, muted()),
+                ]));
+            } else {
+                append(
+                    &mut lines,
+                    &format!("{command}  {description}"),
+                    width,
+                    muted(),
+                );
+            }
         }
         render_lines(frame, body, lines, 0);
         0
     } else {
         let mut lines = Vec::new();
+        let mut activity = false;
         for (label, text) in v.log {
-            if !lines.is_empty() {
+            let event = matches!(label.as_str(), "Subagente" | "Herramienta" | "Coordinación");
+            if !lines.is_empty() && !(event && activity) {
                 lines.push(Line::default());
             }
-            let style = match label.as_str() {
-                "Foreman" => strong(),
-                "Error" | "Permiso" => accent(),
-                _ => muted(),
-            };
-            append(&mut lines, label, width, style);
-            append(&mut lines, text, width, Style::default());
+            activity = event;
+            if event {
+                activity_line(&mut lines, label, text, width, false);
+            } else {
+                message(&mut lines, label, text, width);
+            }
+        }
+        if !v.partial.is_empty() && !v.cancelling {
+            lines.push(Line::default());
+            message(&mut lines, "Foreman", v.partial, width);
+        } else if let Some((kind, detail)) = v.active {
+            if !activity {
+                lines.push(Line::default());
+            }
+            if kind != "Coordinación" {
+                activity_line(&mut lines, kind, detail, width, true);
+            }
         }
         let max = lines.len().saturating_sub(body.height as usize);
-        render_lines(frame, body, lines, max.saturating_sub(v.scroll.min(max)));
+        // PgUp fija la primera fila visible aunque llegue más texto.
+        let top = if v.scroll == 0 {
+            max
+        } else {
+            v.max_scroll.saturating_sub(v.scroll).min(max)
+        };
+        render_lines(frame, body, lines, top);
         max
     };
 
@@ -170,29 +199,51 @@ pub(super) fn draw(frame: &mut Frame<'_>, v: &View<'_>) -> usize {
         "Esperando autorización"
     } else if v.cancelling {
         "Cancelando…"
+    } else if !v.partial.is_empty() {
+        "Escribiendo…"
+    } else if let Some((kind, _)) = v.active {
+        match kind {
+            "Herramienta" => "Ejecutando…",
+            "Subagente" => "Delegando…",
+            _ => "Pensando…",
+        }
     } else if v.busy {
         "En curso"
     } else {
         "Listo"
     };
     let call_word = if v.calls == 1 { "llamada" } else { "llamadas" };
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(
-                state,
-                if v.busy || v.cancelling {
-                    accent()
-                } else {
-                    muted()
-                },
-            ),
-            Span::styled(
-                format!("  ·  {} s  ·  {} {call_word}", v.elapsed, v.calls),
-                muted(),
-            ),
-        ])),
-        status,
-    );
+    let mut metrics = String::new();
+    if v.busy || v.calls > 0 {
+        metrics = format!("  ·  {} s  ·  {} {call_word}", v.elapsed, v.calls);
+        if v.delegates > 0 {
+            metrics.push_str(&format!(
+                "  ·  {} subagente{}",
+                v.delegates,
+                if v.delegates == 1 { "" } else { "s" }
+            ));
+        }
+    }
+    let mut spans = vec![
+        Span::styled(
+            if v.busy { "✳ " } else { "● " },
+            if v.busy { accent() } else { strong().fg(MINT) },
+        ),
+        Span::styled(state, if v.busy { accent() } else { strong() }),
+    ];
+    if let Some((_, detail)) = v.active {
+        if v.permission.is_none()
+            && !v.cancelling
+            && width as usize > UnicodeWidthStr::width(detail) + 20
+        {
+            spans.push(Span::raw(format!("  {detail}")));
+        }
+    }
+    let mut line = Line::from(spans);
+    if line.width() + UnicodeWidthStr::width(metrics.as_str()) <= width as usize {
+        line.push_span(Span::styled(metrics, muted()));
+    }
+    frame.render_widget(Paragraph::new(line), status);
     rule(frame, separator);
     let first_input = caret
         .0
@@ -219,9 +270,11 @@ pub(super) fn draw(frame: &mut Frame<'_>, v: &View<'_>) -> usize {
         "↑/↓ elegir · Enter confirmar · Esc cerrar"
     } else if v.busy || v.cancelling {
         "Esc cancelar · Ctrl+C cancelar · Ctrl+D salir · PgUp/PgDn historial"
+    } else if width >= 112 {
+        "Enter enviar · Alt+Enter salto · Ctrl+K cliente · Ctrl+R encargos · PgUp/PgDn historial · /help · Ctrl+D salir"
     } else if width >= 76 {
         "Enter enviar · Alt+Enter salto · Ctrl+K cliente · Ctrl+R encargos\nPgUp/PgDn historial · /help · Ctrl+D salir"
-    } else if width >= 48 {
+    } else if width >= 55 {
         "Enter enviar · Alt+Enter salto · Ctrl+K cliente · /help"
     } else {
         "Enter enviar · /help"
@@ -234,55 +287,154 @@ fn header(frame: &mut Frame<'_>, area: Rect, v: &View<'_>) {
     if area.height == 0 {
         return;
     }
+    let mark = area.height >= 4 && area.width >= 44;
+    let pad = if mark { 5 } else { 0 };
+    if mark {
+        for (row, glyph) in ["█▀▀▀", "█▀▀ ", "▀   "].iter().enumerate() {
+            frame.render_widget(
+                Paragraph::new(*glyph).style(accent()),
+                Rect::new(area.x, area.y + row as u16, 4, 1),
+            );
+        }
+    }
+    let width = area.width - pad;
+    let x = area.x + pad;
+    let mut title = Line::from(Span::styled(clean(v.client), strong()));
+    let model = if v.model.is_empty() {
+        "Sin modelo"
+    } else {
+        v.model
+    };
+    let side = title.width() + 3 + UnicodeWidthStr::width(model) <= width as usize;
+    if side {
+        title.push_span(Span::styled(" · ", muted()));
+        title.push_span(Span::styled(model, accent()));
+    } else if area.height == 1 {
+        title = Line::styled(model, accent());
+    }
+    frame.render_widget(Paragraph::new(title), Rect::new(x, area.y, width, 1));
     if area.height == 1 {
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled("F ", accent()),
-                Span::styled(clean(v.client), strong()),
-            ])),
-            area,
-        );
         return;
     }
-    // Marca geométrica de dos trayectorias, sin pintar el fondo del terminal.
-    let mark = ["█▀", "█▀", "█ "];
-    for (row, glyph) in mark.iter().enumerate() {
-        frame.render_widget(
-            Paragraph::new(*glyph).style(accent()),
-            Rect::new(area.x, area.y + row as u16, area.width.min(2), 1),
-        );
+    let mut parts = Vec::new();
+    if !v.folder.is_empty() {
+        parts.push(clean(v.folder).replace('\n', " "));
     }
-    let text_x = area.x + area.width.min(4);
-    let text_w = area.width.saturating_sub(4);
+    if !v.domains.is_empty() {
+        parts.push(v.domains.join(", "));
+    }
+    if let Some(step) = v.step {
+        parts.push(clean(step));
+    }
+    if parts.is_empty() {
+        parts.push("Sin encargo activo".into());
+    }
+    let mut row = area.y + 1;
+    if !side {
+        frame.render_widget(
+            Paragraph::new(model).style(accent()),
+            Rect::new(x, row, width, 1),
+        );
+        row += 1;
+    }
+    let context = parts.join(" · ");
     frame.render_widget(
-        Paragraph::new(Span::styled(clean(v.client), strong())),
-        Rect::new(text_x, area.y, text_w, 1),
+        Paragraph::new(context).style(muted()),
+        Rect::new(x, row, width, 1),
     );
-    let context = [
-        v.step.map(clean),
-        (!v.domains.is_empty()).then(|| {
-            v.domains
-                .iter()
-                .map(|s| clean(s))
-                .collect::<Vec<_>>()
-                .join(", ")
-        }),
-        v.work.map(clean),
-    ]
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>()
-    .join(" · ");
-    frame.render_widget(
-        Paragraph::new(if context.is_empty() {
-            "Sin encargo activo".into()
+    if let Some(work) = v.work {
+        let id = clean(work);
+        let id = if id.starts_with("ACP-") && id.len() > 14 {
+            format!("{}…", id.chars().take(12).collect::<String>())
         } else {
-            context
-        })
-        .style(muted()),
-        Rect::new(text_x, area.y + 1, text_w, 1),
-    );
+            id
+        };
+        let len = UnicodeWidthStr::width(id.as_str());
+        if width as usize
+            >= len + UnicodeWidthStr::width(v.client) + UnicodeWidthStr::width(model) + 6
+        {
+            frame.render_widget(
+                Paragraph::new(id).style(muted()),
+                Rect::new(area.right() - len as u16, area.y, len as u16, 1),
+            );
+        }
+    }
     rule(frame, Rect::new(area.x, area.y + 3, area.width, 1));
+}
+
+fn activity_line(
+    lines: &mut Vec<Line<'static>>,
+    label: &str,
+    text: &str,
+    width: u16,
+    running: bool,
+) {
+    let marker = if running { "  ├ " } else { "  └ " };
+    let style = if running || !text.contains(" · Listo · ") {
+        accent()
+    } else {
+        strong().fg(MINT)
+    };
+    let prefix = format!("{marker}{label}  ");
+    let pad = UnicodeWidthStr::width(prefix.as_str());
+    if width as usize <= pad + 14 {
+        append(lines, &format!("{label}  {text}"), width, style);
+        return;
+    }
+    for (i, row) in text_rows(text, width as usize - pad, None)
+        .0
+        .into_iter()
+        .enumerate()
+    {
+        let tag = if i == 0 {
+            prefix.clone()
+        } else {
+            " ".repeat(pad)
+        };
+        lines.push(Line::from(vec![
+            Span::styled(tag, style),
+            Span::styled(row, if running { Style::default() } else { muted() }),
+        ]));
+    }
+}
+
+fn message(lines: &mut Vec<Line<'static>>, label: &str, text: &str, width: u16) {
+    let (prefix, style) = match label {
+        "Tú" => ("❯ ", accent()),
+        "Foreman" => ("● ", strong().fg(MINT)),
+        "Motor" => ("· ", muted()),
+        _ => ("! ", accent()),
+    };
+    let tag = format!("{prefix}{label}  ");
+    let pad = if width >= 32 {
+        UnicodeWidthStr::width(tag.as_str()) as u16
+    } else {
+        append(lines, label, width, style);
+        0
+    };
+    let indent = " ".repeat(pad as usize);
+    for (i, row) in text_rows(text, (width - pad) as usize, None)
+        .0
+        .into_iter()
+        .enumerate()
+    {
+        let mark = if pad == 0 {
+            ""
+        } else if i == 0 {
+            &tag
+        } else {
+            &indent
+        };
+        let body = if label == "Tú" {
+            strong()
+        } else {
+            Style::default()
+        };
+        lines.push(Line::from(vec![
+            Span::styled(mark.to_owned(), style),
+            Span::styled(row, body),
+        ]));
+    }
 }
 
 fn strong() -> Style {
@@ -417,6 +569,11 @@ mod tests {
     fn view<'a>() -> View<'a> {
         View {
             client: "Foreman Codex",
+            folder: "demo",
+            model: "gpt-6.3-astra",
+            active: None,
+            partial: "",
+            delegates: 0,
             work: Some("FH-026"),
             step: Some("implement"),
             domains: &[],
@@ -424,6 +581,7 @@ mod tests {
             input: "",
             cursor: 0,
             scroll: 0,
+            max_scroll: 0,
             busy: false,
             elapsed: 0,
             calls: 0,
@@ -483,6 +641,16 @@ mod tests {
         let (bottom, max, _) = render(&v, 80, 20);
         assert!(bottom.contains("Respuesta 39"));
         assert!(!bottom.contains("Respuesta 00"));
+        v.max_scroll = max;
+        v.scroll = 6;
+        let (paused, _, _) = render(&v, 80, 20);
+        v.partial = "más texto\nmás texto\nmás texto";
+        let (growing, _, _) = render(&v, 80, 20);
+        assert_eq!(
+            paused.lines().skip(4).take(11).collect::<Vec<_>>(),
+            growing.lines().skip(4).take(11).collect::<Vec<_>>()
+        );
+        v.partial = "";
         v.scroll = usize::MAX;
         let (top, same_max, _) = render(&v, 80, 20);
         assert_eq!(max, same_max);
@@ -523,13 +691,13 @@ mod tests {
         v.cursor = "界e\u{301}".len();
         let (_, _, mut terminal) = render(&v, 40, 20);
         let position = terminal.get_cursor_position().unwrap();
-        assert_eq!(position.x, 3);
+        assert_eq!(position.x, 5);
         v.input = "línea\n";
         v.cursor = v.input.len();
         let (text, _, mut terminal) = render(&v, 40, 20);
         let p = terminal.get_cursor_position().unwrap();
         assert!(text.contains("línea"));
-        assert_eq!(p.x, 0);
+        assert_eq!(p.x, 2);
         assert_eq!(p.y, 17);
     }
     #[test]

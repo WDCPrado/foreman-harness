@@ -2052,3 +2052,118 @@ fn cada_dominio_puede_calcular_sin_interrumpir_pero_la_memoria_y_la_red_se_confi
         assert_eq!(out == "listo", !ask, "{tool} {out}");
     }
 }
+
+#[test]
+fn software_autonomo_puede_corregir_una_lectura_fallida_sin_pedir_acceso() {
+    for (path, reason) in [
+        ("falta.rs", "missing"),
+        ("src/nuevo/a.rs", "missing"),
+        ("grande.txt", "too_large"),
+    ] {
+        let (_tmp, mut s) = fixture();
+        autonomy(&s, true);
+        fs::write(s.root.join("grande.txt"), "a".repeat(65537)).unwrap();
+        let mut calls = 0;
+        let out = s
+            .prompt(
+                "software",
+                &AtomicBool::new(false),
+                no_consent,
+                |_, _, prompt, _| {
+                    calls += 1;
+                    Ok(match calls {
+                        1 => request("read-file", json!({"path":path})),
+                        2 => {
+                            let args: Value =
+                                serde_json::from_str(prompt.lines().last().unwrap()).unwrap();
+                            assert_eq!(args["results"][0]["data"]["status"], "failed");
+                            assert_eq!(args["results"][0]["data"]["reason"], reason);
+                            request("read-file", json!({"path":"demo.txt"}))
+                        }
+                        _ => {
+                            assert!(prompt.contains("reservado"));
+                            "corregido".to_owned()
+                        }
+                    })
+                },
+            )
+            .unwrap();
+        assert_eq!(out, "corregido");
+        assert_eq!(calls, 3);
+        assert!(!events(&s).to_string().contains(path));
+    }
+}
+
+#[test]
+fn un_pedido_bloqueado_sigue_disponible_al_retomar_el_hilo_sin_repetir_la_operacion() {
+    for channel in ["terminal", "acp"] {
+        let (_tmp, mut s) = fixture();
+        s.channel = channel;
+        let cancel = AtomicBool::new(false);
+        let result = s
+            .prompt(
+                "software ajusta el foco ORIGINAL",
+                &cancel,
+                no_consent,
+                |_, _, _, _| Ok(request("read-file", json!({"path":"archivo-privado.txt"}))),
+            )
+            .unwrap();
+        assert!(result.contains("bloqueó"));
+        for request in ["a ver ahora", "¿tienes contexto?"] {
+            s.prompt(request, &cancel, no_consent, |_, _, prompt, _| {
+                let input: Value = serde_json::from_str(prompt.lines().last().unwrap()).unwrap();
+                assert_eq!(
+                    input["previous"][0]["question"],
+                    "software ajusta el foco ORIGINAL"
+                );
+                assert_eq!(input["previous"][0]["status"], "blocked");
+                assert!(input["previous"][0]["answer"].is_null());
+                assert!(!prompt.contains("archivo-privado.txt"));
+                if request.starts_with('¿') {
+                    assert_eq!(input["previous"][1]["answer"], "sigo aquí");
+                }
+                Ok("sigo aquí".into())
+            })
+            .unwrap();
+        }
+        assert!(!events(&s).to_string().contains("ORIGINAL"));
+        s.select("claude").unwrap();
+        s.prompt("seguir", &cancel, no_consent, |_, _, prompt, _| {
+            assert!(!prompt.contains("ORIGINAL"));
+            Ok("ok".into())
+        })
+        .unwrap();
+    }
+}
+
+#[test]
+fn el_contexto_descarta_los_turnos_mas_antiguos_por_cantidad_y_tamano_y_se_borra_con_new() {
+    let (_tmp, mut s) = fixture();
+    let cancel = AtomicBool::new(false);
+    for i in 0..10 {
+        s.prompt(
+            &format!("software {i}"),
+            &cancel,
+            no_consent,
+            |_, _, _, _| Ok("ok".to_string()),
+        )
+        .unwrap();
+    }
+    let turns = &s.previous.as_ref().unwrap().turns;
+    assert_eq!(turns.len(), 8);
+    assert_eq!(turns[0]["question"], "software 2");
+    for i in 0..2 {
+        s.prompt(
+            &format!("texto largo {i}"),
+            &cancel,
+            no_consent,
+            |_, _, _, _| Ok("ñ".repeat(5000)),
+        )
+        .unwrap();
+    }
+    let turns = &s.previous.as_ref().unwrap().turns;
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0]["question"], "texto largo 1");
+    s.prompt("/new", &cancel, no_consent, no_model).unwrap();
+    assert!(s.previous.is_none());
+}

@@ -6,8 +6,20 @@ use anyhow::{bail, ensure, Result};
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod claude;
+mod codex;
+
 const MAX_PROMPT: usize = 256 * 1024;
 const MAX_OUTPUT: usize = 1024 * 1024;
+const MAX_STREAM_TRAFFIC: usize = 32 * 1024 * 1024;
+
+fn check_stream_text(current: usize, incoming: usize) -> Result<()> {
+    ensure!(
+        current.saturating_add(incoming) <= MAX_OUTPUT,
+        "Texto de inferencia demasiado grande"
+    );
+    Ok(())
+}
 
 #[derive(Clone, Copy)]
 enum Client {
@@ -39,28 +51,38 @@ impl Client {
     }
 
     fn args(self, model: &str) -> Vec<&str> {
+        self.options(model, false)
+    }
+
+    fn options(self, model: &str, streaming: bool) -> Vec<&str> {
         match self {
             Self::Codex => {
-                let mut args = vec![
-                    "exec",
-                    "--model",
-                    model,
-                    "--ephemeral",
-                    "--ignore-user-config",
-                    "--ignore-rules",
-                    "--skip-git-repo-check",
-                    "--sandbox",
-                    "read-only",
-                    "--json",
-                    "--color",
-                    "never",
+                let mut args = if streaming {
+                    vec!["app-server", "--stdio", "-c", "sandbox_mode=\"read-only\""]
+                } else {
+                    vec![
+                        "exec",
+                        "--model",
+                        model,
+                        "--ephemeral",
+                        "--ignore-user-config",
+                        "--ignore-rules",
+                        "--skip-git-repo-check",
+                        "--sandbox",
+                        "read-only",
+                        "--json",
+                        "--color",
+                        "never",
+                    ]
+                };
+                args.extend([
                     "-c",
                     "web_search=\"disabled\"",
                     "-c",
                     "approval_policy=\"never\"",
                     "-c",
                     "mcp_servers={}",
-                ];
+                ]);
                 // Nombres comprobados con `codex features list` (CLI instalado).
                 // Si una versión deja de reconocerlos, la invocación falla cerrada.
                 for feature in [
@@ -104,32 +126,41 @@ impl Client {
                 }
                 // skills no es un feature en esta versión; el home limpio y
                 // cwd vacío impiden descubrir skills. Tampoco se monta /etc/codex.
-                args.push("-");
+                if !streaming {
+                    args.push("-");
+                }
                 args
             }
-            Self::Claude => vec![
-                "-p",
-                "--model",
-                model,
-                "--tools",
-                "",
-                "--strict-mcp-config",
-                "--mcp-config",
-                "{\"mcpServers\":{}}",
-                "--setting-sources",
-                "",
-                "--settings",
-                "{\"disableAllHooks\":true}",
-                "--disable-slash-commands",
-                "--no-chrome",
-                "--permission-mode",
-                "dontAsk",
-                "--permission-prompts",
-                "none",
-                "--no-session-persistence",
-                "--output-format",
-                "json",
-            ],
+            Self::Claude => {
+                let mut args = vec![
+                    "-p",
+                    "--model",
+                    model,
+                    "--tools",
+                    "",
+                    "--strict-mcp-config",
+                    "--mcp-config",
+                    "{\"mcpServers\":{}}",
+                    "--setting-sources",
+                    "",
+                    "--settings",
+                    "{\"disableAllHooks\":true}",
+                    "--disable-slash-commands",
+                    "--no-chrome",
+                    "--permission-mode",
+                    "dontAsk",
+                    "--permission-prompts",
+                    "none",
+                    "--no-session-persistence",
+                    "--output-format",
+                ];
+                if streaming {
+                    args.extend(["stream-json", "--verbose", "--include-partial-messages"]);
+                } else {
+                    args.push("json");
+                }
+                args
+            }
         }
     }
 }
@@ -138,6 +169,47 @@ impl Client {
 /// Requiere Linux, Bubblewrap y credenciales ya instaladas por el usuario.
 /// No realiza login, renueva archivos de credenciales ni utiliza claves del entorno.
 pub fn generate(client: &str, model: &str, prompt: &str, cancel: &AtomicBool) -> Result<String> {
+    let client = validate_request(client, model, prompt, cancel)?;
+    #[cfg(target_os = "linux")]
+    {
+        linux::generate(client, model, prompt, cancel)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = client;
+        bail!("La inferencia aislada requiere Linux")
+    }
+}
+
+/// Entrega texto crudo de asistente al callback conforme llega. El llamador debe
+/// filtrar la presentación y descartar la respuesta si falla la validación final.
+/// En Claude, `model_info` recibe el identificador validado al iniciar el mensaje.
+pub fn generate_stream(
+    client: &str,
+    model: &str,
+    prompt: &str,
+    cancel: &AtomicBool,
+    emit: &mut dyn FnMut(&str),
+    model_info: &mut dyn FnMut(&str),
+) -> Result<String> {
+    let client = validate_request(client, model, prompt, cancel)?;
+    #[cfg(target_os = "linux")]
+    {
+        linux::generate_stream(client, model, prompt, cancel, emit, model_info)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (client, emit, model_info);
+        bail!("La inferencia aislada requiere Linux")
+    }
+}
+
+fn validate_request(
+    client: &str,
+    model: &str,
+    prompt: &str,
+    cancel: &AtomicBool,
+) -> Result<Client> {
     crate::model_route::validate(client, model)?;
     let client = Client::parse(client)?;
     ensure!(
@@ -145,15 +217,11 @@ pub fn generate(client: &str, model: &str, prompt: &str, cancel: &AtomicBool) ->
         "Prompt de inferencia demasiado grande"
     );
     ensure!(!cancel.load(Ordering::Acquire), "Inferencia cancelada");
-    #[cfg(target_os = "linux")]
-    {
-        linux::generate(client, model, prompt, cancel)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (client, model, prompt, cancel);
-        bail!("La inferencia aislada requiere Linux")
-    }
+    Ok(client)
+}
+
+fn json_event(bytes: &[u8]) -> Result<Value> {
+    serde_json::from_slice(bytes).map_err(|_| anyhow::anyhow!("Salida de inferencia inválida"))
 }
 
 // Codex JSONL: solo texto y razonamiento, nunca eventos de herramientas.
@@ -167,8 +235,7 @@ struct CodexOutput {
 
 impl CodexOutput {
     fn event(&mut self, bytes: &[u8]) -> Result<()> {
-        let v: Value = serde_json::from_slice(bytes)
-            .map_err(|_| anyhow::anyhow!("Salida de inferencia inválida"))?;
+        let v = json_event(bytes)?;
         ensure!(!self.completed, "Salida de inferencia inválida");
         match v["type"].as_str() {
             Some("thread.started") if !self.thread && !self.started => self.thread = true,
@@ -206,8 +273,10 @@ impl CodexOutput {
 }
 
 fn claude_output(bytes: &[u8]) -> Result<String> {
-    let v: Value = serde_json::from_slice(bytes)
-        .map_err(|_| anyhow::anyhow!("Salida de inferencia inválida"))?;
+    claude_result(&json_event(bytes)?)
+}
+
+fn claude_result(v: &Value) -> Result<String> {
     ensure!(
         v["type"] == "result"
             && v["subtype"] == "success"
@@ -364,7 +433,7 @@ mod linux {
     }
 
     // Construcción independiente para comprobar el aislamiento sin cuentas reales.
-    fn command(client: Client, model: &str, auth: &Path) -> Command {
+    fn command(client: Client, model: &str, auth: &Path, streaming: bool) -> Command {
         let mut cmd = Command::new("/usr/bin/bwrap");
         cmd.env_clear().current_dir("/").args([
             "--unshare-all",
@@ -444,18 +513,16 @@ mod linux {
         cmd.arg("--ro-bind")
             .arg(auth)
             .arg(Path::new(HOME).join(client.credentials()));
-        cmd.arg("--")
-            .arg(client.executable())
-            .args(client.args(model));
+        let args = if streaming {
+            client.options(model, true)
+        } else {
+            client.args(model)
+        };
+        cmd.arg("--").arg(client.executable()).args(args);
         cmd
     }
 
-    pub(super) fn generate(
-        client: Client,
-        model: &str,
-        prompt: &str,
-        cancel: &AtomicBool,
-    ) -> Result<String> {
+    fn checked_command(client: Client, model: &str, streaming: bool) -> Result<Command> {
         trusted_system(Path::new("/usr/bin/bwrap"))?;
         trusted_system(Path::new("/usr/lib"))?;
         trusted_system(Path::new(client.executable()))?;
@@ -467,7 +534,16 @@ mod linux {
             trusted_system(Path::new(p))?;
         }
         let auth = credentials(client)?;
-        let mut cmd = command(client, model, &auth);
+        Ok(command(client, model, &auth, streaming))
+    }
+
+    pub(super) fn generate(
+        client: Client,
+        model: &str,
+        prompt: &str,
+        cancel: &AtomicBool,
+    ) -> Result<String> {
+        let mut cmd = checked_command(client, model, false)?;
         let output = run(&mut cmd, prompt, cancel, TIMEOUT, client)?;
         match client {
             Client::Codex => {
@@ -478,6 +554,47 @@ mod linux {
                 parser.finish()
             }
             Client::Claude => claude_output(&output),
+        }
+    }
+
+    pub(super) fn generate_stream(
+        client: Client,
+        model: &str,
+        prompt: &str,
+        cancel: &AtomicBool,
+        emit: &mut dyn FnMut(&str),
+        model_info: &mut dyn FnMut(&str),
+    ) -> Result<String> {
+        let mut cmd = checked_command(client, model, true)?;
+        match client {
+            Client::Codex => {
+                let mut parser = codex::Stream::new(model, prompt);
+                run_process(
+                    &mut cmd,
+                    Input {
+                        bytes: codex::initialize(),
+                        close: false,
+                    },
+                    cancel,
+                    TIMEOUT,
+                    MAX_STREAM_TRAFFIC,
+                    |output, eof, input| {
+                        read_stream_lines(output, eof, |line| {
+                            ensure!(!cancel.load(Ordering::Acquire), "Inferencia cancelada");
+                            input.close = parser.event(line, &mut input.bytes, emit)?;
+                            Ok(())
+                        })
+                    },
+                )?;
+                parser.finish()
+            }
+            Client::Claude => {
+                let mut parser = claude::Stream::default();
+                run_stream(&mut cmd, prompt, cancel, TIMEOUT, |line| {
+                    parser.event(line, emit, model_info)
+                })?;
+                parser.finish()
+            }
         }
     }
 
@@ -504,7 +621,12 @@ mod linux {
         Ok(())
     }
 
-    fn drain(reader: &mut impl Read, bytes: &mut Vec<u8>, total: &mut usize) -> Result<bool> {
+    fn drain(
+        reader: &mut impl Read,
+        bytes: &mut Vec<u8>,
+        total: &mut usize,
+        max_traffic: usize,
+    ) -> Result<bool> {
         let mut buffer = [0u8; 8192];
         // Trabajo acotado por vuelta: una inundación no impide cancelar.
         for _ in 0..8 {
@@ -513,7 +635,7 @@ mod linux {
                 Ok(n) => {
                     *total += n;
                     ensure!(
-                        *total <= MAX_OUTPUT,
+                        *total <= max_traffic,
                         "Salida de inferencia demasiado grande"
                     );
                     bytes.extend_from_slice(&buffer[..n]);
@@ -532,6 +654,100 @@ mod linux {
         cancel: &AtomicBool,
         timeout: Duration,
         client: Client,
+    ) -> Result<Vec<u8>> {
+        let mut parsed = 0;
+        let mut parser = CodexOutput::default();
+        run_process(
+            cmd,
+            Input::once(prompt),
+            cancel,
+            timeout,
+            MAX_OUTPUT,
+            |output, _, _| {
+                if matches!(client, Client::Codex) {
+                    read_lines(output, &mut parsed, false, |line| parser.event(line))?;
+                }
+                Ok(())
+            },
+        )
+    }
+
+    fn read_lines(
+        output: &[u8],
+        parsed: &mut usize,
+        eof: bool,
+        mut event: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        while let Some(end) = output[*parsed..].iter().position(|b| *b == b'\n') {
+            let end = *parsed + end;
+            event(&output[*parsed..end])?;
+            *parsed = end + 1;
+        }
+        if eof && *parsed < output.len() {
+            event(&output[*parsed..])?;
+            *parsed = output.len();
+        }
+        Ok(())
+    }
+
+    fn run_stream(
+        cmd: &mut Command,
+        prompt: &str,
+        cancel: &AtomicBool,
+        timeout: Duration,
+        mut event: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        run_process(
+            cmd,
+            Input::once(prompt),
+            cancel,
+            timeout,
+            MAX_STREAM_TRAFFIC,
+            |output, eof, _| {
+                read_stream_lines(output, eof, |line| {
+                    ensure!(!cancel.load(Ordering::Acquire), "Inferencia cancelada");
+                    event(line)
+                })?;
+                ensure!(!cancel.load(Ordering::Acquire), "Inferencia cancelada");
+                Ok(())
+            },
+        )?;
+        Ok(())
+    }
+
+    fn read_stream_lines(
+        output: &mut Vec<u8>,
+        eof: bool,
+        event: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let mut parsed = 0;
+        read_lines(output, &mut parsed, eof, event)?;
+        output.drain(..parsed);
+        Ok(())
+    }
+
+    // Codex intercambia tres mensajes por stdio antes de cerrar la entrada.
+    // Los demás clientes envían un único bloque. Todo usa el mismo supervisor.
+    struct Input {
+        bytes: Vec<u8>,
+        close: bool,
+    }
+    impl Input {
+        fn once(prompt: &str) -> Self {
+            Self {
+                bytes: prompt.as_bytes().to_vec(),
+                close: true,
+            }
+        }
+    }
+
+    fn run_process(
+        cmd: &mut Command,
+        mut request: Input,
+        cancel: &AtomicBool,
+        timeout: Duration,
+        max_traffic: usize,
+        mut on_output: impl FnMut(&mut Vec<u8>, bool, &mut Input) -> Result<()>,
     ) -> Result<Vec<u8>> {
         ensure!(!cancel.load(Ordering::Acquire), "Inferencia cancelada");
         cmd.stdin(Stdio::piped())
@@ -566,15 +782,14 @@ mod linux {
         nonblocking(&stdout)?;
         nonblocking(&stderr)?;
         let (mut output, mut errors) = (Vec::new(), Vec::new());
-        let (mut offset, mut total, mut parsed) = (0, 0, 0);
+        let (mut offset, mut total) = (0, 0);
         let (mut out_eof, mut err_eof) = (false, false);
-        let mut parser = CodexOutput::default();
         let start = Instant::now();
         loop {
             ensure!(!cancel.load(Ordering::Acquire), "Inferencia cancelada");
             ensure!(start.elapsed() < timeout, "Tiempo de inferencia agotado");
             if let Some(writer) = input.as_mut() {
-                match writer.write(&prompt.as_bytes()[offset..]) {
+                match writer.write(&request.bytes[offset..]) {
                     Ok(n) => offset += n,
                     Err(e)
                         if matches!(
@@ -583,25 +798,19 @@ mod linux {
                         ) => {}
                     Err(_) => bail!("No se pudo enviar el prompt"),
                 }
-                if offset == prompt.len() {
+                if request.close && offset == request.bytes.len() {
                     input = None;
                 }
             }
             if !out_eof {
-                out_eof = drain(&mut stdout, &mut output, &mut total)?;
+                out_eof = drain(&mut stdout, &mut output, &mut total, max_traffic)?;
             }
             if !err_eof {
-                err_eof = drain(&mut stderr, &mut errors, &mut total)?;
+                err_eof = drain(&mut stderr, &mut errors, &mut total, max_traffic)?;
             }
             // No almacenar diagnósticos sensibles más tiempo del necesario.
             errors.clear();
-            if matches!(client, Client::Codex) {
-                while let Some(end) = output[parsed..].iter().position(|b| *b == b'\n') {
-                    let end = parsed + end;
-                    parser.event(&output[parsed..end])?;
-                    parsed = end + 1;
-                }
-            }
+            on_output(&mut output, out_eof, &mut request)?;
             if let Some(status) = child
                 .0
                 .try_wait()
@@ -609,7 +818,10 @@ mod linux {
             {
                 ensure!(status.success(), "El cliente de inferencia falló");
                 if out_eof && err_eof {
-                    ensure!(offset == prompt.len(), "Prompt incompleto");
+                    ensure!(
+                        request.close && offset == request.bytes.len(),
+                        "Prompt incompleto"
+                    );
                     return Ok(output);
                 }
             }
@@ -716,6 +928,52 @@ mod linux {
         }
 
         #[test]
+        fn streaming_admite_mas_de_un_mib_de_eventos_y_conserva_el_limite_clasico() {
+            let fixture = "awk 'BEGIN { for (i = 0; i < 12000; i++) printf \"%0120d\\n\", i }'";
+            let (_temp, mut cmd) = fake(fixture);
+            let mut lines = 0;
+            run_stream(
+                &mut cmd,
+                "",
+                &AtomicBool::new(false),
+                Duration::from_secs(3),
+                |line| {
+                    assert_eq!(line.len(), 120);
+                    lines += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(lines, 12000);
+
+            let (_temp, mut cmd) = fake(fixture);
+            let error = run(
+                &mut cmd,
+                "",
+                &AtomicBool::new(false),
+                Duration::from_secs(3),
+                Client::Claude,
+            )
+            .unwrap_err();
+            assert_eq!(error.to_string(), "Salida de inferencia demasiado grande");
+        }
+
+        #[test]
+        fn el_limite_de_trafico_stream_sigue_acotado_e_incluye_stderr() {
+            let mut total = MAX_STREAM_TRAFFIC - 1;
+            let mut buffer = Vec::new();
+            assert!(drain(&mut &b"a"[..], &mut buffer, &mut total, MAX_STREAM_TRAFFIC).unwrap());
+            let error = drain(
+                &mut &b"b"[..],
+                &mut Vec::new(),
+                &mut total,
+                MAX_STREAM_TRAFFIC,
+            )
+            .unwrap_err();
+            assert_eq!(error.to_string(), "Salida de inferencia demasiado grande");
+        }
+
+        #[test]
         fn timeout_incluye_stdin_bloqueado_y_descendientes() {
             let (temp, mut cmd) = fake("sleep 30 & echo $! > child; wait");
             let start = Instant::now();
@@ -791,7 +1049,7 @@ mod linux {
                 let temp = tempfile::tempdir().unwrap();
                 let auth = temp.path().join("dummy-auth");
                 fs::write(&auth, "{}").unwrap();
-                let mut cmd = command(client, model_for(client), &auth);
+                let mut cmd = command(client, model_for(client), &auth, false);
                 cmd.arg("--help");
                 let output = run(
                     &mut cmd,
@@ -812,7 +1070,7 @@ mod linux {
                 let auth = temp.path().join("dummy-auth");
                 fs::write(&auth, "credencial-ficticia").unwrap();
                 fs::set_permissions(&auth, fs::Permissions::from_mode(0o600)).unwrap();
-                let original = command(client, model_for(client), &auth);
+                let original = command(client, model_for(client), &auth, false);
                 let args: Vec<_> = original.get_args().take_while(|a| *a != "--").collect();
                 let mut cmd = Command::new("/usr/bin/bwrap");
                 cmd.env_clear()
@@ -863,7 +1121,12 @@ print('aislamiento-verificado')
         #[test]
         fn montaje_solo_autenticacion_seleccionada_y_entorno_limpio() {
             for client in [Client::Codex, Client::Claude] {
-                let cmd = command(client, model_for(client), Path::new("/tmp/fake-auth"));
+                let cmd = command(
+                    client,
+                    model_for(client),
+                    Path::new("/tmp/fake-auth"),
+                    false,
+                );
                 let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
                 assert!(args.windows(2).any(|w| w == ["--chdir", "/work"]));
                 assert!(args.windows(2).any(|w| w == ["--model", model_for(client)]));

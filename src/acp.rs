@@ -1,5 +1,5 @@
 //! ACP v1. Un lector sigue atendiendo cancelaciones y permisos mientras trabaja el modelo.
-use crate::orchestrator::Session;
+use crate::orchestrator::{role, Activity, Session};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
@@ -42,9 +42,65 @@ type Pending = Mutex<Option<(String, mpsc::Sender<bool>)>>;
 struct Turn {
     cancel: AtomicBool,
     pending: Pending,
+    activity: Mutex<Option<String>>,
+}
+
+fn tool_kind(tool: &str) -> &'static str {
+    match tool {
+        "read-file" | "memory-read" | "project-note" => "read",
+        "list-files" | "search-papers" => "search",
+        "write-file" | "memory-propose" => "edit",
+        "run-command" | "project-shell" => "execute",
+        _ => "other",
+    }
 }
 
 impl Turn {
+    // Una llamada a la vez en esta sesión. El identificador de la actividad
+    // nunca sirve como respuesta al permiso JSON-RPC, que lleva su propio ID.
+    fn progress(&self, event: Activity<'_>) -> Result<Option<Value>> {
+        let mut active = self.activity.lock().unwrap();
+        let (title, kind) = match event {
+            Activity::Model {
+                kind: "coordinator",
+                model,
+                ..
+            } => (format!("Coordinación · {model}"), "other"),
+            Activity::Model { kind, model, .. } => {
+                (format!("Subagente · {} · {model}", role(kind)), "other")
+            }
+            Activity::Tool { name, domain } => (
+                if domain.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{name} · {domain}")
+                },
+                tool_kind(name),
+            ),
+            Activity::Finished { status, .. } => {
+                return Ok(active.take().map(|id| {
+                    json!({"sessionUpdate":"tool_call_update","toolCallId":id,
+                    "status":if status=="ok" {"completed"}else{"failed"}})
+                }));
+            }
+            Activity::Executing => {
+                return Ok(active.as_ref().map(|id| {
+                    json!({"sessionUpdate":"tool_call_update","toolCallId":id,"status":"in_progress"})
+                }));
+            }
+            Activity::ModelInfo(_) | Activity::AnswerDelta(_) => return Ok(None),
+        };
+        let id = token()?;
+        let status = if matches!(event, Activity::Tool { .. }) {
+            "pending"
+        } else {
+            "in_progress"
+        };
+        let update = json!({"sessionUpdate":"tool_call","toolCallId":id,"title":title,"kind":kind,"status":status});
+        *active = Some(id);
+        Ok(Some(update))
+    }
+
     fn resolve(&self, id: Option<&str>, allow: bool) {
         let mut pending = self.pending.lock().unwrap();
         if pending
@@ -61,19 +117,19 @@ impl Turn {
 
     fn permission(&self, session: &str, tool: &str, title: &str, detail: &str) -> Result<bool> {
         let id = token()?;
-        let kind = match tool {
-            "read-file" | "memory-read" | "project-note" => "read",
-            "list-files" | "search-papers" => "search",
-            "write-file" | "memory-propose" => "edit",
-            "run-command" | "project-shell" => "execute",
-            _ => "other",
-        };
+        let kind = tool_kind(tool);
+        let call_id = self
+            .activity
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| id.clone());
         let allow = if tool == "permission-restore" {
             "Restaurar en este chat"
         } else {
             "Permitir una vez"
         };
-        let call = json!({"toolCallId":id,"title":title,"kind":kind,"status":"pending",
+        let call = json!({"toolCallId":call_id,"title":title,"kind":kind,"status":"pending",
             "content":[{"type":"content","content":{"type":"text","text":detail}}]});
         let (tx, rx) = mpsc::channel();
         *self.pending.lock().unwrap() = Some((id.clone(), tx));
@@ -153,12 +209,22 @@ impl Chat {
                 });
                 (answer, None)
             } else {
+                let observer = turn.clone();
+                let session_id = sid.clone();
+                session.on_call = Some(Box::new(move |event| {
+                    if let Ok(Some(update)) = observer.progress(event) {
+                        if send(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":session_id,"update":update}})).is_err() {
+                            observer.cancel();
+                        }
+                    }
+                }));
                 let answer = session.prompt(
                     text,
                     &turn.cancel,
                     |tool, title, detail| turn.permission(&sid, tool, title, detail),
                     crate::inference::generate,
                 );
+                session.on_call = None;
                 (answer, session.change_notice())
             };
             let mut ready = idle.lock().unwrap();
@@ -317,6 +383,44 @@ pub fn serve() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn acp_distingue_solicitar_e_iniciar_y_mantiene_el_identificador() {
+        let turn = Turn::default();
+        let update = |event| turn.progress(event).unwrap().unwrap();
+        let finished = |status| Activity::Finished {
+            status,
+            elapsed: Duration::ZERO,
+        };
+        let ask = update(Activity::Tool {
+            name: "memory-read",
+            domain: "software",
+        });
+        assert_eq!(ask["status"], "pending");
+        let denied = update(finished("blocked"));
+        assert_eq!(denied["status"], "failed");
+        assert_eq!(denied["toolCallId"], ask["toolCallId"]);
+        let tool = update(Activity::Tool {
+            name: "project-shell",
+            domain: "software",
+        });
+        let start = update(Activity::Executing);
+        assert_eq!(start["status"], "in_progress");
+        assert_eq!(start["toolCallId"], tool["toolCallId"]);
+        assert_eq!(update(finished("ok"))["status"], "completed");
+        let agent = update(Activity::Model {
+            job: &Value::Null,
+            kind: "tests",
+            model: "sonnet",
+        });
+        assert_eq!(agent["title"], "Subagente · Pruebas · sonnet");
+        assert_ne!(agent["toolCallId"], tool["toolCallId"]);
+        assert!(turn
+            .progress(Activity::AnswerDelta("privado"))
+            .unwrap()
+            .is_none());
+        assert_eq!(agent["toolCallId"], update(finished("ok"))["toolCallId"]);
+    }
 
     #[test]
     fn solo_resuelve_el_permiso_pendiente_con_su_id_y_una_vez() {
