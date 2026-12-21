@@ -1181,3 +1181,81 @@ fn el_presupuesto_de_delegaciones_se_reinicia_cada_turno() {
         assert_eq!(calls, 5);
     }
 }
+
+#[test]
+fn solo_se_carga_la_skill_autorizada_y_la_herramienta_respeta_el_consentimiento() {
+    for client in ["codex", "claude"] {
+        for allow in [false, true] {
+            let (_tmp, mut s) = fixture();
+            s.select(client).unwrap();
+            let dir = s.home.join("domains/finance");
+            let mut policy = domains::policy(&s.home, "finance").unwrap();
+            policy["tools"] = json!(["cash-flow"]);
+            fs::write(dir.join("policy.json"), policy.to_string()).unwrap();
+            fs::write(dir.join("skills/cash-flow/SKILL.md"), "PRIVADO_FH025_FIN").unwrap();
+            fs::write(
+                s.home.join("domains/software/skills/diff-stat/SKILL.md"),
+                "PRIVADO_FH025_DEV",
+            )
+            .unwrap();
+            let mut calls = 0;
+            let mut permissions = 0;
+            let result = s
+                .prompt(
+                    "presupuesto ficticio",
+                    &AtomicBool::new(false),
+                    |tool, _, detail| {
+                        assert_eq!(tool, "cash-flow");
+                        assert!(detail.contains("CLP"));
+                        permissions += 1;
+                        Ok(allow)
+                    },
+                    |actual, _, prompt, _| {
+                        assert_eq!(actual, client);
+                        assert!(!prompt.contains("PRIVADO_FH025_DEV"));
+                        assert!(prompt.contains("PRIVADO_FH025_FIN"));
+                        calls += 1;
+                        if calls == 1 {
+                            return Ok(
+                                json!({"action":"tool","tool":"cash-flow","domain":"finance",
+                            "input":{"currency":"CLP","opening":1000,"entries":[400,-100]}})
+                                .to_string(),
+                            );
+                        }
+                        assert!(allow && prompt.contains("\"closing\":1300"));
+                        Ok(answer("conciliado"))
+                    },
+                )
+                .unwrap();
+            assert_eq!(result == "conciliado", allow);
+            assert_eq!(calls, if allow { 2 } else { 1 });
+            assert_eq!(permissions, 1);
+            let log = events(&s).to_string();
+            assert!(!log.contains("PRIVADO_FH025") && !log.contains("CLP"));
+        }
+    }
+}
+
+#[test]
+fn la_asignacion_del_dominio_se_usa_en_la_llamada_y_se_audita() {
+    let (_tmp, mut s) = fixture();
+    let mut trace = Vec::new();
+    let _ = s
+        .prompt(
+            "presupuesto",
+            &AtomicBool::new(false),
+            no_consent,
+            |client, model, _, _| {
+                assert_eq!(client, "codex");
+                trace.push(model.to_owned());
+                Ok(match trace.len() {
+                    1 => delegate("research", "contrastar proyección"),
+                    2 => answer("observación"),
+                    _ => answer("fin"),
+                })
+            },
+        )
+        .unwrap();
+    assert_eq!(trace, ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.3-astra"]);
+    assert_eq!(model_events(&s)[1]["model"], "gpt-6.2-sol");
+}
