@@ -2833,6 +2833,30 @@ fn skills_personales_rechazan_enlaces_y_archivos_o_directorios_escribibles_por_o
 }
 
 #[test]
+fn skills_personales_revocadas_al_anunciar_el_modelo_no_se_envian() {
+    use std::sync::{atomic::AtomicUsize, Arc};
+    for input in [json!({"skills":true}), json!({"skill":"codigo"})] {
+        let (_tmp, mut s) = fixture();
+        skills_personales(&mut s, 0o600);
+        let lista = s.home.join("domains/software/personal-skills.json");
+        let announcements = Arc::new(AtomicUsize::new(0));
+        let count = announcements.clone();
+        s.on_call = Some(Box::new(move |event| {
+            if matches!(event, Activity::Model { .. }) && count.fetch_add(1, Ordering::Relaxed) == 1
+            {
+                fs::write(&lista, "[]").unwrap();
+            }
+        }));
+        let (result, _) = consultar_skill_personal(&mut s, input, true);
+        assert_eq!(announcements.load(Ordering::Relaxed), 2);
+        assert!(
+            result.is_none(),
+            "La segunda inferencia recibió datos revocados"
+        );
+    }
+}
+
+#[test]
 fn skills_personales_revocar_la_lista_antes_de_entregar_el_resultado_impide_su_lectura() {
     use std::sync::Arc;
     for input in [json!({"skills":true}), json!({"skill":"codigo"})] {
