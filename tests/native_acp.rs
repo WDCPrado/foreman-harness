@@ -1,9 +1,9 @@
-//! FH-031/FH-032/FH-033. El turno conserva los bloques originales. Cambiar de modelo
+//! FH-031/FH-032/FH-033/FH-034. El turno conserva los bloques originales. Cambiar de modelo
 //! entrega contexto público del mismo chat una sola vez; /new lo descarta.
 //! Otro chat sigue aislado. Adaptador ausente → fallo visible sin sustitución.
 #![cfg(target_os = "linux")]
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{
     ffi::CString,
     fs,
@@ -60,6 +60,7 @@ fn modelo_del_turno_nativo_conserva_la_sesion_y_la_secuencia_publica() {
 
 const CODEX: (&str, &str) = ("codex-acp", "codex");
 const CLAUDE: (&str, &str) = ("claude-agent-acp", "claude");
+const PREGUNTA_REAL_FH034: &str = "¿Cómo recupero el contexto público al cambiar de modelo en Linear, conservando el café, el cafe\u{301}, 私 y la brújula 🧭 hasta este final exacto de mi pregunta?";
 
 fn id_actual(id: &str) -> &str {
     match id {
@@ -85,6 +86,7 @@ assert not os.path.exists("/proc/self/fd/91")
 from pathlib import Path
 cliente = CLIENTE
 host = Path(CASA)
+pregunta_fh034 = __PREGUNTA_REAL_FH034__
 assert not (host / 'data/profile.json').exists()
 assert not (host / 'repo/privado').exists() and not Path('privado').exists()
 otra = '.claude/.credentials.json' if cliente == 'codex' else '.codex/auth.json'
@@ -95,6 +97,23 @@ def enviar(**datos):
 
 def aviso(sid, tipo, **datos):
     enviar(method='session/update', params=dict(sessionId=sid, update=dict(sessionUpdate=tipo, **datos)))
+
+def observar_pregunta_fh034(recurso, turno):
+    # Leer question, no buscar la pregunta en todo el recurso: answer contiene un eco deliberado.
+    question = turno.get('question')
+    try:
+        utf8 = question.encode('utf-8') if isinstance(question, str) else None
+    except UnicodeEncodeError:
+        utf8 = None
+    return dict(uri=recurso.get('uri'),
+        utf8=utf8 is not None and '\ufffd' not in question,
+        bytes=len(utf8) if utf8 is not None else None,
+        final_real=isinstance(question, str) and question.endswith(pregunta_fh034),
+        inicio_ficticio=isinstance(question, str) and 'INICIO_FICTICIO_FH034' in question,
+        solo_asistente=isinstance(question, str) and 'SOLO_ASISTENTE_FH034' in question,
+        eco=isinstance(question, str) and any(m in question for m in
+            ['Respuesta libre de ', 'Recibí ', 'Eco del asistente FH-034: ']),
+        final_en_respuesta=pregunta_fh034 in turno.get('answer', ''))
 
 inicializado = False
 turnos = {}
@@ -132,6 +151,9 @@ for linea in sys.stdin:
                 continue
         aviso(sid, 'agent_message_chunk', content=dict(type='text',
             text=f'Respuesta libre de {cliente} · {turnos[sid]}.\n'))
+        if any('INICIO_FICTICIO_FH034' in b.get('text', '') for b in p['prompt']):
+            aviso(sid, 'agent_message_chunk', content=dict(type='text',
+                text='Eco del asistente FH-034: ' + pregunta_fh034 + '\n'))
         if p['prompt'] == [dict(type='text', text='Esperar cancelación')]:
             pendientes[sid] = req['id']
             continue
@@ -156,6 +178,10 @@ for linea in sys.stdin:
             # Solo hechos sobre la recepción: nunca devolvemos resource.text.
             uso['recepcion'] = [dict(uri=r.get('uri'), texto=isinstance(r.get('text'), str),
                 marcas=[m for m in marcas if m in r.get('text', '')]) for r in recursos]
+        if any(b.get('text') == 'FH-034 · continuar después del cambio de modelo' for b in originales):
+            recursos = [b['resource'] for b in p['prompt'] if b.get('type') == 'resource']
+            uso['preguntas_fh034'] = [observar_pregunta_fh034(r, turno)
+                for r in recursos for turno in json.loads(r['text'].split('\n', 1)[1])]
         aviso(sid, 'usage_update', **uso)
         enviar(id=req['id'], result=dict(stopReason='end_turn'))
         if p['prompt']==[dict(type='text',text='Petición tardía')]:
@@ -184,7 +210,11 @@ fn instalar(casa: &Path, adaptadores: &[(&str, &str)]) -> fs::File {
     for &(nombre, cliente) in adaptadores {
         let programa = ADAPTADOR
             .replace("CLIENTE", &json!(cliente).to_string())
-            .replace("CASA", &json!(casa).to_string());
+            .replace("CASA", &json!(casa).to_string())
+            .replace(
+                "__PREGUNTA_REAL_FH034__",
+                &json!(PREGUNTA_REAL_FH034).to_string(),
+            );
         let path = casa.join("data/native/bin").join(nombre);
         archivo(&path, &programa, 0o755);
         let ruta = CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
@@ -661,6 +691,182 @@ fn modelo_de_traspaso_exige_contexto_publico_una_vez_y_aislado() {
     );
 }
 
+// FH-034: un turno público largo de Linear contiene instrucciones ficticias de
+// Workbench y la pregunta real al final, en uno o varios bloques. Tras cambiar de
+// modelo, question conserva ese final en UTF-8 y hasta 2048 bytes, sin preámbulo
+// inicial, bloques solo para el asistente ni texto de su respuesta.
+fn restricciones_pregunta_fh034(pregunta: &Value) -> Vec<&'static str> {
+    [
+        (
+            pregunta["final_real"] != true,
+            "question conserva el final exacto de la pregunta real",
+        ),
+        (
+            pregunta["utf8"] != true,
+            "question conserva UTF-8 válido sin caracteres de reemplazo",
+        ),
+        (
+            !pregunta["bytes"].as_u64().is_some_and(|n| n <= 2048),
+            "question ocupa a lo sumo 2048 bytes",
+        ),
+        (
+            pregunta["inicio_ficticio"] != false,
+            "question descarta el inicio del preámbulo ficticio",
+        ),
+        (
+            pregunta["solo_asistente"] != false,
+            "question excluye los bloques reservados al asistente",
+        ),
+        (
+            pregunta["eco"] != false,
+            "question no se confunde con el eco del asistente",
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(falla, mensaje)| falla.then_some(mensaje))
+    .collect()
+}
+
+#[test]
+fn fh034_modelo_de_pregunta_final_acotada_y_publica() {
+    let valido = json!({"final_real":true,"utf8":true,"bytes":2048,
+        "inicio_ficticio":false,"solo_asistente":false,"eco":false});
+    assert_eq!(restricciones_pregunta_fh034(&valido), Vec::<&str>::new());
+    for (campo, valor, violacion) in [
+        (
+            "final_real",
+            json!(false),
+            "question conserva el final exacto de la pregunta real",
+        ),
+        (
+            "utf8",
+            json!(false),
+            "question conserva UTF-8 válido sin caracteres de reemplazo",
+        ),
+        ("bytes", json!(2049), "question ocupa a lo sumo 2048 bytes"),
+        (
+            "inicio_ficticio",
+            json!(true),
+            "question descarta el inicio del preámbulo ficticio",
+        ),
+        (
+            "solo_asistente",
+            json!(true),
+            "question excluye los bloques reservados al asistente",
+        ),
+        (
+            "eco",
+            json!(true),
+            "question no se confunde con el eco del asistente",
+        ),
+    ] {
+        let mut invalido = valido.clone();
+        invalido[campo] = valor;
+        assert_eq!(restricciones_pregunta_fh034(&invalido), [violacion]);
+    }
+}
+
+fn comprobar_pregunta_final_fh034(repartido: bool, destino: &str) {
+    let instruccion = "Instrucción ficticia de Workbench: conserva el estado del ejemplo, responde en español y revisa el café 🧭 私 sin inventar datos.\n";
+    let preambulo = format!(
+        "INICIO_FICTICIO_FH034\n<instrucciones-workbench>\n{}{}\n</instrucciones-workbench>\n",
+        instruccion.repeat(80),
+        "🧭".repeat(600)
+    );
+    let publico = format!("{preambulo}{PREGUNTA_REAL_FH034}");
+    assert!(publico.len() > 4096);
+    assert!(
+        !publico.is_char_boundary(publico.len() - 2048),
+        "La fixture debe exigir un corte UTF-8 seguro"
+    );
+    let reservado = json!({"type":"text",
+        "text":"SOLO_ASISTENTE_FH034 · instrucción ficticia reservada 🧭\n".repeat(60),
+        "annotations":{"audience":["assistant"]}});
+    let mut bloques = vec![reservado.clone()];
+    if repartido {
+        let caracteres: Vec<_> = preambulo.chars().collect();
+        for fragmento in caracteres.chunks(511) {
+            bloques.push(
+                json!({"type":"text","text":fragmento.iter().collect::<String>(),
+                "annotations":{"audience":["user"]}}),
+            );
+        }
+        // La propia pregunta cruza dos bloques, separados por contenido reservado.
+        let (inicio, final_) = PREGUNTA_REAL_FH034.split_at(PREGUNTA_REAL_FH034.find('é').unwrap());
+        bloques.push(json!({"type":"text","text":inicio}));
+        bloques.push(reservado.clone());
+        bloques.push(json!({"type":"text","text":final_}));
+    } else {
+        bloques.push(json!({"type":"text","text":publico,
+            "annotations":{"audience":["user"]}}));
+    }
+    // Si se recorta antes de filtrar audience, este bloque desplaza la pregunta real.
+    bloques.push(reservado);
+    let bloques = json!(bloques);
+    let mut acp = Acp::iniciar(&[], &[CODEX, CLAUDE]);
+    let sid = acp.sesion("codex");
+    let (res, avisos) = acp.prompt(&sid, bloques.clone());
+    assert_eq!(res["result"]["stopReason"], "end_turn", "{res}");
+    let recibido = avisos
+        .iter()
+        .filter_map(|v| v["params"]["update"]["content"]["text"].as_str())
+        .find_map(|text| text.strip_prefix("Recibí "))
+        .expect("El primer cliente debe devolver los bloques que recibió");
+    assert_eq!(
+        serde_json::from_str::<Value>(recibido).unwrap(),
+        bloques,
+        "El primer cliente recibe el original íntegro, incluidas sus anotaciones"
+    );
+    seleccionar(&mut acp, &sid, "session/set_model", destino);
+    let (res, avisos) = acp.prompt(
+        &sid,
+        texto("FH-034 · continuar después del cambio de modelo"),
+    );
+    assert_eq!(res["result"]["stopReason"], "end_turn", "{res}");
+    let preguntas = avisos
+        .iter()
+        .find(|v| v["params"]["update"]["sessionUpdate"] == "usage_update")
+        .expect("El cliente nuevo debe observar el traspaso")["params"]["update"]["preguntas_fh034"]
+        .as_array()
+        .expect("El fake debe inspeccionar question dentro del recurso ACP");
+    assert_eq!(
+        preguntas.len(),
+        1,
+        "Un solo turno en el traspaso: {preguntas:?}"
+    );
+    let pregunta = &preguntas[0];
+    assert_eq!(pregunta["uri"], "foreman://handoff");
+    assert_eq!(
+        pregunta["final_en_respuesta"], true,
+        "La fixture debe incluir el eco para descartar falsos positivos: {pregunta}"
+    );
+    assert_eq!(
+        restricciones_pregunta_fh034(pregunta),
+        Vec::<&str>::new(),
+        "Linear, bloques repartidos={repartido}, destino={destino}: {pregunta}"
+    );
+}
+
+#[test]
+fn fh034_linear_un_bloque_conserva_la_pregunta_final_al_cambiar_modelo() {
+    comprobar_pregunta_final_fh034(false, "codex:gpt-6.2-sol");
+}
+
+#[test]
+fn fh034_linear_varios_bloques_conservan_la_pregunta_final_al_cambiar_modelo() {
+    comprobar_pregunta_final_fh034(true, "codex:gpt-6.2-sol");
+}
+
+#[test]
+fn fh034_linear_un_bloque_conserva_la_pregunta_final_al_cambiar_cliente() {
+    comprobar_pregunta_final_fh034(false, "claude:sonnet");
+}
+
+#[test]
+fn fh034_linear_varios_bloques_conservan_la_pregunta_final_al_cambiar_cliente() {
+    comprobar_pregunta_final_fh034(true, "claude:sonnet");
+}
+
 fn pedir_seleccion(acp: &mut Acp, sid: &str, via: &str, id: &str) -> (Value, Vec<Value>) {
     match via {
         "/model" => acp.prompt(sid, texto(&format!("{via} {id}"))),
@@ -995,9 +1201,11 @@ fn una_revocacion_antes_del_envio_descarta_el_historial_aunque_se_reactive_el_cl
             assert!(res.get("error").is_some(), "{res}");
         } else {
             assert_eq!(res["result"]["stopReason"], "end_turn");
-            assert!(updates
-                .iter()
-                .any(|n| n["params"]["update"]["recepcion"] == json!([])));
+            assert!(
+                updates
+                    .iter()
+                    .any(|n| n["params"]["update"]["recepcion"] == json!([]))
+            );
         }
         archivo(&path, &original, 0o600);
         let (_, avisos) = acp.prompt(&sid, texto("/status"));
@@ -1063,12 +1271,12 @@ fn si_retiraron_el_modelo_antes_de_contestar_otro_puede_recibir_el_traspaso() {
     acp.leyo_adaptador();
     let (res, updates) = acp.prompt(&sid, texto("no enviar"));
     assert!(res.get("error").is_some() && !acp.leyo_adaptador());
-    assert!(updates
-        .iter()
-        .any(
+    assert!(
+        updates.iter().any(
             |u| u["params"]["update"]["sessionUpdate"] == "config_option_update"
                 && u.to_string().contains("codex:gpt-nuevo")
-        ));
+        )
+    );
     seleccionar(&mut acp, &sid, "session/set_model", "codex:gpt-nuevo");
     let uso = prompt_observado(&mut acp, &sid, "codex", 1, Some("codex"));
     assert_eq!(uso["modelo"], "gpt-nuevo");
