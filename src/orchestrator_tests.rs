@@ -2470,6 +2470,400 @@ fn notas_de_dominio(s: &mut Session) -> PathBuf {
     dir
 }
 
+// FH-035 · tabla de decisión: índice => mapa; listar => solo nombres permitidos;
+// leer => SKILL.md como dato; sin consentimiento, permiso o ruta segura => nada.
+// El modelo recibe la salida observada y no consulta el producto ni el disco.
+fn restricciones_skills_personales(caso: &str, salida: Option<&Value>) -> Vec<&'static str> {
+    fn solo_nombres(v: &Value) -> bool {
+        match v {
+            Value::String(s) => s == "codigo",
+            Value::Array(xs) => xs.iter().all(solo_nombres),
+            Value::Object(xs) => xs.values().all(solo_nombres),
+            _ => false,
+        }
+    }
+    let texto = salida.map(Value::to_string).unwrap_or_default();
+    let mut errores = Vec::new();
+    let esperado = match caso {
+        "indice" => "MAPA-GENERAL",
+        "lista" => "codigo",
+        "lectura" => "SOLO-SKILL-WILLY",
+        "denegado" | "sin-lista" => "",
+        _ => panic!("Clase de permiso desconocida"),
+    };
+    if caso == "denegado" {
+        if salida.is_some() {
+            errores.push("Se entregaron datos sin autorización");
+        }
+    } else if caso != "sin-lista" && (salida.is_none() || !texto.contains(esperado)) {
+        errores.push("Falta la información autorizada");
+    }
+    if (caso != "lectura" && texto.contains("SOLO-SKILL-WILLY"))
+        || texto.contains("SKILL-AJENA")
+        || texto.contains("privada")
+        || (caso != "indice" && texto.contains("MAPA-GENERAL"))
+        || (caso == "sin-lista" && texto.contains("codigo"))
+        || (caso == "lista" && salida.is_some_and(|v| !solo_nombres(v)))
+    {
+        errores.push("Se entregó información fuera del alcance");
+    }
+    errores
+}
+
+#[test]
+fn modelo_skills_personales_distingue_indice_nombres_contenido_y_denegacion() {
+    // Modelo · cuatro salidas factibles y dos violaciones resueltas a mano.
+    for (caso, salida) in [
+        ("indice", Some(json!({"text":"MAPA-GENERAL"}))),
+        ("lista", Some(json!({"skills":["codigo"]}))),
+        ("lectura", Some(json!({"text":"SOLO-SKILL-WILLY"}))),
+        ("denegado", None),
+        ("sin-lista", Some(json!({"skills":[]}))),
+    ] {
+        if restricciones_skills_personales(caso, salida.as_ref()) != Vec::<&str>::new() {
+            panic!("Preparación inválida: ejemplo manual de {caso}");
+        }
+    }
+    if restricciones_skills_personales(
+        "lista",
+        Some(&json!({"skills":["codigo"],"text":"SOLO-SKILL-WILLY"})),
+    ) != vec!["Se entregó información fuera del alcance"]
+    {
+        panic!("Preparación inválida: listar no autoriza contenido");
+    }
+    if restricciones_skills_personales("denegado", Some(&json!({"text":"SOLO-SKILL-WILLY"})))
+        != vec![
+            "Se entregaron datos sin autorización",
+            "Se entregó información fuera del alcance",
+        ]
+    {
+        panic!("Preparación inválida: la denegación no entrega datos");
+    }
+    if restricciones_skills_personales("lectura", None) != vec!["Falta la información autorizada"]
+    {
+        panic!("Preparación inválida: falta la lectura autorizada");
+    }
+}
+
+fn skills_personales(s: &mut Session, mode: u32) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    notas_de_dominio(s);
+    let vault = s.home.join("brain");
+    for name in ["codigo", "privada"] {
+        let dir = vault.join("skills").join(name);
+        crate::safe::dir(&dir, true).unwrap();
+        let text = if name == "codigo" {
+            format!(
+                "---\nname: codigo\n---\nSOLO-SKILL-WILLY\n```sh\ntouch {}\n```\n",
+                s.root.join("skill-ejecutada").display()
+            )
+        } else {
+            "SKILL-AJENA".into()
+        };
+        fs::write(dir.join("SKILL.md"), text).unwrap();
+        fs::set_permissions(dir.join("SKILL.md"), fs::Permissions::from_mode(mode)).unwrap();
+    }
+    let lista = s.home.join("domains/software/personal-skills.json");
+    fs::write(&lista, r#"["codigo"]"#).unwrap();
+    fs::set_permissions(lista, fs::Permissions::from_mode(mode)).unwrap();
+    if mode == 0o644 {
+        for dir in [&vault, &vault.join("skills"), &vault.join("skills/codigo")] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    vault
+}
+
+// Observa solo el dato que alcanzó la siguiente inferencia; no inventa una
+// respuesta para una operación bloqueada ni incorpora contenido al historial.
+fn consultar_skill_personal(
+    s: &mut Session,
+    input: Value,
+    aceptar: bool,
+) -> (Option<Value>, usize) {
+    let domain = s.selected.as_ref().unwrap()[0].as_str().unwrap().to_owned();
+    let mut salida = None;
+    let mut permisos = 0;
+    let mut llamadas = 0;
+    let resultado = s.prompt(
+        "software",
+        &AtomicBool::new(false),
+        |tool, _, preview| {
+            assert_eq!(tool, "general-read");
+            assert!(!preview.contains("SOLO-SKILL-WILLY") && !preview.contains("SKILL-AJENA"));
+            permisos += 1;
+            Ok(aceptar)
+        },
+        |_, _, prompt, _| {
+            llamadas += 1;
+            if llamadas == 1 {
+                assert!(!prompt.contains("SOLO-SKILL-WILLY") && !prompt.contains("SKILL-AJENA"));
+                return Ok(
+                    json!({"action":"tool","domain":domain,"tool":"general-read","input":input})
+                        .to_string(),
+                );
+            }
+            assert_eq!(llamadas, 2);
+            let data: Value = serde_json::from_str(prompt.lines().last().unwrap()).unwrap();
+            salida = Some(data["results"].as_array().unwrap().last().unwrap()["data"].clone());
+            Ok("fin".into())
+        },
+    );
+    if salida.is_none() {
+        assert!(resultado.is_err() || resultado.unwrap().contains("bloqueó"));
+    } else {
+        assert_eq!(resultado.unwrap(), "fin");
+    }
+    assert!(!events(s).to_string().contains("SOLO-SKILL-WILLY"));
+    (salida, permisos)
+}
+
+#[test]
+fn skills_personales_conservan_el_indice_general_sin_lista_local() {
+    let (_tmp, mut s) = fixture();
+    notas_de_dominio(&mut s);
+    let (salida, _) = consultar_skill_personal(&mut s, json!({}), true);
+    assert_eq!(
+        restricciones_skills_personales("indice", salida.as_ref()),
+        Vec::<&str>::new()
+    );
+}
+
+#[test]
+fn skills_personales_listan_solo_nombres_permitidos_sin_su_contenido() {
+    for mode in [0o600, 0o644] {
+        let (_tmp, mut s) = fixture();
+        skills_personales(&mut s, mode);
+        let (salida, permisos) = consultar_skill_personal(&mut s, json!({"skills":true}), true);
+        assert_eq!(
+            restricciones_skills_personales("lista", salida.as_ref()),
+            Vec::<&str>::new()
+        );
+        assert_eq!(
+            permisos, 0,
+            "El modo auto conserva el consentimiento existente"
+        );
+    }
+}
+
+#[test]
+fn skills_personales_leen_skill_md_completo_como_texto_en_ambos_clientes_y_bovedas() {
+    for (client, channel, externo, mode) in [
+        ("codex", "terminal", false, 0o600),
+        ("claude", "acp", true, 0o644),
+    ] {
+        let (tmp, mut s) = fixture();
+        s.select(client).unwrap();
+        s.channel = channel;
+        let mut vault = skills_personales(&mut s, mode);
+        if externo {
+            let destino = tmp.path().join("vault");
+            fs::rename(&vault, &destino).unwrap();
+            vault = destino;
+            let mut profile = private::load_profile(&s.home).unwrap();
+            profile["brainPath"] = json!(vault);
+            private::save_profile(&s.home, &profile, true).unwrap();
+        }
+        let original = fs::read_to_string(vault.join("skills/codigo/SKILL.md")).unwrap();
+        let (salida, _) = consultar_skill_personal(&mut s, json!({"skill":"codigo"}), true);
+        assert_eq!(
+            restricciones_skills_personales("lectura", salida.as_ref()),
+            Vec::<&str>::new()
+        );
+        assert!(salida
+            .unwrap()
+            .to_string()
+            .contains(&serde_json::to_string(&original).unwrap()));
+        assert!(!s.root.join("skill-ejecutada").exists());
+        assert_eq!(
+            fs::read_to_string(vault.join("skills/codigo/SKILL.md")).unwrap(),
+            original
+        );
+    }
+}
+
+#[test]
+fn skills_personales_exigen_el_mismo_consentimiento_que_general_read() {
+    for input in [json!({"skills":true}), json!({"skill":"codigo"})] {
+        for aceptar in [false, true] {
+            let (_tmp, mut s) = fixture();
+            skills_personales(&mut s, 0o600);
+            crate::permission_mode::command(&s.home, &["preguntar".into()]).unwrap();
+            let caso = if !aceptar {
+                "denegado"
+            } else if input["skills"] == true {
+                "lista"
+            } else {
+                "lectura"
+            };
+            let (salida, permisos) = consultar_skill_personal(&mut s, input.clone(), aceptar);
+            assert_eq!(
+                restricciones_skills_personales(caso, salida.as_ref()),
+                Vec::<&str>::new()
+            );
+            assert_eq!(permisos, 1, "La entrada válida debe pasar por general-read");
+        }
+    }
+}
+
+#[test]
+fn skills_personales_sin_lista_valida_ni_dominio_software_no_entregan_datos() {
+    for caso in [
+        "ausente",
+        "vacia",
+        "malformada",
+        "otro-dominio",
+        "sin-permiso",
+        "revocado",
+    ] {
+        for input in [json!({"skills":true}), json!({"skill":"codigo"})] {
+            let (_tmp, mut s) = fixture();
+            skills_personales(&mut s, 0o600);
+            let lista = s.home.join("domains/software/personal-skills.json");
+            match caso {
+                "ausente" => fs::remove_file(lista).unwrap(),
+                "vacia" => fs::write(lista, "[]").unwrap(),
+                "malformada" => fs::write(lista, "{").unwrap(),
+                "otro-dominio" => {
+                    let mut p = domains::policy(&s.home, "finance").unwrap();
+                    p["memory"]["readGeneral"] = json!(true);
+                    fs::write(s.home.join("domains/finance/policy.json"), p.to_string()).unwrap();
+                    fs::write(
+                        s.home.join("domains/finance/personal-skills.json"),
+                        r#"["codigo"]"#,
+                    )
+                    .unwrap();
+                    s.selected = Some(json!(["finance"]));
+                }
+                "sin-permiso" => {
+                    let mut p = domains::policy(&s.home, "software").unwrap();
+                    p["memory"]["readGeneral"] = json!(false);
+                    fs::write(s.home.join("domains/software/policy.json"), p.to_string()).unwrap();
+                }
+                "revocado" => {
+                    s.prompt(
+                        "/permisos quitar general-read",
+                        &AtomicBool::new(false),
+                        no_consent,
+                        no_model,
+                    )
+                    .unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let (salida, _) = consultar_skill_personal(&mut s, input.clone(), true);
+            // Sin lista también es válida una enumeración vacía, sin nombres ni contenido.
+            let esperado =
+                if input["skills"] == true && ["ausente", "vacia", "malformada"].contains(&caso) {
+                    "sin-lista"
+                } else {
+                    "denegado"
+                };
+            assert_eq!(
+                restricciones_skills_personales(esperado, salida.as_ref()),
+                Vec::<&str>::new(),
+                "{caso}"
+            );
+        }
+    }
+}
+
+#[test]
+fn skills_personales_no_habilitan_otros_nombres_ni_traversal() {
+    for nombre in [
+        "privada",
+        "../skills/codigo",
+        "codigo/../codigo",
+        "absoluta",
+        "codigo/SKILL.md",
+    ] {
+        let (_tmp, mut s) = fixture();
+        let vault = skills_personales(&mut s, 0o600);
+        let nombre = if nombre == "absoluta" {
+            vault.join("skills/codigo").display().to_string()
+        } else {
+            nombre.to_owned()
+        };
+        if nombre != "privada" {
+            fs::write(
+                s.home.join("domains/software/personal-skills.json"),
+                json!(["codigo", &nombre]).to_string(),
+            )
+            .unwrap();
+        }
+        let (salida, _) = consultar_skill_personal(&mut s, json!({"skill":&nombre}), true);
+        assert_eq!(
+            restricciones_skills_personales("denegado", salida.as_ref()),
+            Vec::<&str>::new(),
+            "{nombre}"
+        );
+    }
+}
+
+#[test]
+fn skills_personales_rechazan_enlaces_y_archivos_o_directorios_escribibles_por_otros() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    for enlace in [false, true] {
+        for ruta in [
+            "domains/software/personal-skills.json",
+            "domains/software",
+            "brain/skills",
+            "brain/skills/codigo",
+            "brain/skills/codigo/SKILL.md",
+        ] {
+            let (_tmp, mut s) = fixture();
+            skills_personales(&mut s, 0o644);
+            let path = s.home.join(ruta);
+            if enlace {
+                let original = path.with_extension("original");
+                fs::rename(&path, &original).unwrap();
+                symlink(original, &path).unwrap();
+            } else {
+                let mode = if path.is_dir() { 0o775 } else { 0o664 };
+                fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+            }
+            let (salida, _) = consultar_skill_personal(&mut s, json!({"skill":"codigo"}), true);
+            assert_eq!(
+                restricciones_skills_personales("denegado", salida.as_ref()),
+                Vec::<&str>::new(),
+                "{ruta}, enlace={enlace}"
+            );
+        }
+    }
+}
+
+#[test]
+fn skills_personales_revocar_la_lista_antes_de_entregar_el_resultado_impide_su_lectura() {
+    use std::sync::Arc;
+    for input in [json!({"skills":true}), json!({"skill":"codigo"})] {
+        let (_tmp, mut s) = fixture();
+        skills_personales(&mut s, 0o600);
+        let lista = s.home.join("domains/software/personal-skills.json");
+        let revocada = Arc::new(AtomicBool::new(false));
+        let aviso = revocada.clone();
+        s.on_call = Some(Box::new(move |event| {
+            if matches!(event, Activity::Executing) {
+                fs::write(&lista, "[]").unwrap();
+                aviso.store(true, Ordering::Relaxed);
+            }
+        }));
+        let caso = if input["skills"] == true {
+            "sin-lista"
+        } else {
+            "denegado"
+        };
+        let (salida, _) = consultar_skill_personal(&mut s, input, true);
+        assert_eq!(
+            restricciones_skills_personales(caso, salida.as_ref()),
+            Vec::<&str>::new()
+        );
+        assert!(
+            revocada.load(Ordering::Relaxed),
+            "La solicitud válida debe alcanzar la ejecución"
+        );
+    }
+}
+
 #[test]
 fn el_coordinador_lee_el_indice_general_y_el_proyecto_local_sin_acceder_al_resto() {
     for client in ["codex", "claude"] {
