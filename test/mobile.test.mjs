@@ -10,6 +10,7 @@ import { isDeepStrictEqual } from 'node:util';
 // Código inválido/usado/≥300 s      denegar                  no
 // Nuevo pair                       invalida código anterior no
 // API permitida + Basic correcto   autorizar                sí, sin credenciales
+// Catálogo local vacío + Basic     local                    no
 // API sin Basic correcto           denegar                  no, también loopback
 // Shell/fs/pty/agentes/web-helper,
 // rutas codificadas, otro proyecto,
@@ -21,6 +22,7 @@ function restriccionesMobile(decision, salida) {
   const exito = salida.status >= 200 && salida.status < 300;
   const rechazo = salida.status >= 400 && salida.status < 500;
   const token = typeof salida.body?.token === 'string' && salida.body.token.length > 0;
+  if (decision === 'local' && !exito) errores.push('El catálogo local debe responder con éxito');
   if (decision === 'autorizar' && !exito) errores.push('La consulta autorizada debe responder con éxito');
   if (decision === 'canjear' && (!exito || !token)) errores.push('El canje válido debe entregar un token');
   if (decision === 'denegar' && !rechazo) errores.push('La petición prohibida debe rechazarse');
@@ -45,6 +47,10 @@ test('Modelo · el teléfono solo canjea códigos vigentes y consulta el chat co
   if (!isDeepStrictEqual(restriccionesMobile('autorizar', {
     status: 200, body: { id: 'ses_abc' }, forwarded: 1,
   }), [])) throw new Error('Preparación inválida: consultar el chat debe ser factible');
+  if (!isDeepStrictEqual(restriccionesMobile('local', {status:200, forwarded:0}), [])) throw new Error('Preparación inválida: lista local');
+  if (!isDeepStrictEqual(restriccionesMobile('local', {status:200, forwarded:1}), [
+    'La petición debe detenerse antes del upstream',
+  ])) throw new Error('Preparación inválida: se consultó el host');
   if (!isDeepStrictEqual(restriccionesMobile('visitar', {
     status: 200, body: {}, forwarded: 0,
   }), [])) throw new Error('Preparación inválida: la visita no debe canjear el código');
@@ -348,6 +354,7 @@ for (const method of ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'
     const f = await fixture(t);
     const token = await authorize(f);
     for (const path of prohibited) {
+      if (method === 'GET' && ['/api/shell','/api/skill'].includes(path)) continue; // Solo listas vacías locales
       const result = await f.ask(path, { method, headers: basic(token) });
       assert.deepEqual(restriccionesMobile('denegar', result), [], `${method} ${path}`);
     }
@@ -430,5 +437,17 @@ test('Al entrar desde el teléfono se admiten filtros de proyectos, conversacion
   for (const path of ['/api/project?directory=/tmp', '/api/project?archived=once', '/api/session?order=desc&order=asc']) {
     const result = await f.ask(path, { headers: basic(token) });
     assert.deepEqual(restriccionesMobile('denegar', result), [], path);
+  }
+});
+
+test('Las consultas iniciales solo reciben listas vacías de shell y skills, sin acceso al host', async (t) => {
+  const f = await fixture(t);
+  const token = await authorize(f);
+  for (const [path,data] of [['/api/skill',[]], ['/api/shell',[]], ['/api/vcs',{branch:{}}], ['/api/fs/list',[]]]) {
+    const result = await f.ask(path, {headers:basic(token)});
+    assert.deepEqual(restriccionesMobile('local', result), []);
+    assert.deepEqual(result.body, {location:{directory},data});
+    assert.equal(f.requests.length, 0);
+    assert.equal((await f.ask(path)).status,401);
   }
 });

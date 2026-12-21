@@ -35,7 +35,7 @@ Persona
 
 | Dónde empiezas | Qué sucede |
 | --- | --- |
-| iPhone | [Comparte los chats de la carpeta](docs/linear-acp.md#usar-foreman-opencode-desde-un-iphone) con `fh pair` y la app OpenCode por Tailscale. |
+| iPhone | [Elige un proyecto y comparte chats](docs/linear-acp.md#usar-foreman-opencode-desde-un-iphone) con `cd ~/Projects && fh pair` y OpenCode por Tailscale. |
 | Terminal local | `fh tui --opencode` abre OpenCode y `fh` abre Toad. `fh chat` conserva el chat de texto y `fh query` devuelve JSON. |
 | Codex o Claude Code en la máquina | Los hooks y la skill de entrada orientan al cliente. El motor registra las operaciones que le pide el cliente. |
 | Linear | Selecciona el [agente local Foreman](docs/linear-acp.md) para entrar por el motor o elige un cliente directo. |

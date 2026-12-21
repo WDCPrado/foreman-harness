@@ -10,7 +10,8 @@ import { createMobile } from '../adapters/opencode/mobile.mjs';
 // Modelo sin optimización: tabla de decisión del contrato, no un recorrido del disco.
 // Descubrir: .git directorio/archivo o package.json regular → incluir y cortar descenso.
 // Contenedor → buscar dentro; raíz, ocultos, node_modules y enlaces → no incluir.
-// HTTP autenticado: proyecto descubierto vigente → permitir; sin selector → usar defecto.
+// HTTP autenticado: proyecto descubierto vigente → permitir. Listar todos los chats
+// compartidos sin filtro, pero exigir un proyecto concreto para crear uno.
 // Fuera, contenedor, enlace externo posterior, selectores contradictorios, fs/read y shell
 // → rechazar antes del upstream. El catálogo admite archived=false sin fijar su respuesta.
 function restriccionesProyectos(esperados, salida) {
@@ -186,6 +187,8 @@ async function mobile(t, { legacy = false, descubrirAntes = false } = {}) {
   const gateway = createMobile({
     upstream: `http://127.0.0.1:${upstreamPort}`, directory: defecto,
     ...(legacy ? {} : { projects: { root, directories } }),
+    sessionDirectory: id => id === 'ses_dos' ? otro : undefined,
+    projectId: dir => dir === otro ? 'proj_dos' : 'proj_uno',
   });
   t.after(() => cerrar(gateway.server));
   const port = await escuchar(gateway.server);
@@ -226,13 +229,24 @@ test('Crear una sesión en otro proyecto permitido conserva location.directory',
   assert.equal(JSON.parse(salida.requests[0].body).location.directory, f.otro);
 });
 
-for (const legacy of [false, true]) {
-  test(`Sin selector se consulta el proyecto por defecto ${legacy ? 'sin projects opcional' : 'entre varios proyectos'}`, async (t) => {
-    const f = await mobile(t, { legacy });
-    const salida = await f.ask('/api/session');
-    assert.deepEqual(restriccionesAcceso({ permitir: true, directory: f.defecto }, salida), []);
-  });
-}
+test('Compartir una carpeta mantiene el filtro de esa carpeta', async (t) => {
+  const f = await mobile(t, { legacy: true });
+  const salida = await f.ask('/api/session');
+  assert.deepEqual(restriccionesAcceso({ permitir: true, directory: f.defecto }, salida), []);
+});
+
+test('El teléfono lista los chats de todo el servidor si no elige un proyecto', async (t) => {
+  const f = await mobile(t);
+  const salida = await f.ask('/api/session?order=desc');
+  assert.deepEqual(restriccionesAcceso({ permitir: true }, salida), []);
+  assert.equal(salida.requests[0].path, '/api/session?order=desc');
+});
+
+test('Crear un chat desde el teléfono requiere elegir el proyecto cuando hay varios', async (t) => {
+  const f = await mobile(t);
+  const salida = await f.ask('/api/session', {method:'POST', body:{}});
+  assert.deepEqual(restriccionesAcceso({ permitir: false }, salida), []);
+});
 
 test('Conocer un proyecto permitido no autoriza sin token válido', async (t) => {
   const f = await mobile(t);
@@ -295,5 +309,46 @@ test('El selector navega por los contenedores sin leer archivos ni entregar el d
   }
   for (const path of [f.fuera, f.temporal, join(f.root, 'privado.txt'), '../fuera']) {
     assert.deepEqual(restriccionesAcceso({permitir:false}, await listar(path)), []);
+  }
+});
+
+test('El chat pertenece al proyecto donde nació aunque el teléfono omita la carpeta', async (t) => {
+  const f = await mobile(t);
+  const enviar = path => f.ask(path, {method:'POST', body:{text:'/status'}});
+  const url = '/api/session/ses_dos/prompt';
+  assert.deepEqual(restriccionesAcceso({permitir:true, directory:f.otro}, await enviar(url)), []);
+  for (const path of [url + '?' + new URLSearchParams({directory:f.defecto}), '/api/session/ses_ajeno/prompt']) {
+    assert.deepEqual(restriccionesAcceso({permitir:false}, await enviar(path)), []);
+  }
+  assert.deepEqual(restriccionesAcceso({permitir:true, directory:f.otro}, await f.ask('/api/session?project=proj_dos')), []);
+  const duplicado = await f.ask('/api/session', {method:'POST', body:{id:'ses_dos', location:{directory:f.otro}}});
+  assert.deepEqual(restriccionesAcceso({permitir:false}, duplicado), []);
+});
+
+test('Retirar el primer proyecto no bloquea el listado de los demás ni cambia el destino de sus chats', async (t) => {
+  const f = await mobile(t);
+  await rename(f.defecto, join(f.temporal,'retirado'));
+  for (const path of ['/api/session', '/api/project', '/api/session/ses_dos/message']) {
+    assert.deepEqual(restriccionesAcceso({permitir:true}, await f.ask(path)), []);
+  }
+  assert.deepEqual(restriccionesAcceso({permitir:false}, await f.ask('/api/session/ses_dos/message?' + new URLSearchParams({directory:f.defecto}))), []);
+});
+
+test('Abrir una pestaña en OpenCode antes de crear el chat devuelve catálogos vacíos sin ejecutar nada', async (t) => {
+  const f = await mobile(t);
+  for (const path of ['/api/session/ses_nuevo/permission','/api/session/ses_nuevo/form',
+    '/api/experimental/session/ses_nuevo/terminal','/api/experimental/job?sessionID=ses_nuevo&descendants=true']) {
+    const res = await f.ask(path);
+    assert.equal(res.status, 200, path);
+    assert.deepEqual(res.body.data, []);
+    assert.equal(res.requests.length, 0);
+  }
+  const goal = await f.ask('/api/rpc/opencode.goal/get',{method:'POST',body:{input:{sessionID:'ses_nuevo'}}});
+  assert.equal(goal.status,200);
+  assert.deepEqual(goal.body,{output:null});
+  assert.equal(goal.requests.length,0);
+  for (const path of ['/api/rpc/opencode.goal/set','/api/experimental/session/ses_nuevo/terminal']) {
+    const res = await f.ask(path,{method:'POST',body:{}});
+    assert.deepEqual(restriccionesAcceso({permitir:false}, res), []);
   }
 });

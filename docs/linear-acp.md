@@ -51,14 +51,16 @@ En el modo clásico el hilo muestra la coordinación una vez por turno, los suba
 
 ## Usar Foreman OpenCode desde un iPhone
 
-Prepara OpenCode con `./install-desktop.sh --opencode`. Para compartir una carpeta necesitas Linux con systemd de usuario, Node con `process.execve`, `qrencode` y Tailscale activo en el PC y el teléfono.
+El PC ejecuta Foreman y mantiene los chats en memoria. Necesita Linux con systemd de usuario, Node con `process.execve`, `qrencode` y la instalación de `./install-desktop.sh --opencode`. Mantén el PC encendido y Tailscale conectado en ambos dispositivos.
 
-1. En una terminal del PC, entra en la carpeta del proyecto y ejecuta `fh pair`. Mantén privado el QR. Caduca en cinco minutos y sirve para un único canje.
-2. Abre **Scan code** en la app OpenCode del iPhone. El PC debe seguir encendido y accesible por Tailscale.
-3. En una terminal nueva de la misma carpeta abre `fh tui --opencode` sin indicar cliente. Selecciona el mismo chat en ambos dispositivos y comprueba la carpeta y el modelo con `/status`. Las ventanas privadas abiertas antes del emparejamiento siguen separadas.
-4. Para desconectar ambos dispositivos, ejecuta `fh pair --stop` desde esa carpeta. También finaliza los chats compartidos en memoria. Cerrar la ventana del PC deja el servicio activo. Puedes repetir `fh pair` para generar otro código. Al canjearlo se revoca el acceso del teléfono anterior.
+1. En el PC ejecuta `cd ~/Projects && fh pair` para elegir entre proyectos desde el iPhone. Para compartir una sola carpeta, ejecuta `fh pair` dentro de ella.
+2. En OpenCode del iPhone elige **Scan code** y escanea el QR del PC. Es privado, caduca en cinco minutos y admite un único canje. Si vence o ya lo usaste, repite `fh pair` en la misma carpeta. El nuevo canje revoca el acceso del teléfono anterior a ese servidor.
+3. Elige un proyecto para crear un chat o abre un chat del servidor. En el PC, abre una terminal nueva en el proyecto y ejecuta `fh tui --opencode` sin indicar cliente. Elige el mismo chat y comprueba su carpeta con `/status`. Si también emparejaste esa carpeta por separado, su servidor individual tiene prioridad en el PC.
+4. Puedes cerrar la ventana y continuar en el iPhone. Para desconectar el teléfono y finalizar los chats en memoria, ejecuta `fh pair --stop` donde generaste el QR.
 
-El teléfono vinculado puede leer y controlar **todos los chats de ese servidor en esa carpeta**, elegir modelos y responder solicitudes de permiso. Consulta `/permisos` antes de compartir. Las herramientas autorizadas de Foreman pueden modificar el proyecto. El acceso compartido admite mensajes de texto de hasta 64 KiB por solicitud y bloquea la terminal, los archivos y las skills directas del conector. El servicio escucha en la IP privada de Tailscale y la terminal local usa una credencial independiente en loopback.
+Al arrancar desde `~/Projects`, Foreman busca carpetas con `.git` o `package.json` y deja de descender en cuanto encuentra un proyecto. Omite enlaces simbólicos, carpetas ocultas y `node_modules`. El selector muestra solo nombres de carpetas. Los contenedores sirven para navegar. Para incluir proyectos nuevos, termina primero tus chats y reinicia el servidor. Las ventanas privadas y los chats de otros servidores se mantienen separados.
+
+**Alcance del acceso.** El teléfono vinculado puede leer y controlar **todos los chats del servidor compartido**, elegir modelos y responder solicitudes de permiso. Las herramientas de Foreman pueden modificar los proyectos según `/permisos`. Las solicitudes admiten texto de hasta 64 KiB. El teléfono carece de acceso directo a terminales, archivos y skills del PC. El servidor escucha en la IP de Tailscale y la terminal del PC usa una credencial independiente en loopback.
 
 ## Registrar el agente local una vez
 

@@ -1,4 +1,6 @@
+import { authorized, folders } from './projects.mjs';
 import { createServer, request } from 'node:http';
+import { resolve } from 'node:path';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 
 const MAX_BODY = 64 * 1024;
@@ -21,16 +23,31 @@ function model(value) {
 // Lista cerrada: una ruta nueva del upstream nunca amplía el acceso del móvil.
 function route(method, path) {
   if (method === 'GET') {
+    if (path === '/api/fs/list') return 'folders';
+    if (/^\/api\/experimental\/session\/ses_[\w-]+\/terminal$/.test(path)) return 'terminals';
+    if (['/api/skill', '/api/shell', '/api/vcs'].includes(path)) return 'empty';
+    if (path === '/api/worktree') return 'read';
     if (/^\/api\/(command|config|plugin|experimental\/(migration\/v1|flag|job)|form|integration|reference|mcp(?:\/resource)?)$/.test(path)) return 'read';
     if (/^\/api\/(info|health|event|server|location|project(?:\/current)?|agent|model(?:\/default)?|provider|session(?:\/active)?|permission\/request)$/.test(path)) return 'read';
     if (/^\/api\/session\/ses_[\w-]+(?:\/message(?:\/[\w-]+)?|\/permission(?:\/[\w-]+)?|\/form)?$/.test(path)) return 'read';
   }
   if (method === 'POST') {
+    if (path === '/api/rpc/opencode.goal/get') return 'goal';
     if (path === '/api/session') return 'create';
     const action = /^\/api\/session\/ses_[\w-]+\/(prompt|command|agent|model|view|abort|interrupt|permission\/[\w-]+\/reply)$/.exec(path)?.[1];
     if (action) return action.startsWith('permission/') ? 'permission' : action;
   }
   throw error(403);
+}
+
+// Filtros de lectura de la API v2. Solo los tipos de evento o modelo son listas.
+function filters(path) {
+  if (path === '/api/project') return ['archived'];
+  if (path === '/api/session') return ['limit', 'search', 'parentID', 'archived', 'cursor', 'order', 'project', 'subpath'];
+  if (path === '/api/experimental/job') return ['sessionID', 'kind', 'status', 'descendants'];
+  if (path.endsWith('/message')) return ['limit', 'before', 'after', 'cursor', 'type', 'order'];
+  if (path === '/api/model' || path === '/api/event') return ['types'];
+  return [];
 }
 
 function validBody(action, body, directory) {
@@ -105,7 +122,7 @@ function readBody(req) {
   });
 }
 
-export function createMobile({ upstream, directory, now = Date.now, desktopToken, permissionSession }) {
+export function createMobile({ upstream, directory, now = Date.now, desktopToken, permissionSession, projects, projectId, sessionDirectory, onStatus }) {
   if (!word(directory) || !directory.startsWith('/')) throw new Error('Se requiere una carpeta absoluta');
   let target;
   if (upstream && typeof upstream === 'object' && word(upstream.socketPath)) {
@@ -170,22 +187,27 @@ export function createMobile({ upstream, directory, now = Date.now, desktopToken
   }
 
   const server = createServer(async (req, res) => {
+    // Solo códigos y categorías fijas. No se registran URL, cabeceras, consultas ni mensajes.
+    let stage = 'request';
+    if (onStatus) res.once('finish', () => onStatus(stage, res.statusCode));
     try {
       const raw = req.url ?? '';
       if (raw.length > 8192 || !raw.startsWith('/') || raw.includes('#') || /[\\\x00-\x20\x7f]/.test(raw)) throw error(400);
       const [path, query = ''] = raw.split('?');
       if (path.includes('%') || raw.split('?').length > 2 || /%(?![a-f\d]{2})/i.test(query)) throw error(400);
+      stage = 'browser';
       if (req.headers.origin || Object.keys(req.headers).some((key) => key.startsWith('sec-fetch-')) || req.headers.upgrade) throw error(403);
       const params = new URLSearchParams(query);
       const connect = /^\/auth\/connect\/([\w-]+)$/.exec(path);
       if (connect) {
+        stage = 'pair';
         if (desktopToken) throw error(403);
         if (req.method !== 'GET' || query || req.headers['transfer-encoding'] || Number(req.headers['content-length'] ?? 0) !== 0) throw error(403);
         const json = (req.headers.accept ?? '').split(',').some((part) => {
           const [mime, ...options] = part.trim().toLowerCase().split(';');
           return mime.trim() === 'application/json' && !options.some((option) => /^\s*q\s*=\s*0(?:\.0*)?\s*$/.test(option));
         });
-        if (!json) { answer(res, 200, { message: 'Abre este enlace desde OpenCode para conectar el teléfono.' }); return; }
+        if (!json) { stage = 'link'; answer(res, 200, { message: 'Abre este enlace desde OpenCode para conectar el teléfono.' }); return; }
         if (!pairing || !equal(connect[1], pairing.code) || now() - pairing.time >= 300_000 || now() < pairing.time) throw error(403);
         pairing = undefined; // Se consume antes de cualquier operación asíncrona.
         token = secret();
@@ -194,37 +216,96 @@ export function createMobile({ upstream, directory, now = Date.now, desktopToken
         answer(res, 200, { token });
         return;
       }
+      stage = 'authentication';
       const credential = /^Basic ([A-Za-z\d+/]+={0,2})$/i.exec(req.headers.authorization ?? '')?.[1];
       if (!token || !equal(credential, Buffer.from(`opencode:${token}`).toString('base64')) ||
         req.rawHeaders.filter((_header, index) => index % 2 === 0 && req.rawHeaders[index].toLowerCase() === 'authorization').length !== 1) throw error(401);
       const authorizedToken = token;
+      const category = /^\/api\/(session|event|fs|project|model|location|skill|config|permission|experimental|auth)(?:\/|$)/.exec(path)?.[1] ?? 'other';
+      stage = 'route-' + category;
       const action = route(req.method, path);
+      stage = 'query-' + category;
       const seen = new Set();
+      const locations = new Set();
       for (const [key, value] of params) {
-        if (seen.has(key) || /[\x00-\x1f\x7f]/.test(value)) throw error(403);
+        if ((seen.has(key) && key !== 'types') || /[\x00-\x1f\x7f]/.test(value)) throw error(403);
         seen.add(key);
         if (key === 'location[directory]' || key === 'directory') {
-          if (value !== directory) throw error(403);
+          locations.add(value);
+        } else if (action === 'folders' && key === 'path') {
+          continue;
         } else {
-          const allowed = action === 'read' && (path === '/api/session' ? ['limit', 'search', 'parentID', 'archived', 'cursor'] :
-            /\/message$/.test(path) ? ['limit', 'before', 'after', 'cursor', 'type'] : path === '/api/model' ? ['types'] : []);
-          if (!allowed || !allowed.includes(key)) throw error(403);
+          if (action !== 'read' || !filters(path).includes(key)) throw error(403);
+          if (key === 'archived' && !['true', 'false'].includes(value)) throw error(403);
+          if (key === 'order' && !['asc', 'desc'].includes(value)) throw error(403);
+          if (key === 'subpath' && (!params.has('project') || !['', '.'].includes(value))) throw error(403);
+          if (key === 'project') {
+            const project = (projects?.directories ?? [directory]).find(dir => projectId?.(dir) === value);
+            if (!project) throw error(403);
+            locations.add(project);
+          }
         }
       }
-      params.set('location[directory]', directory);
-      let body;
-      if (action === 'read') {
+      stage = 'body';
+      let parsed;
+      if (req.method === 'GET') {
         if (req.headers['transfer-encoding'] || Number(req.headers['content-length'] ?? 0) !== 0) throw error(400);
       } else {
-        const parsed = await readBody(req);
-        if (!validBody(action, parsed, directory)) throw error(403);
+        parsed = await readBody(req);
+        if (action === 'create' && parsed?.location) locations.add(parsed.location.directory);
+      }
+      stage = 'project';
+      if (action === 'folders') {
+        if (locations.size > 1) throw error(403);
+        if (!projects) {
+          const base = locations.values().next().value ?? directory;
+          if (base !== directory || resolve(base, params.get('path') || '.') !== directory) throw error(403);
+          return answer(res, 200, {location: {directory}, data: []});
+        }
+        const base = locations.values().next().value ?? projects.root;
+        if (!folders(projects, base)) throw error(403);
+        const requested = params.get('path') || '.';
+        if (requested.split('/').includes('..')) throw error(403);
+        const entries = folders(projects, resolve(base, requested));
+        if (!entries) throw error(403);
+        return answer(res, 200, entries);
+      }
+      const sid = /^\/api\/session\/(ses_[\w-]+)/.exec(path)?.[1] ?? (action === 'create' ? parsed?.id : undefined);
+      if (sid !== undefined && typeof sid !== 'string') throw error(403);
+      const owner = sid && sessionDirectory?.(sid);
+      const pending = sid && !owner && sessionDirectory && action === 'read' && /\/(permission|form)$/.test(path);
+      if (projects && ((action === 'create' && owner) || (sid && action !== 'create' && !owner && !pending))) throw error(403);
+      if (owner) locations.add(owner);
+      if (projects && !desktopToken && action === 'create' && !locations.size) throw error(403);
+      const global = projects && !desktopToken && !locations.size && req.method === 'GET';
+      const selected = global ? projects.directories.find(dir => authorized(projects, dir))
+        : locations.values().next().value ?? directory;
+      if (locations.size > 1 || typeof selected !== 'string' ||
+          (projects ? !authorized(projects, selected) : selected !== directory)) throw error(403);
+      // OpenCode consulta estos catálogos al abrir. Ninguno requiere leer el host.
+      if (action === 'terminals' || pending || path === '/api/experimental/job') {
+        return answer(res, 200, {data: []});
+      }
+      if (action === 'goal') return answer(res, 200, {output: null});
+      if (action === 'empty') {
+        return answer(res, 200, {location: {directory: selected}, data: path === '/api/vcs' ? {branch: {}} : []});
+      }
+      if (path === '/api/project/current' && projectId) {
+        return answer(res, 200, {id: projectId(selected), directory: selected});
+      }
+      if (!(global && path === '/api/session')) params.set('location[directory]', selected);
+      let body;
+      if (parsed !== undefined) {
+        stage = 'payload-' + action;
+        if (!validBody(action, parsed, selected)) throw error(403);
         if (action === 'permission') {
           // El puente asocia permisos solo por ID. Comprobar también el chat.
-          const [, , , session, , requestId] = path.split('/');
-          if (permissionSession?.(requestId) !== session) throw error(403);
+          const requestId = path.split('/')[5];
+          if (permissionSession?.(requestId) !== sid) throw error(403);
         }
         body = JSON.stringify(parsed);
       }
+      stage = 'bridge';
       if (authorizedToken !== token) throw error(401);
       proxy(req, res, `${path}?${params}`, body);
     } catch (failure) {
