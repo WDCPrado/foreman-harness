@@ -1697,8 +1697,20 @@ fn fh035_workbench_invalido_o_ausente_no_ofrece_preview_ni_acepta_una_llamada_di
         json!([stdio]),
         json!([servidor, servidor]),
     ] {
+        let linear = servers[0]["name"] == "linear";
         let sid = acp.sesion_con_servidores("codex", servers);
-        assert!(catalogo_preview(&mut acp, &sid, &servidor).is_empty());
+        let catalog = catalogo_preview(&mut acp, &sid, &servidor);
+        if linear {
+            assert_eq!(
+                catalog
+                    .iter()
+                    .map(|t| t["name"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                ["session_mcp_list", "session_mcp_call"]
+            );
+        } else {
+            assert!(catalog.is_empty());
+        }
         let (res, avisos) = acp.prompt(
             &sid,
             bloques_preview(solicitud_preview(
@@ -2108,3 +2120,5 @@ fn fh038_corruptos_y_referencias_exteriores_fallan_antes_del_modelo_y_el_chat_co
         }
     }
 }
+
+include!("cases/capabilities.rs");

@@ -836,7 +836,7 @@ fn solo_el_usuario_puede_consultar_el_catalogo_local_y_el_permiso_no_se_reutiliz
             "notifications/initialized",
             "HTTP/1.1 202 Accepted\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
         );
-        let list = json!({"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"privado"},{"name":"reservado"}]}});
+        let list = json!({"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"privado","inputSchema":{"type":"object"}},{"name":"reservado","inputSchema":{"type":"object"}}]}});
         let ping = json!({"jsonrpc":"2.0","id":2,"method":"ping"});
         recibir(&listener,"tools/list",&format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nConnection: close\r\n\r\nid: inicio\ndata:\n\ndata: {ping}\n\nevent: message\ndata: {list}\n\n"));
         recibir(

@@ -3270,7 +3270,11 @@ fn revocar_o_cancelar_al_anunciar_la_busqueda_impide_enviarla() {
         project_files::on_commit("before-crossref", || {
             panic!("la consulta alcanzó el transporte")
         });
-        let _=s.prompt("publicaciones de IA",&cancel,no_consent,|_,_,_,_|{
+        let _=s.prompt("publicaciones de IA",&cancel,|tool,_,detail| {
+            assert_eq!(tool,"search-papers");
+            assert!(detail.contains("public test"));
+            Ok(true)
+        },|_,_,_,_|{
             Ok(json!({"action":"tool","domain":domain,"tool":"search-papers","input":{"query":"public test"}}).to_string())
         });
         let log = events(&s);

@@ -453,3 +453,36 @@ fn fh038_mcp_revocar_durante_handshake_impide_la_operacion() {
         sin_privados_preview(&json!([res, avisos]), &servidor);
     }
 }
+
+#[test]
+fn fh038_quitar_todo_tambien_cierra_los_servidores_del_chat() {
+    let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+    let server=fh038_servidor(&listener,"linear");
+    let mut acp=Acp::iniciar_fixture(&[],&[CODEX],true);
+    let sid=acp.sesion_con_servidores("codex",json!([server]));
+    acp.local(&sid,"/permisos quitar todo","desactivadas");
+    assert!(catalogo_preview(&mut acp,&sid,&server).iter().all(|item| !item["name"].as_str().unwrap().starts_with("session_mcp_")));
+    let (_,avisos)=acp.prompt(&sid,bloques_preview(fh038_solicitud(false,"linear")));
+    assert_eq!(fh038_permisos(&avisos),0);
+    acp.local(&sid,"/mcp linear","desactivadas");
+    sin_conexion_preview(&listener);
+}
+
+#[test]
+fn fh038_rechazar_descarga_de_linear_no_manda_enlace_ni_abre_el_adaptador() {
+    let mut acp=Acp::iniciar(&[],&[CODEX]);
+    let sid=acp.sesion("codex");
+    acp.id+=1;
+    let bloques=json!([{"type":"text","text":"Lee [bug.csv](https://uploads.linear.app/a/b/c?"},{"type":"text","text":"signature=PRIVADO_FICTICIO)"}]);
+    acp.enviar(json!({"jsonrpc":"2.0","id":acp.id,"method":"session/prompt","params":{"sessionId":sid,"prompt":bloques}}));
+    let permiso=acp.siguiente(Instant::now()+Duration::from_secs(3));
+    assert_eq!(permiso["method"],"session/request_permission");
+    assert!(!permiso.to_string().contains("PRIVADO_FICTICIO"));
+    assert!(permiso.to_string().contains("bug.csv"));
+    fh038_decidir(&mut acp,&permiso,false);
+    let (res,avisos)=terminar_preview(&acp,vec![permiso]);
+    assert!(res["error"].is_object());
+    assert!(!json!(avisos).to_string().contains("PRIVADO_FICTICIO"));
+    assert!(!acp.leyo_adaptador());
+    acp.local(&sid,"/status","sin encargo activo");
+}
