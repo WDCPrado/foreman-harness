@@ -535,3 +535,39 @@ fn fh039_sin_archivo_compartido_conserva_hook_y_lanzador_actuales() {
         assert!(!falta(&salida, cliente, "hook"), "{salida}");
     }
 }
+
+#[test]
+fn fh039_un_manifiesto_roto_no_impide_renovar_el_informe_semanal() {
+    let f = Fixture::paridad_fh039(&["codex", "claude"]);
+    let home = f.casa.path();
+    escribir(&home.join("data/shared-hooks.json"), "{", 0o600);
+    let doctor = f.diagnostico(&["codex", "claude"]);
+    for args in [["doctor"].as_slice(), &["eval", "--weekly"]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_fh"))
+            .args(args)
+            .env_clear()
+            .env("HOME", home)
+            .env("FH_HOME", home.join("data"))
+            .env("PATH", home.join("bin"))
+            .env(
+                "LD_LIBRARY_PATH",
+                std::env::var_os("LD_LIBRARY_PATH").unwrap_or_default(),
+            )
+            .current_dir(home.join("repo"))
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["adapters"], doctor["adapters"]);
+        for client in ["codex", "claude"] {
+            assert!(falta(&report, client, "shared-hooks.json"));
+        }
+        if args[0] == "eval" {
+            assert!(output.status.success());
+            let saved: Value =
+                serde_json::from_slice(&fs::read(home.join("data/evaluation.json")).unwrap())
+                    .unwrap();
+            assert_eq!(saved["adapters"], doctor["adapters"]);
+            assert_eq!(saved["recommendation"], "review");
+        }
+    }
+}

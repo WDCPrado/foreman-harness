@@ -2247,3 +2247,28 @@ fn fh038_restaurar_cliente_solo_recupera_servicios_de_foreman_y_rechazar_mantien
         "{estado}"
     );
 }
+
+#[test]
+fn fh039_un_permiso_que_corresponde_al_cli_conserva_el_hilo() {
+    let mut acp = Acp::iniciar(&[], &[CODEX]);
+    let sid = acp.sesion("codex");
+    acp.turno(&sid, "codex", 1, texto("Inicio"));
+    acp.local(&sid, "/permisos quitar write-file", "cliente");
+    acp.turno(&sid, "codex", 2, texto("Sigue"));
+}
+
+#[test]
+fn fh039_una_audiencia_desconocida_no_se_convierte_en_texto_publico() {
+    let mut acp = Acp::iniciar(&[], &[CODEX, CLAUDE]);
+    let sid = acp.sesion("codex");
+    let (res, _) = acp.prompt(
+        &sid,
+        json!([
+           {"type":"text","text":"Texto visible"},
+           {"type":"text","text":"reservado","annotations":{"audience":["assistant"]}},
+           {"type":"text","text":"privado","annotations":{"audience":["assistant","internal"]}}
+        ]),
+    );
+    assert!(res["error"].is_object());
+    assert!(!acp.leyo_adaptador());
+}
