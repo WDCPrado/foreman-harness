@@ -1,6 +1,10 @@
-//! Un solo ciclo de trabajo para la terminal y ACP. Los clientes solo generan texto.
+//! Sesiones, política y herramientas compartidas entre la terminal y ACP.
 #[path = "answer_preview.rs"]
 mod answer_preview;
+#[path = "native.rs"]
+pub(crate) mod native;
+#[path = "native_tools.rs"]
+mod native_tools;
 #[path = "progress.rs"]
 mod progress;
 #[path = "session_permissions.rs"]
@@ -215,7 +219,13 @@ impl History {
     }
 }
 
+enum Operation {
+    Data(Value),
+    Stop(&'static str, String),
+}
+
 pub struct Session {
+    bridge: Option<native::Bridge>,
     pub(crate) on_call: Option<Box<CallObserver>>,
     home: PathBuf,
     root: PathBuf,
@@ -276,6 +286,7 @@ impl Session {
         let home = private::storage(false)?;
         let model = clients(&home)?.into_iter().next().unwrap_or_default();
         Ok(Self {
+            bridge: None,
             on_call: None,
             home,
             root_id: project_files::repository_id(&root),
@@ -306,6 +317,7 @@ impl Session {
         )
     }
     fn clear(&mut self) {
+        self.bridge = None;
         self.previous = None;
         self.reads.clear();
     }
@@ -368,6 +380,9 @@ impl Session {
     }
     fn status(&self) -> String {
         let mut status = self.job_status();
+        if self.native_enabled() {
+            status.push_str(" · sesión nativa ACP");
+        }
         if self.channel == "terminal" {
             status.push_str(&format!("\nCarpeta `{}`", self.folder()));
         }
@@ -401,15 +416,25 @@ impl Session {
     }
 
     fn route(&self, text: &str, selection: Option<&Value>) -> Result<Value> {
-        let mut scope = domains::plan(&self.home, text, selection, "profile")?;
-        if selection.is_none()
-            && scope["domains"] == json!([])
-            && self.root_id.is_some()
-            && domains::policy(&self.home, "software").is_ok_and(|p| p["autonomousProject"] == true)
-        {
-            scope["domains"] = json!(["software"]);
-        }
-        Ok(scope["domains"].take())
+        domains::route(&self.home, text, selection, self.root_id.is_some())
+    }
+
+    pub(crate) fn local_command(text: &str) -> bool {
+        matches!(
+            text.split_whitespace().next(),
+            Some(
+                "/help"
+                    | "/mcp"
+                    | "/status"
+                    | "/permisos"
+                    | "/models"
+                    | "/model"
+                    | "/route"
+                    | "/new"
+                    | "/work"
+                    | "/complete"
+            )
+        )
     }
 
     fn local(&mut self, text: &str, cancel: &AtomicBool) -> Result<String> {
@@ -425,6 +450,15 @@ impl Session {
                 } else {
                     self.selected.clone().unwrap_or_else(|| json!([]))
                 };
+                if self.native_enabled() {
+                    let models =
+                        crate::model_route::assignments(&self.home, &self.model, &domains)?;
+                    let model = models["coordinator"].as_str().context("Falta modelo")?;
+                    return Ok(format!(
+                        "{} · {model} · sesión nativa ACP\nEl cliente administra sus subagentes.",
+                        client_label(&self.model)
+                    ));
+                }
                 return crate::model_route::scoped_table(&self.home, &self.model, &domains);
             }
             "/model" => self.select(arg)?,
@@ -515,18 +549,7 @@ impl Session {
         if text.starts_with('/') {
             return self.local(text, cancel);
         }
-        ensure!(
-            clients(&self.home)?.contains(&self.model),
-            "Cliente deshabilitado"
-        );
-        if self.work.is_none() {
-            let selected = self.route(text, self.selected.as_ref())?;
-            let id = format!("ACP-{}", acp::token()?);
-            flow::chat_start(&self.home, &self.scope(cancel), &id, &selected)?;
-            self.selected = None;
-            self.work = Some(id);
-        }
-        let job = self.active()?;
+        let job = self.prepare_job(text, cancel)?;
         let start = Instant::now();
         let answer = match self.respond(text, &job, cancel, &mut permit, generate) {
             Err(e) if e.is::<ModelFailure>() => Ok(("failed", e.to_string())),
@@ -554,6 +577,21 @@ impl Session {
             }
             text
         })
+    }
+
+    fn prepare_job(&mut self, text: &str, cancel: &AtomicBool) -> Result<Value> {
+        ensure!(
+            clients(&self.home)?.contains(&self.model),
+            "Cliente deshabilitado"
+        );
+        if self.work.is_none() {
+            let selected = self.route(text, self.selected.as_ref())?;
+            let id = format!("ACP-{}", acp::token()?);
+            flow::chat_start(&self.home, &self.scope(cancel), &id, &selected)?;
+            self.selected = None;
+            self.work = Some(id);
+        }
+        self.active()
     }
 
     fn check(&self, job: &Value, cancel: &AtomicBool) -> Result<()> {
@@ -921,173 +959,10 @@ impl Session {
                     }
                     let decision =
                         json!({"action":"tool","domain":domain,"tool":tool,"input":input});
-                    let tool = decision["tool"].as_str().unwrap_or("");
-                    let domain = decision["domain"].as_str().unwrap_or("");
-                    let start = Instant::now();
-                    let before_publish = || self.check_access(job, context, cancel);
-                    let mut publication =
-                        crate::safe::Publication::new(cancel).revalidate(&before_publish);
-                    // Solo se emiten identificadores conocidos. El modelo podría
-                    // intentar incluir texto libre en un nombre inventado.
-                    let known = context.access.tools[domain]
-                        .as_array()
-                        .is_some_and(|items| items.iter().any(|t| t == tool));
-                    let name = if known {
-                        tool
-                    } else {
-                        "operación fuera del catálogo"
-                    };
-                    self.notify(Activity::Tool {
-                        name,
-                        domain: if known { domain } else { "" },
-                        label: progress::label(name, &decision["input"]),
-                    });
-                    let result =
-                        self.perform(job, context, &decision, cancel, permit, &mut publication);
-                    let applied = publication.applied();
-                    if let Ok(output) = &result {
-                        let path = decision["input"]["path"].as_str().unwrap_or("");
-                        match tool {
-                            "read-file" => {
-                                self.reads.insert(path.into(), output["sha256"].clone());
-                            }
-                            "write-file" => {
-                                self.reads.remove(path);
-                            }
-                            "project-shell" if applied => self.reads.clear(),
-                            _ => {}
-                        }
+                    match self.execute_tool(job, context, &decision, cancel, permit) {
+                        Operation::Data(value) => results.push(value),
+                        Operation::Stop(status, message) => return Ok((status, message)),
                     }
-                    if applied {
-                        let note = match (tool, decision["input"]["sha256"].is_null()) {
-                            ("project-shell",_) => "Se aplicaron cambios del comando al proyecto. Comprueba los archivos antes de repetirlo.",
-                            ("memory-propose", _) => "Se guardó una propuesta de memoria pendiente de aprobación.",
-                            ("write-file", true) => "Se aplicó la creación de un archivo.",
-                            _ => "Se aplicó el reemplazo del archivo. Revisa el destino y la copia desplazada en recovery/ del directorio privado de Foreman.",
-                        };
-                        if !self.changes.contains(&note) {
-                            self.changes.push(note);
-                        }
-                        if result.is_err() {
-                            self.changes.push("La verificación posterior falló. Comprueba los cambios antes de reintentar.");
-                            self.clear();
-                        }
-                    }
-                    let command_issue = result
-                        .as_ref()
-                        .err()
-                        .and_then(|e| e.downcast_ref::<crate::project_command::ScriptIssue>());
-                    let issue = if context.access.autonomous
-                        && domain == "software"
-                        && tool == "read-file"
-                        && known
-                    {
-                        result
-                            .as_ref()
-                            .err()
-                            .and_then(|e| e.downcast_ref::<project_files::ReadIssue>())
-                    } else {
-                        None
-                    };
-                    let status = match (result.is_ok(), applied) {
-                        (false, false) if cancel.load(Ordering::Acquire) => "cancelled",
-                        (false, false)
-                            if result.as_ref().is_err_and(|e| e.is::<progress::Stage>()) =>
-                        {
-                            "failed"
-                        }
-                        (false, false) if issue.is_some() || command_issue.is_some() => "failed",
-                        (true, _)
-                            if matches!(tool, "run-command" | "project-shell")
-                                && result
-                                    .as_ref()
-                                    .is_ok_and(|data| data["status"] != "success") =>
-                        {
-                            "failed"
-                        }
-                        (true, _) => "ok",
-                        (false, true) => "applied_unverified",
-                        (false, false) => "blocked",
-                    };
-                    self.notify(Activity::Finished {
-                        status,
-                        elapsed: start.elapsed(),
-                        detail: if matches!(status, "cancelled" | "applied_unverified") {
-                            None
-                        } else {
-                            progress::detail(name, &result)
-                        },
-                    });
-                    let action = match tool {
-                        "memory-read" => "memory_read",
-                        "project-note" => "project_note",
-                        "general-read" => "general_read",
-                        "memory-propose" => "memory_propose",
-                        "count-bytes" => "run_count_bytes",
-                        "read-file" => "read_file",
-                        "list-files" => "list_files",
-                        "write-file" => "write_file",
-                        "run-command" => "run_command",
-                        "project-shell" => "project_shell",
-                        _ => {
-                            crate::specialties::find(domain, tool).map_or("acp_tool", |s| s.action)
-                        }
-                    };
-                    if flow::audit(
-                        &self.home,
-                        job,
-                        &self.model,
-                        action,
-                        Some(domain),
-                        start,
-                        status,
-                    )
-                    .is_err()
-                    {
-                        let outcome = if status == "applied_unverified" {
-                            status
-                        } else {
-                            "failed"
-                        };
-                        return Ok((
-                            outcome,
-                            "Falló la auditoría de la operación. El turno se detuvo.".into(),
-                        ));
-                    }
-                    if let Some(issue) = command_issue {
-                        results.push(json!({"tool":tool,"domain":domain,"data":{"status":"failed","reason":issue.reason()}}));
-                        continue;
-                    }
-                    if let Some(issue) = issue {
-                        let reason = match issue {
-                            project_files::ReadIssue::Missing => "missing",
-                            project_files::ReadIssue::TooLarge => "too_large",
-                        };
-                        results.push(json!({"tool":tool,"domain":domain,"path":decision["input"]["path"],"data":{"status":"failed","reason":reason}}));
-                        continue;
-                    }
-                    let data = match result {
-                        Ok(data) => data,
-                        Err(error) => {
-                            if applied {
-                                return Ok((status, String::new()));
-                            }
-                            if let Some(stage) = error.downcast_ref::<progress::Stage>() {
-                                return Ok(("failed", stage.to_string()));
-                            }
-                            let detail = match name {
-                                "read-file" | "list-files" | "write-file" => {
-                                    "Revisa la ruta relativa, el tipo y los límites del archivo."
-                                }
-                                "project-shell" | "run-command" => {
-                                    "Revisa el aislamiento del comando y los límites del proyecto."
-                                }
-                                _ => "Consulta /permisos para revisar el acceso de este chat.",
-                            };
-                            return Ok((status,format!("Foreman bloqueó la operación ({name}). {detail} No se reintentó con otro cliente.")));
-                        }
-                    };
-                    results.push(json!({"tool":tool,"domain":domain,"path":decision["input"]["path"],"data":data}));
                 }
                 Decision::Answer { text: answer } => {
                     return Ok(("ok", answer));
@@ -1098,6 +973,178 @@ impl Session {
             "failed",
             format!("Se alcanzó el límite de {} inferencias de modelo. Revisa el trabajo antes de continuar.", if max_calls == 6 {"seis"} else {"24"}),
         ))
+    }
+
+    fn execute_tool(
+        &mut self,
+        job: &Value,
+        context: &InferenceContext,
+        decision: &Value,
+        cancel: &AtomicBool,
+        permit: &mut Permission<'_>,
+    ) -> Operation {
+        let tool = decision["tool"].as_str().unwrap_or("");
+        let domain = decision["domain"].as_str().unwrap_or("");
+        let start = Instant::now();
+        let before_publish = || self.check_access(job, context, cancel);
+        let mut publication = crate::safe::Publication::new(cancel).revalidate(&before_publish);
+        // Solo se emiten identificadores conocidos. El modelo podría
+        // intentar incluir texto libre en un nombre inventado.
+        let known = context.access.tools[domain]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|t| t == tool));
+        let name = if known {
+            tool
+        } else {
+            "operación fuera del catálogo"
+        };
+        self.notify(Activity::Tool {
+            name,
+            domain: if known { domain } else { "" },
+            label: progress::label(name, &decision["input"]),
+        });
+        let result = self.perform(job, context, decision, cancel, permit, &mut publication);
+        let applied = publication.applied();
+        if let Ok(output) = &result {
+            let path = decision["input"]["path"].as_str().unwrap_or("");
+            match tool {
+                "read-file" => {
+                    self.reads.insert(path.into(), output["sha256"].clone());
+                }
+                "write-file" => {
+                    self.reads.remove(path);
+                }
+                "project-shell" if applied => self.reads.clear(),
+                _ => {}
+            }
+        }
+        if applied {
+            let note = match (tool, decision["input"]["sha256"].is_null()) {
+                ("project-shell",_) => "Se aplicaron cambios del comando al proyecto. Comprueba los archivos antes de repetirlo.",
+                ("memory-propose", _) => "Se guardó una propuesta de memoria pendiente de aprobación.",
+                ("write-file", true) => "Se aplicó la creación de un archivo.",
+                _ => "Se aplicó el reemplazo del archivo. Revisa el destino y la copia desplazada en recovery/ del directorio privado de Foreman.",
+            };
+            if !self.changes.contains(&note) {
+                self.changes.push(note);
+            }
+            if result.is_err() {
+                self.changes.push(
+                    "La verificación posterior falló. Comprueba los cambios antes de reintentar.",
+                );
+                self.clear();
+            }
+        }
+        let command_issue = result
+            .as_ref()
+            .err()
+            .and_then(|e| e.downcast_ref::<crate::project_command::ScriptIssue>());
+        let issue =
+            if context.access.autonomous && domain == "software" && tool == "read-file" && known {
+                result
+                    .as_ref()
+                    .err()
+                    .and_then(|e| e.downcast_ref::<project_files::ReadIssue>())
+            } else {
+                None
+            };
+        let status = match (result.is_ok(), applied) {
+            (false, false) if cancel.load(Ordering::Acquire) => "cancelled",
+            (false, false) if result.as_ref().is_err_and(|e| e.is::<progress::Stage>()) => "failed",
+            (false, false) if issue.is_some() || command_issue.is_some() => "failed",
+            (true, _)
+                if matches!(tool, "run-command" | "project-shell")
+                    && result
+                        .as_ref()
+                        .is_ok_and(|data| data["status"] != "success") =>
+            {
+                "failed"
+            }
+            (true, _) => "ok",
+            (false, true) => "applied_unverified",
+            (false, false) => "blocked",
+        };
+        self.notify(Activity::Finished {
+            status,
+            elapsed: start.elapsed(),
+            detail: if matches!(status, "cancelled" | "applied_unverified") {
+                None
+            } else {
+                progress::detail(name, &result)
+            },
+        });
+        let action = match tool {
+            "memory-read" => "memory_read",
+            "project-note" => "project_note",
+            "general-read" => "general_read",
+            "memory-propose" => "memory_propose",
+            "count-bytes" => "run_count_bytes",
+            "read-file" => "read_file",
+            "list-files" => "list_files",
+            "write-file" => "write_file",
+            "run-command" => "run_command",
+            "project-shell" => "project_shell",
+            _ => crate::specialties::find(domain, tool).map_or("acp_tool", |s| s.action),
+        };
+        if flow::audit(
+            &self.home,
+            job,
+            &self.model,
+            action,
+            Some(domain),
+            start,
+            status,
+        )
+        .is_err()
+        {
+            let outcome = if status == "applied_unverified" {
+                status
+            } else {
+                "failed"
+            };
+            return Operation::Stop(
+                outcome,
+                "Falló la auditoría de la operación. El turno se detuvo.".into(),
+            );
+        }
+        if let Some(issue) = command_issue {
+            return Operation::Data(
+                json!({"tool":tool,"domain":domain,"data":{"status":"failed","reason":issue.reason()}}),
+            );
+        }
+        if let Some(issue) = issue {
+            let reason = match issue {
+                project_files::ReadIssue::Missing => "missing",
+                project_files::ReadIssue::TooLarge => "too_large",
+            };
+            return Operation::Data(
+                json!({"tool":tool,"domain":domain,"path":decision["input"]["path"],"data":{"status":"failed","reason":reason}}),
+            );
+        }
+        let data = match result {
+            Ok(data) => data,
+            Err(error) => {
+                if applied {
+                    return Operation::Stop(status, String::new());
+                }
+                if let Some(stage) = error.downcast_ref::<progress::Stage>() {
+                    return Operation::Stop("failed", stage.to_string());
+                }
+                let detail = match name {
+                    "read-file" | "list-files" | "write-file" => {
+                        "Revisa la ruta relativa, el tipo y los límites del archivo."
+                    }
+                    "project-shell" | "run-command" => {
+                        "Revisa el aislamiento del comando y los límites del proyecto."
+                    }
+                    _ => "Consulta /permisos para revisar el acceso de este chat.",
+                };
+                return Operation::Stop(status,format!("Foreman bloqueó la operación ({name}). {detail} No se reintentó con otro cliente."));
+            }
+        };
+        Operation::Data(
+            json!({"tool":tool,"domain":domain,"path":decision["input"]["path"],"data":data}),
+        )
     }
 
     // También se usa dentro de while_current, donde SQLite ya mantiene la
@@ -1338,7 +1385,7 @@ fn printable(text: &str) -> String {
 fn terminal_session(args: &[String]) -> Result<Session> {
     ensure!(
         args.len() <= 1,
-        "Usa fh tui [codex|claude] o fh chat [codex|claude]"
+        "Usa fh tui [--opencode] [codex|claude] o fh chat [codex|claude]"
     );
     let mut session = Session::new(std::env::current_dir()?.canonicalize()?)?;
     session.channel = "terminal";
@@ -1353,11 +1400,33 @@ pub fn tui(args: &[String]) -> Result<()> {
         io::stdin().is_terminal() && io::stdout().is_terminal(),
         "Abre fh tui desde una terminal interactiva"
     );
-    let session = terminal_session(args)?;
+    let opencode = args.first().is_some_and(|arg| arg == "--opencode");
+    let session = terminal_session(if opencode { &args[1..] } else { args })?;
     ensure!(
         !session.model.is_empty(),
         "Activa un cliente con fh setup --edit"
     );
+    if opencode {
+        let installed = std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join(".local/share/foreman-opencode/node_modules"));
+        let mut command = if let Some(dir) = installed.filter(|dir| dir.is_dir()) {
+            let mut command = std::process::Command::new(dir.join(".bin/oc-acp-client"));
+            command.env(
+                "OPENCODE_BIN",
+                dir.join("@opencode/cli-linux-x64/bin/opencode"),
+            );
+            command
+        } else {
+            std::process::Command::new("oc-acp-client")
+        };
+        let err = command
+            .args(["--standalone", "--"])
+            .arg(std::env::current_exe()?)
+            .args(["acp", "--terminal", &session.model])
+            .exec();
+        return Err(err)
+            .context("Ejecuta ./install-desktop.sh --opencode para usar fh tui --opencode");
+    }
     // Toad inicia el agente con sh. Las rutas viajan por el entorno y nunca
     // se interpretan como parte de la orden ni provienen del repositorio.
     let backend = match session.model.as_str() {
@@ -1398,23 +1467,42 @@ pub fn chat(args: &[String]) -> Result<()> {
         if line.trim().is_empty() {
             continue;
         }
-        let result = session.prompt(
-            line.trim(),
-            &AtomicBool::new(false),
-            |_, title, detail| {
-                if !interactive {
-                    return Ok(false);
-                }
-                println!("{}\n{}", printable(title), printable(detail));
-                let code = &acp::token()?[..6];
-                print!("Escribe {code} para confirmar el alcance indicado › ");
-                io::stdout().flush()?;
-                let mut choice = String::new();
-                io::stdin().read_line(&mut choice)?;
-                Ok(choice.trim() == code)
-            },
-            crate::inference::generate,
-        );
+        let permit = |_: &str, title: &str, detail: &str| {
+            if !interactive {
+                return Ok(false);
+            }
+            println!("{}\n{}", printable(title), printable(detail));
+            let code = &acp::token()?[..6];
+            print!("Escribe {code} para confirmar el alcance indicado › ");
+            io::stdout().flush()?;
+            let mut choice = String::new();
+            io::stdin().read_line(&mut choice)?;
+            Ok(choice.trim() == code)
+        };
+        let cancel = AtomicBool::new(false);
+        let result = if session.native_enabled() && !Session::local_command(&line) {
+            let text = line.strip_suffix('\n').unwrap_or(&line);
+            session
+                .native_prompt(
+                    &json!([{"type":"text","text":text}]),
+                    text,
+                    &cancel,
+                    permit,
+                    |event| {
+                        if event["sessionUpdate"] == "agent_message_chunk" {
+                            print!(
+                                "{}",
+                                printable(event["content"]["text"].as_str().unwrap_or(""))
+                            );
+                            io::stdout().flush()?;
+                        }
+                        Ok(())
+                    },
+                )
+                .map(|_| String::new())
+        } else {
+            session.prompt(line.trim(), &cancel, permit, crate::inference::generate)
+        };
         match result {
             Ok(response) => println!("{}", printable(&response)),
             Err(_) => {

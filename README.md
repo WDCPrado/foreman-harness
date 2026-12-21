@@ -18,12 +18,12 @@ Puedes usar ChatGPT, Codex, Claude u otro cliente por su cuenta. Cuando el clien
 ```text
 Persona
   ├── Cliente directo ───────────► Modelo y herramientas del cliente
-  └── fh (Toad), fh chat o agente Foreman en Linear (fh acp)
+  └── OpenCode, Toad, fh chat o agente Foreman en Linear (fh acp)
         │
         ▼
       Foreman · motor en Rust
-        ├── Clasificación → uno o varios dominios → guías a pedido
-        ├── Codex o Claude bajo Bubblewrap → coordinación y subtareas del mismo cliente
+        ├── Selección de dominios → guías y herramientas disponibles
+        ├── Sesión nativa opcional → Codex o Claude bajo Bubblewrap
         ├── Estado y permisos → autorización o rechazo → historial local
         ├── Memoria del dominio → propuesta → aprobación
         ├── Proyecto activo → accesos del chat y comandos aislados
@@ -35,7 +35,7 @@ Persona
 
 | Dónde empiezas | Qué sucede |
 | --- | --- |
-| Terminal local | `fh` abre la interfaz de Toad. `fh chat` conserva el chat de texto y `fh query` devuelve JSON. |
+| Terminal local | `fh tui --opencode` abre OpenCode y `fh` abre Toad. `fh chat` conserva el chat de texto y `fh query` devuelve JSON. |
 | Codex o Claude Code en la máquina | Los hooks y la skill de entrada orientan al cliente. El motor registra las operaciones que le pide el cliente. |
 | Linear | Selecciona el [agente local Foreman](docs/linear-acp.md) para entrar por el motor o elige un cliente directo. |
 | Chat web, otro equipo o Railway | No adquieren acceso a la memoria local. Haría falta un canal autenticado hacia esta máquina. La instalación no abre una API pública. |
@@ -47,6 +47,7 @@ Abre una terminal con el mismo usuario y el mismo directorio de datos. Puedes co
 ```sh
 fh permisos            # Ver el modo compartido entre terminal y Linear
 fh                     # Interfaz interactiva con tu cliente predeterminado
+fh tui --opencode codex # Usar OpenCode como interfaz de Foreman con Codex
 fh tui codex           # Elegir Codex al abrir la interfaz
 fh tui claude          # Elegir Claude al abrir la interfaz
 fh chat codex          # Chat de texto simple, también admite claude
@@ -69,7 +70,7 @@ En Toad, **Ctrl+O** elige cliente, **Ctrl+B** muestra u oculta la barra lateral 
 
 Registra una vez [Foreman como agente ACP](docs/linear-acp.md) en la máquina conectada. Abre **Workbench → New chat → Code → Local**, elige la máquina, el repositorio y **Foreman**. Puedes retomar la sesión desde el teléfono mientras el equipo esté disponible. No necesitas abrir puertos públicos.
 
-La terminal y ACP comparten el mismo motor. Eliges Codex o Claude y Foreman [asigna los modelos por tarea](docs/linear-acp.md#modelos-por-tarea) dentro de ese cliente. Escribe `/models` para consultar las asignaciones. La [guía de uso](docs/linear-acp.md) explica el aislamiento, qué datos llegan al proveedor y cómo revisar cada operación.
+En [una sesión nativa](docs/linear-acp.md#sesiones-nativas), Codex o Claude recibe tu mensaje tal cual, lleva la conversación y gestiona sus subagentes. Foreman aporta las guías y comprueba los permisos de las herramientas. Escribe `/models` para consultar el modelo configurado. La [guía de uso](docs/linear-acp.md) explica el aislamiento, qué datos llegan al proveedor y cómo revisar cada operación.
 
 Consulta la [guía de NVIDIA OpenShell](docs/openshell.md) para instalar el aislamiento opcional, verificar el gateway local y probar una herramienta permitida y una denegada.
 
@@ -111,14 +112,18 @@ En Linux, compila desde la raíz del clon con Rust estable, Cargo, un compilador
 ```sh
 cargo build --release --locked --target-dir target
 ./target/release/fh setup
-./install-desktop.sh   # Para Toad y el lanzador, requiere uv
+./install-native.sh             # Opcional, conecta Codex y Claude por ACP
+./install-desktop.sh --opencode # Interfaz OpenCode y lanzador, requiere npm en Linux x86_64
+./install-desktop.sh            # Alternativa con Toad, requiere uv
 fh --version
 fh doctor
 ```
 
 `setup` enlaza `~/.local/bin/fh` con el binario. Incluye esa carpeta en tu PATH y conserva el ejecutable. Las plantillas vienen integradas. Puedes usar `fh` desde cualquier directorio. Ejecuta `cargo test --locked` para probar el proyecto.
 
-Para instalar o actualizar la interfaz, ejecuta `./install-desktop.sh` desde el clon. Usa `uv` para instalar Toad 0.6.20 en un entorno privado de Python 3.14. Añade el comando `foreman` y un lanzador de escritorio. En Omarchy pulsa **Super+Espacio** y busca **Foreman**. Para trabajar en un repositorio concreto, ejecuta `foreman` desde su raíz. Sin Toad puedes usar `fh chat` o `fh acp`.
+Elige la interfaz que prefieras. En Omarchy busca **Foreman OpenCode** con **Super+Espacio** o ejecuta `fh tui --opencode claude` desde la carpeta del proyecto. Se instala una copia privada de OpenCode para Foreman. El instalador del sistema puede seguir ofreciendo **OpenCode** por separado.
+
+Para instalar o actualizar Toad, ejecuta `./install-desktop.sh` desde el clon. Usa `uv` para instalar Toad 0.6.20 en un entorno privado de Python 3.14. Añade el comando `foreman` y un lanzador de escritorio. En Omarchy pulsa **Super+Espacio** y busca **Foreman**. Para trabajar en un repositorio concreto, ejecuta `foreman` desde su raíz. Sin Toad puedes usar `fh chat` o `fh acp`.
 
 Si ya usabas el CLI de Node en ese clon, compila y ejecuta `./target/release/fh install`. Solo sustituye el enlace anterior del mismo clon. Conserva el perfil, las notas, los enlaces de los clientes y los trabajos SQLite. Comprueba la instalación con `fh doctor`. Al actualizar el código vuelve a compilar.
 
@@ -219,7 +224,7 @@ Ejecuta el último paso cuando exista un PDF bajo la carpeta donde creaste el en
 - `fh query '{}'` lista los trabajos. Con `work` muestra estado, etapa, herramientas, acciones disponibles, sugerencias e historial. Cada ID debe ser único en el perfil.
 - `fh execute` valida la transición y registra resultado, duración, sesión cuando se conoce y evidencia. Las notas humanas se identifican como declaradas. Una acción fuera de orden se registra como bloqueada. Una segunda sesión que modifica el mismo trabajo obliga a consultar de nuevo.
 - `decision` y `block` registran contexto sin avanzar. `reopen` permite volver a un paso anterior antes del cierre. Incluye `step`, `to` y `evidence`.
-- `fh hook` recuerda en cada mensaje los encargos abiertos de la carpeta actual, con su etapa y acciones, o pide registrar el pedido si no hay ninguno. No necesita Git: compara con la carpeta donde se creó el encargo. Regístralo como hook `UserPromptSubmit` con `fh hook` en Claude Code y con `fh hook --codex` en Codex. Cuando recibe `prompt` y no hay encargos abiertos, sugiere dominios sin repetir el pedido ni cargar guías. Con trabajos abiertos recuerda los dominios ya elegidos. Un error del recordatorio no bloquea al cliente.
+- `fh hook` recuerda en cada mensaje los encargos abiertos de la carpeta actual, con su etapa y acciones, o pide registrar el pedido si no hay ninguno. No necesita Git: compara con la carpeta donde se creó el encargo. Regístralo como hook `UserPromptSubmit` con `fh hook` en Claude Code y con `fh hook --codex` en Codex. Cuando recibe `prompt` y no hay encargos abiertos, sugiere dominios sin repetir el pedido. Con trabajos abiertos recuerda los dominios ya elegidos. Con los adaptadores nativos instalados y un único dominio claro, añade su guía al contexto del cliente habilitado. Las notas se consultan por separado. Un error del recordatorio no bloquea al cliente.
 - El uso de herramientas externas fuera de Foreman sigue sujeto a los permisos y hooks de cada cliente. Este CLI no intercepta llamadas MCP ni instala servicios.
 
 ## Software opcional

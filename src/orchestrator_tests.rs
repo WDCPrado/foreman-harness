@@ -18,6 +18,7 @@ pub(super) fn fixture() -> (TempDir, Session) {
     fs::write(root.join("demo.txt"), "reservado").unwrap();
     fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
     let session = Session {
+        bridge: None,
         root_id: project_files::repository_id(&root),
         disabled: BTreeSet::new(),
         on_call: None,

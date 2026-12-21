@@ -1,0 +1,15 @@
+{
+  "name": "foreman-opencode",
+  "private": true,
+  "dependencies": {
+    "@opencode/cli-linux-x64": "2.6.6",
+    "opencode-acp-client": "0.4.0-rc.0"
+  },
+  "overrides": {
+    "cross-spawn": "7.1.2",
+    "glob": "15.0.9",
+    "minimatch": "11.0.20",
+    "tar": "8.1.12",
+    "@tufjs/models": "5.0.3"
+  }
+}

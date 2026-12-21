@@ -22,13 +22,14 @@ fn check_stream_text(current: usize, incoming: usize) -> Result<()> {
 }
 
 #[derive(Clone, Copy)]
-enum Client {
+pub(crate) enum Client {
     Codex,
     Claude,
 }
 
 impl Client {
-    fn parse(name: &str) -> Result<Self> {
+    pub(crate) fn validated(name: &str, model: &str) -> Result<Self> {
+        crate::model_route::validate(name, model)?;
         match name {
             "codex" => Ok(Self::Codex),
             "claude" => Ok(Self::Claude),
@@ -36,14 +37,14 @@ impl Client {
         }
     }
 
-    fn executable(self) -> &'static str {
+    pub(crate) fn executable(self) -> &'static str {
         match self {
             Self::Codex => "/usr/lib/openai-codex/bin/codex",
             Self::Claude => "/usr/lib/claude-code/claude",
         }
     }
 
-    fn credentials(self) -> &'static str {
+    pub(crate) fn credentials(self) -> &'static str {
         match self {
             Self::Codex => ".codex/auth.json",
             Self::Claude => ".claude/.credentials.json",
@@ -210,8 +211,7 @@ fn validate_request(
     prompt: &str,
     cancel: &AtomicBool,
 ) -> Result<Client> {
-    crate::model_route::validate(client, model)?;
-    let client = Client::parse(client)?;
+    let client = Client::validated(client, model)?;
     ensure!(
         prompt.len() <= MAX_PROMPT,
         "Prompt de inferencia demasiado grande"
@@ -307,7 +307,7 @@ fn claude_result(v: &Value) -> Result<String> {
 }
 
 #[cfg(target_os = "linux")]
-mod linux {
+pub(crate) mod linux {
     use super::*;
     use std::{
         fs,
@@ -323,7 +323,12 @@ mod linux {
     };
 
     const TIMEOUT: Duration = Duration::from_secs(180);
-    const HOME: &str = "/home/inference";
+    pub(crate) const HOME: &str = "/home/inference";
+    pub(crate) const NETWORK_FILES: [&str; 3] = [
+        "/etc/resolv.conf",
+        "/etc/hosts",
+        "/etc/ssl/certs/ca-certificates.crt",
+    ];
 
     // El resolvedor de systemd escribe estos dos archivos con su propia cuenta.
     // Los ejecutables, certificados y el resto de la ruta siguen exigiendo el dueño del sistema.
@@ -363,7 +368,7 @@ mod linux {
         (uid == system || (dns && service == Some(uid))) && mode & 0o022 == 0
     }
 
-    fn trusted_system(path: &Path) -> Result<()> {
+    pub(crate) fn trusted_system(path: &Path) -> Result<()> {
         let resolved = fs::canonicalize(path)
             .map_err(|_| anyhow::anyhow!("Runtime de inferencia no disponible"))?;
         ensure!(
@@ -503,11 +508,7 @@ mod linux {
             "1",
         ]);
         // Solo estos datos del sistema: sin /etc completo ni configuración gestionada.
-        for path in [
-            "/etc/resolv.conf",
-            "/etc/hosts",
-            "/etc/ssl/certs/ca-certificates.crt",
-        ] {
+        for path in NETWORK_FILES {
             cmd.args(["--ro-bind", path, path]);
         }
         cmd.arg("--ro-bind")
@@ -522,18 +523,18 @@ mod linux {
         cmd
     }
 
-    fn checked_command(client: Client, model: &str, streaming: bool) -> Result<Command> {
+    pub(crate) fn checked_auth(client: Client) -> Result<PathBuf> {
         trusted_system(Path::new("/usr/bin/bwrap"))?;
         trusted_system(Path::new("/usr/lib"))?;
         trusted_system(Path::new(client.executable()))?;
-        for p in [
-            "/etc/resolv.conf",
-            "/etc/hosts",
-            "/etc/ssl/certs/ca-certificates.crt",
-        ] {
+        for p in NETWORK_FILES {
             trusted_system(Path::new(p))?;
         }
-        let auth = credentials(client)?;
+        credentials(client)
+    }
+
+    fn checked_command(client: Client, model: &str, streaming: bool) -> Result<Command> {
+        let auth = checked_auth(client)?;
         Ok(command(client, model, &auth, streaming))
     }
 
@@ -741,19 +742,7 @@ mod linux {
         }
     }
 
-    fn run_process(
-        cmd: &mut Command,
-        mut request: Input,
-        cancel: &AtomicBool,
-        timeout: Duration,
-        max_traffic: usize,
-        mut on_output: impl FnMut(&mut Vec<u8>, bool, &mut Input) -> Result<()>,
-    ) -> Result<Vec<u8>> {
-        ensure!(!cancel.load(Ordering::Acquire), "Inferencia cancelada");
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0);
+    pub(crate) fn restrict_child(cmd: &mut Command) {
         // Heredar únicamente stdin/out/err. No exponer sockets o ficheros del
         // proceso ACP aunque su creador haya olvidado FD_CLOEXEC.
         unsafe {
@@ -771,6 +760,22 @@ mod linux {
                 Ok(())
             });
         }
+    }
+
+    fn run_process(
+        cmd: &mut Command,
+        mut request: Input,
+        cancel: &AtomicBool,
+        timeout: Duration,
+        max_traffic: usize,
+        mut on_output: impl FnMut(&mut Vec<u8>, bool, &mut Input) -> Result<()>,
+    ) -> Result<Vec<u8>> {
+        ensure!(!cancel.load(Ordering::Acquire), "Inferencia cancelada");
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0);
+        restrict_child(cmd);
         let mut child = Process(
             cmd.spawn()
                 .map_err(|_| anyhow::anyhow!("No se pudo iniciar la inferencia aislada"))?,

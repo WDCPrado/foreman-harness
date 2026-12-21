@@ -1048,3 +1048,44 @@ fn linear_y_la_creacion_rechazan_la_misma_configuracion_enlazada() {
         json!({"action":"create","code":"A","work":"ST-2","title":"Sin recibo"}),
     ));
 }
+
+#[test]
+fn los_cli_directos_reciben_la_misma_guia_sin_memoria_ni_encargos_ambiguos() {
+    let f = Entorno::nuevo();
+    f.instalar(&DOMINIOS);
+    marcar_contenidos(&f, &DOMINIOS);
+    let file = f.home.join("profile.json");
+    let mut profile: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    profile["clients"] = json!(["codex", "claude"]);
+    fs::write(&file, profile.to_string()).unwrap();
+    fs::create_dir(f.home.join("native")).unwrap();
+    let message = json!({"cwd":f.cwd,"prompt":"software"});
+    let check = |guide: Option<&str>| {
+        let codex = f.run(&["hook", "--codex"], message.clone());
+        let ctx = codex["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert_eq!(ctx.trim(), f.raw(&["hook"], message.clone()).stdout.trim());
+        assert!(!ctx.contains("MEMORIA-") && !ctx.contains("NOTA-"));
+        assert_eq!(ctx.matches("GUIA-").count(), usize::from(guide.is_some()));
+        if let Some(id) = guide {
+            assert!(ctx.contains(&format!("GUIA-{id}-PUBLICA")));
+        }
+    };
+    check(Some("software"));
+    let run = |prompt| {
+        f.raw(&["hook"], json!({"cwd":f.cwd,"prompt":prompt}))
+            .stdout
+    };
+    assert!(!run("software y finanzas").contains("GUIA-"));
+    assert!(run("finance").contains("GUIA-finance-PUBLICA"));
+    let long = "regla".repeat(3500);
+    fs::write(f.dominio("ai-research").join("GUIDE.md"), &long).unwrap();
+    assert!(run("ai-research").contains(&long));
+    f.crear("UNO", &[]);
+    f.crear("DOS", &["finance"]);
+    f.crear("TRES", &["finance"]);
+    check(Some("finance"));
+    f.crear("CUATRO", &["ai-research"]);
+    check(None);
+}

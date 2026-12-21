@@ -1,8 +1,8 @@
 {
-  "permisos": "fh permisos [preguntar|auto|full|politica]. Preferencia de este perfil para Toad, chat y Linear. /permisos muestra las acciones activas en el chat.",
-  "tui": "Toad con el motor local de Foreman. fh tui [codex|claude] o fh en una terminal con perfil. Instala con ./install-desktop.sh. /model cambia el cliente y /permisos muestra los accesos",
+  "permisos": "fh permisos [preguntar|auto|full|politica]. Preferencia de este perfil para OpenCode, Toad, chat y Linear. /permisos muestra las acciones activas en el chat.",
+  "tui": "fh tui [--opencode] [codex|claude]. Instala OpenCode con ./install-desktop.sh --opencode o Toad con ./install-desktop.sh. /model cambia el cliente y /permisos muestra los accesos",
   "chat": "Conversación en terminal con el mismo motor de ACP. fh chat [codex|claude], /help y /exit",
-  "acp": "Agente opcional de Foreman por stdio para Linear. Usa fh linear agent para ver la configuración. Comandos del chat en /help",
+  "acp": "Agente opcional de Foreman por stdio para Linear. Usa fh linear agent para ver la configuración. Instala sesiones nativas con ./install-native.sh. Comandos del chat en /help",
   "install": "Enlaza el ejecutable en ~/.local/bin/fh",
   "setup": "Instala o repara. --next recibe {answers} por stdin. --plan anticipa cambios. --json lee el perfil. --edit lo cambia. --obsidian none|existing|install",
   "doctor": "Comprueba la instalación sin modificarla. profile muestra las respuestas privadas",

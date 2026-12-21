@@ -416,6 +416,7 @@ pub fn plan(home: &Path, prompt: &str, domains: Option<&Value>, flow: &str) -> R
         let data = spec(&home.join("domains").join(&id), &id)?;
         if domains.is_some()
             || (flow == "case" && id == "software")
+            || matches(&tokens, &id)
             || data["keywords"]
                 .as_array()
                 .unwrap()
@@ -432,6 +433,33 @@ pub fn plan(home: &Path, prompt: &str, domains: Option<&Value>, flow: &str) -> R
         }
     }
     Ok(json!({"domains":selected,"flow":flow}))
+}
+
+pub(crate) fn route(
+    home: &Path,
+    text: &str,
+    selection: Option<&Value>,
+    is_repo: bool,
+) -> Result<Value> {
+    let mut scope = plan(home, text, selection, "profile")?;
+    if selection.is_none()
+        && scope["domains"] == json!([])
+        && is_repo
+        && policy(home, "software").is_ok_and(|p| p["autonomousProject"] == true)
+    {
+        scope["domains"] = json!(["software"]);
+    }
+    Ok(scope["domains"].take())
+}
+
+pub(crate) fn guide_text(scope: &Value) -> String {
+    scope["guides"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|g| g["guide"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 pub fn context(home: &Path, job: &Value, input: &Value) -> Result<Value> {

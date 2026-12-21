@@ -438,3 +438,47 @@ fn tui_rechaza_cliente_ajeno_al_perfil_y_restaura_terminal() {
     assert_eq!(after.c_iflag, tui.before.c_iflag);
     casa.no_provider();
 }
+
+#[test]
+fn opencode_abre_el_mismo_agente_aislado_sin_aprobacion_automatica() {
+    let casa = Casa::new(&["codex", "claude"]);
+    let command = casa.root.path().join("bin/oc-acp-client");
+    fs::write(
+        &command,
+        r#"#!/bin/sh
+test "$#" = 6 && test "$1" = --standalone && test "$2" = -- && test -x "$3" || exit 1
+printf "%s %s %s\n" "$4" "$5" "$6"
+read -r _"#,
+    )
+    .unwrap();
+    fs::set_permissions(&command, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut tui = Terminal::start(&casa, &["tui", "--opencode", "claude"]);
+    tui.expect("acp --terminal claude");
+    tui.finish(b"\r");
+    casa.no_provider();
+}
+
+#[test]
+fn opencode_privado_usa_la_interfaz_instalada_del_usuario() {
+    let casa = Casa::new(&["codex"]);
+    let modules = casa
+        .root
+        .path()
+        .join("home/.local/share/foreman-opencode/node_modules");
+    fs::create_dir_all(modules.join(".bin")).unwrap();
+    let command = modules.join(".bin/oc-acp-client");
+    fs::write(
+        &command,
+        r#"#!/bin/sh
+test "$OPENCODE_BIN" = "$HOME/.local/share/foreman-opencode/node_modules/@opencode/cli-linux-x64/bin/opencode" || exit 1
+test "$1" = --standalone && test "$2" = -- && test -x "$3" || exit 1
+printf "%s %s %s\n" "$4" "$5" "$6"
+read -r _"#,
+    )
+    .unwrap();
+    fs::set_permissions(&command, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut tui = Terminal::start(&casa, &["tui", "--opencode"]);
+    tui.expect("acp --terminal codex");
+    tui.finish(b"\r");
+    casa.no_provider();
+}

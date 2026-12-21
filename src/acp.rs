@@ -279,6 +279,7 @@ fn message(session: &str, text: &str) -> Result<()> {
 const QUEUE_LIMIT: usize = 16;
 
 struct QueuedPrompt {
+    blocks: Value,
     id: Value,
     text: String,
 }
@@ -294,7 +295,7 @@ struct ChatState {
 impl ChatState {
     fn finish(&mut self, id: Value, reason: &'static str, terminal: bool) -> Option<QueuedPrompt> {
         self.completed.push_back((id, reason));
-        if reason == "cancelled" {
+        if matches!(reason, "cancelled" | "failed") {
             while let Some(pending) = self.queue.pop_front() {
                 self.completed.push_back((pending.id, "cancelled"));
             }
@@ -306,10 +307,12 @@ impl ChatState {
 }
 
 struct Chat {
+    native: bool,
     mcp: Arc<crate::mcp_http::Servers>,
     state: Arc<Mutex<ChatState>>,
     terminal: bool,
     thread: Option<thread::JoinHandle<()>>,
+    sender: Option<mpsc::Sender<(Session, Arc<Turn>, QueuedPrompt)>>,
 }
 
 fn update(sid: &str, update: Value) -> Result<()> {
@@ -376,6 +379,7 @@ impl Chat {
         // podría estar esperando un permiso que solo este lector puede resolver.
         state.turn.cancel();
         drop(state);
+        self.sender.take();
         if let Some(worker) = self.thread.take() {
             let _ = worker.join();
         }
@@ -418,7 +422,19 @@ impl Chat {
             );
         }
         let mut prompt = String::new();
+        let mut image = false;
         for block in params["prompt"].as_array().context("Falta el mensaje")? {
+            if self.native && block["type"] == "image" {
+                ensure!(
+                    block["mimeType"]
+                        .as_str()
+                        .is_some_and(|t| t.starts_with("image/"))
+                        && block["data"].is_string(),
+                    "Imagen no válida"
+                );
+                image = true;
+                continue;
+            }
             if self.terminal && block["type"] == "resource" {
                 continue; // @ruta adjunta datos/URI del host: solo usar herramientas del repo.
             }
@@ -426,10 +442,23 @@ impl Chat {
             prompt.push_str(block["text"].as_str().context("Se requiere texto")?);
         }
         ensure!(
-            !prompt.trim().is_empty() && prompt.len() <= 65536,
+            (image || !prompt.trim().is_empty()) && prompt.len() <= 65536,
             "Mensaje vacío o demasiado largo"
         );
         let queued = QueuedPrompt {
+            blocks: if self.native {
+                Value::Array(
+                    params["prompt"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|block| block["type"] != "resource")
+                        .cloned()
+                        .collect(),
+                )
+            } else {
+                Value::Null
+            },
             id: id.clone(),
             text: prompt,
         };
@@ -445,102 +474,152 @@ impl Chat {
             state.queue.push_back(queued);
             return Ok(());
         }
-        let mut session = state.idle.take().unwrap();
+        let session = state.idle.take().unwrap();
         state.turn = Turn::new(self.terminal);
-        let mut turn = state.turn.clone();
+        let task = (session, state.turn.clone(), queued);
+        if let Some(tx) = &self.sender {
+            return tx
+                .send(task)
+                .map_err(|_| anyhow::anyhow!("Sesión interrumpida"));
+        }
+        // Bubblewrap vincula el proceso a su hilo padre. El hilo vive lo mismo
+        // que el chat, incluso entre dos turnos sin mensajes en cola.
+        let (tx, rx) = mpsc::channel();
+        tx.send(task).unwrap();
+        self.sender = Some(tx);
         let shared = self.state.clone();
         let terminal = self.terminal;
         let mcp = self.mcp.clone();
         self.thread = Some(thread::spawn(move || {
-            let mut queued = queued;
-            loop {
-                let text = queued.text.trim();
-                let before = session.options().ok();
-                let streamed = Arc::new(Mutex::new(StreamedAnswer::default()));
-                let (answer, changes) = if text == "/mcp" || text.starts_with("/mcp ") {
-                    let answer = mcp.inspect(text[4..].trim(), &turn.cancel, |name| {
+            for (mut session, mut turn, mut queued) in rx {
+                loop {
+                    let text = queued.text.trim();
+                    let before = session.options().ok();
+                    let streamed = Arc::new(Mutex::new(StreamedAnswer::default()));
+                    let mut stop = None;
+                    let native = queued.blocks.is_array();
+                    let local = !native || Session::local_command(text);
+                    let (answer, changes) = if !local {
+                        let result = session.native_prompt(
+                            &queued.blocks,
+                            &queued.text,
+                            &turn.cancel,
+                            |tool, title, detail| turn.permission(&sid, tool, title, detail),
+                            |event| update(&sid, event),
+                        );
+                        let changes = session.change_notice();
+                        let answer = match result {
+                            Ok(reason) => {
+                                stop = Some(reason);
+                                String::new()
+                            }
+                            Err(_) => {
+                                stop = Some("failed");
+                                let notice = changes
+                                    .as_ref()
+                                    .map_or_else(String::new, |s| format!("{s} "));
+                                format!("\n\n{notice}Se interrumpió la sesión nativa de {}. Revisa el adaptador, la cuenta y /permisos. No se reintentó el mensaje.",session.model)
+                            }
+                        };
+                        (Ok(answer), changes)
+                    } else if text == "/mcp" || text.starts_with("/mcp ") {
+                        let answer = mcp.inspect(text[4..].trim(), &turn.cancel, |name| {
                         turn.permission(&sid, "mcp-list", &format!("Consultar catálogo local de {name}"),
                             "Contar las herramientas de la primera página. No se ejecutará ninguna.")
                     });
-                    (answer, None)
-                } else {
-                    let observer = turn.clone();
-                    let session_id = sid.clone();
-                    let partial = streamed.clone();
-                    session.on_call = Some(Box::new(move |event| {
-                        if terminal {
-                            if let Activity::AnswerDelta(text) = event {
-                                if !observer.cancel.load(Ordering::Acquire) {
-                                    if message(&session_id, text).is_err() {
-                                        observer.cancel();
-                                    } else {
-                                        partial.lock().unwrap().push(text);
-                                    }
-                                }
-                                return;
-                            }
-                        }
-                        if let Ok(Some(value)) = observer.progress(event) {
-                            if update(&session_id, value).is_err() {
-                                observer.cancel();
-                            }
-                        }
-                    }));
-                    let answer = if terminal {
-                        session.prompt_stream(
-                            text,
-                            &turn.cancel,
-                            |tool, title, detail| turn.permission(&sid, tool, title, detail),
-                            &mut crate::inference::generate_stream,
-                        )
+                        (answer, None)
                     } else {
-                        session.prompt(
-                            text,
-                            &turn.cancel,
-                            |tool, title, detail| turn.permission(&sid, tool, title, detail),
-                            crate::inference::generate,
-                        )
+                        let observer = turn.clone();
+                        let session_id = sid.clone();
+                        let partial = streamed.clone();
+                        session.on_call = Some(Box::new(move |event| {
+                            if terminal {
+                                if let Activity::AnswerDelta(text) = event {
+                                    if !observer.cancel.load(Ordering::Acquire) {
+                                        if message(&session_id, text).is_err() {
+                                            observer.cancel();
+                                        } else {
+                                            partial.lock().unwrap().push(text);
+                                        }
+                                    }
+                                    return;
+                                }
+                            }
+                            if let Ok(Some(value)) = observer.progress(event) {
+                                if update(&session_id, value).is_err() {
+                                    observer.cancel();
+                                }
+                            }
+                        }));
+                        let answer = if terminal {
+                            session.prompt_stream(
+                                text,
+                                &turn.cancel,
+                                |tool, title, detail| turn.permission(&sid, tool, title, detail),
+                                &mut crate::inference::generate_stream,
+                            )
+                        } else {
+                            session.prompt(
+                                text,
+                                &turn.cancel,
+                                |tool, title, detail| turn.permission(&sid, tool, title, detail),
+                                crate::inference::generate,
+                            )
+                        };
+                        session.on_call = None;
+                        (answer, session.change_notice())
                     };
-                    session.on_call = None;
-                    (answer, session.change_notice())
-                };
-                if let Ok(options) = session.options() {
-                    if before.as_ref().map(|o| &o["models"]["currentModelId"])
-                        != Some(&options["models"]["currentModelId"])
-                    {
-                        let _ = mode_changed(&sid, &options);
+                    if let Ok(options) = session.options() {
+                        if before.as_ref().map(|o| &o["models"]["currentModelId"])
+                            != Some(&options["models"]["currentModelId"])
+                        {
+                            let _ = mode_changed(&sid, &options);
+                        }
                     }
-                }
-                let mut state = shared.lock().unwrap();
-                let (text, reason) =
-                    turn_response(answer, changes, turn.cancel.load(Ordering::Acquire));
-                if let Some(text) = text {
-                    let stream = streamed.lock().unwrap();
-                    let suffix = stream.remainder(&text);
-                    if !suffix.is_empty() {
-                        if !stream.0.is_empty() && !text.starts_with(&stream.0) {
+                    let mut state = shared.lock().unwrap();
+                    let (text, reason) =
+                        turn_response(answer, changes, turn.cancel.load(Ordering::Acquire));
+                    let reason = if reason == "cancelled" {
+                        reason
+                    } else {
+                        stop.unwrap_or(reason)
+                    };
+                    if let Some(text) = text {
+                        let stream = streamed.lock().unwrap();
+                        let suffix = stream.remainder(&text);
+                        if !suffix.is_empty() {
+                            if !stream.0.is_empty() && !text.starts_with(&stream.0) {
+                                let _ = message(&sid, "\n\n");
+                            }
+                            let _ = message(&sid, suffix);
+                        }
+                    }
+                    // Toad termina visualmente TODO el turno ante cualquier respuesta.
+                    // Retener solo IDs y motivos (también cuentan contra QUEUE_LIMIT).
+                    if let Some(next) = state.finish(queued.id, reason, terminal) {
+                        if terminal {
                             let _ = message(&sid, "\n\n");
                         }
-                        let _ = message(&sid, suffix);
+                        queued = next;
+                        turn = state.turn.clone();
+                    } else {
+                        for (id, reason) in state.completed.drain(..) {
+                            if reason == "failed" {
+                                let _ = error(
+                                    &id,
+                                    -32603,
+                                    "Falló la sesión nativa del cliente seleccionado",
+                                );
+                            } else {
+                                let _ = reply(&id, json!({"stopReason":reason}));
+                            }
+                        }
+                        for id in state.rejected.drain(..) {
+                            let _ = invalid_params(&id);
+                        }
+                        state.idle = Some(session);
+                        break;
                     }
-                }
-                // Toad termina visualmente TODO el turno ante cualquier respuesta.
-                // Retener solo IDs y motivos (también cuentan contra QUEUE_LIMIT).
-                if let Some(next) = state.finish(queued.id, reason, terminal) {
-                    if terminal {
-                        let _ = message(&sid, "\n\n");
-                    }
-                    queued = next;
-                    turn = state.turn.clone();
-                } else {
-                    for (id, reason) in state.completed.drain(..) {
-                        let _ = reply(&id, json!({"stopReason":reason}));
-                    }
-                    for id in state.rejected.drain(..) {
-                        let _ = invalid_params(&id);
-                    }
-                    state.idle = Some(session);
-                    break;
                 }
             }
         }));
@@ -566,6 +645,7 @@ pub(crate) fn turn_response(
 
 #[derive(Default)]
 struct Server {
+    native: bool,
     initialized: bool,
     terminal: bool,
     initial_client: Option<String>,
@@ -610,7 +690,7 @@ impl Server {
                 reply(
                     id,
                     json!({"protocolVersion":1,"agentInfo":{"name":"foreman","title":"Foreman","version":env!("CARGO_PKG_VERSION")},
-                    "agentCapabilities":{"loadSession":false,"promptCapabilities":{},"mcpCapabilities":{"http":true}},"authMethods":[]}),
+                    "agentCapabilities":{"loadSession":false,"promptCapabilities":if self.native {json!({"image":true})}else{json!({})},"mcpCapabilities":{"http":true}},"authMethods":[]}),
                 )
             }
             _ if !self.initialized => error(id, -32002, "Inicializa ACP primero"),
@@ -637,6 +717,7 @@ impl Server {
                 self.chats.insert(
                     sid.clone(),
                     Chat {
+                        native: session.native_enabled(),
                         mcp: Arc::new(crate::mcp_http::Servers::from_acp(&params["mcpServers"])),
                         state: Arc::new(Mutex::new(ChatState {
                             idle: Some(session),
@@ -647,6 +728,7 @@ impl Server {
                         })),
                         terminal: self.terminal,
                         thread: None,
+                        sender: None,
                     },
                 );
                 reply(id, options)?;
@@ -689,23 +771,29 @@ pub fn serve(args: &[String]) -> Result<()> {
         "Uso: fh acp [--terminal [codex|claude]]"
     );
     let mut server = Server {
+        native: crate::private::storage(false)
+            .is_ok_and(|home| crate::orchestrator::native::enabled(&home)),
         terminal: !args.is_empty(),
         initial_client: args.get(1).cloned(),
         ..Server::default()
     };
     let mut reader = io::stdin().lock();
-    const LIMIT: u64 = 1024 * 1024;
+    let limit: u64 = if server.native {
+        16 * 1024 * 1024
+    } else {
+        1024 * 1024
+    };
     loop {
         let mut buffer = Vec::new();
         if reader
             .by_ref()
-            .take(LIMIT + 1)
+            .take(limit + 1)
             .read_until(b'\n', &mut buffer)?
             == 0
         {
             break;
         }
-        if buffer.len() as u64 > LIMIT {
+        if buffer.len() as u64 > limit {
             if server.terminal {
                 // Ya no podemos recuperar un ID de manera fiable. No esperar el
                 // resto de una línea abierta ni dejar una petición de Toad huérfana.
@@ -730,6 +818,7 @@ pub fn serve(args: &[String]) -> Result<()> {
         chat.cancel();
     }
     for chat in server.chats.into_values() {
+        drop(chat.sender);
         if let Some(handle) = chat.thread {
             let _ = handle.join();
         }
@@ -922,10 +1011,12 @@ mod tests {
         let mut first = state();
         let second = state();
         first.queue.push_back(QueuedPrompt {
+            blocks: Value::Null,
             id: json!(2),
             text: "B".into(),
         });
         first.queue.push_back(QueuedPrompt {
+            blocks: Value::Null,
             id: json!(3),
             text: "C".into(),
         });
@@ -956,9 +1047,11 @@ mod tests {
     #[test]
     fn respuestas_diferidas_cuentan_contra_el_limite_de_admision() {
         let mut chat = Chat {
+            native: false,
             mcp: Arc::new(crate::mcp_http::Servers::from_acp(&json!([]))),
             terminal: true,
             thread: None,
+            sender: None,
             state: Arc::new(Mutex::new(ChatState {
                 idle: None,
                 turn: Turn::new(true),

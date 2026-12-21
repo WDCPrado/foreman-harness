@@ -10,6 +10,7 @@ mod mcp_http;
 #[cfg(test)]
 mod memory_tests;
 mod model_route;
+mod native_runtime;
 mod obsidian;
 mod orchestrator;
 mod papers;
@@ -270,8 +271,54 @@ fn render_hook(args: &[String], home: &Path, data: &Value, jobs: &[Value]) -> Re
             }
         }
     }
-    if args.iter().any(|a| a == "--codex") {
+    let codex = args.iter().any(|a| a == "--codex");
+    if orchestrator::native::enabled(home) {
+        if let Ok(guide) = hook_guide(home, if codex { "codex" } else { "claude" }, data, jobs) {
+            if !guide.is_empty() {
+                text.push_str("\n\n");
+                text.push_str(&guide);
+            }
+        }
+    }
+    if codex {
         return Ok(json!({"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":text}}).to_string());
     }
     Ok(text)
+}
+
+// Un hook directo solo comparte guías. No incluye notas ni el mensaje original.
+fn hook_guide(home: &Path, client: &str, data: &Value, jobs: &[Value]) -> Result<String> {
+    let profile = private::load_profile(home)?;
+    ensure!(
+        profile["clients"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|v| v == client)),
+        "Cliente deshabilitado"
+    );
+    let mut assigned = jobs
+        .iter()
+        .map(|job| &job["domains"])
+        .filter(|ids| ids.as_array().is_some_and(|d| !d.is_empty()));
+    let selected = if let Some(ids) = assigned.next() {
+        ensure!(
+            assigned.all(|other| other == ids),
+            "Hay varios dominios activos"
+        );
+        ids.clone()
+    } else {
+        let cwd = data["cwd"]
+            .as_str()
+            .map(Path::new)
+            .unwrap_or(Path::new("."));
+        let repo = cwd
+            .ancestors()
+            .any(|dir| project_files::repository_id(dir).is_some());
+        domains::route(home, data["prompt"].as_str().unwrap_or(""), None, repo)?
+    };
+    ensure!(
+        selected.as_array().is_some_and(|ids| ids.len() == 1),
+        "Se necesita un solo dominio"
+    );
+    let scope = domains::context(home, &json!({"domains":selected}), &json!({}))?;
+    Ok(domains::guide_text(&scope))
 }
