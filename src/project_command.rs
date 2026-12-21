@@ -186,7 +186,6 @@ fn launch(
                     },
                 ),
                 (libc::RLIMIT_NOFILE, if live { 1024 } else { 64 }),
-                (libc::RLIMIT_NPROC, 64),
             ] {
                 let limit = libc::rlimit {
                     rlim_cur: value,
@@ -270,6 +269,11 @@ fn finish(command: &mut Command, script: &str) {
             "--setenv",
             "PATH",
             "/usr/bin",
+            "--",
+            // Aplicar RLIMIT_NPROC después de crear el namespace de usuario
+            // acota su contador local sin bajar el tope del UID anfitrión.
+            "/usr/bin/prlimit",
+            "--nproc=64:64",
             "--",
             "/usr/bin/bash",
             "--noprofile",
@@ -580,6 +584,64 @@ PY"#,
         )
         .unwrap();
         assert_eq!(result["status"], "timeout");
+    }
+
+    #[test]
+    fn el_cupo_del_sandbox_no_depende_de_las_tareas_del_uid_anfitrion() {
+        let (root, home) = fixture();
+        // Los 64 hilos externos ocupan todo el cupo anterior antes del arranque.
+        let hold = std::sync::Mutex::new(());
+        let result = std::thread::scope(|scope| {
+            let guard = hold.lock().unwrap();
+            for _ in 0..64 {
+                std::thread::Builder::new()
+                    .stack_size(64 * 1024)
+                    .spawn_scoped(scope, || drop(hold.lock()))
+                    .unwrap();
+            }
+            let result = execute(
+                root.path(),
+                home.path(),
+                r#"exec python3 - <<'PY'
+import errno, os, resource
+
+# Un comando y sus hijos comparten el cupo. Los hilos de Foreman quedan fuera.
+assert resource.getrlimit(resource.RLIMIT_NPROC) == (64, 64)
+try:
+    resource.setrlimit(resource.RLIMIT_NPROC, (65, 65))
+except ValueError:
+    pass
+else:
+    raise AssertionError('el comando pudo subir su tope')
+
+read_end, write_end = os.pipe()
+children = []
+try:
+    for _ in range(64):
+        try:
+            pid = os.fork()
+        except OSError as error:
+            assert error.errno == errno.EAGAIN, error
+            break
+        if pid == 0:
+            os.close(write_end)
+            os.read(read_end, 1)
+            os._exit(0)
+        children.append(pid)
+    assert 62 <= len(children) <= 63, len(children)
+finally:
+    os.close(write_end)
+    os.close(read_end)
+    for pid in children:
+        os.waitpid(pid, 0)
+print('cupo aislado')
+PY"#,
+            );
+            drop(guard);
+            result
+        });
+        assert_eq!(result["status"], "success", "{result}");
+        assert_eq!(result["stdout"], "cupo aislado\n");
     }
 
     #[test]
