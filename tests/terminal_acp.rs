@@ -118,10 +118,7 @@ impl Acp {
                 .collect::<Vec<_>>();
             assert_eq!(
                 names,
-                vec![
-                    "status", "model", "models", "new", "work", "route", "permisos", "complete",
-                    "help"
-                ]
+                vec!["status", "new", "work", "route", "permisos", "complete", "help"]
             );
             let welcome = self.next();
             assert!(welcome["params"]["update"]["content"]["text"]
@@ -168,6 +165,11 @@ fn terminal_anuncia_modos_y_sincroniza_seleccion_por_ambos_caminos() {
         notices[0]["params"]["update"],
         json!({"sessionUpdate":"current_mode_update","currentModeId":"codex"})
     );
+    assert!(notices.iter().any(|v| {
+        let update = &v["params"]["update"];
+        update["sessionUpdate"] == "config_option_update"
+            && update["configOptions"][0]["currentValue"] == "codex"
+    }));
     acp.prompt(4, &sid, "/model claude");
     let (reply, notices) = acp.response(4);
     assert_eq!(reply["result"]["stopReason"], "end_turn");

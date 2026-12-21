@@ -1,6 +1,6 @@
-//! FH-031. Comando → respuesta local. Primer mensaje → cliente elegido, turno 1.
-//! Mismo chat y cliente → siguiente turno. Otro chat, /new o cambio de cliente
-//! → conversación independiente. Adaptador ausente → fallo visible sin sustitución.
+//! FH-031/FH-032. El turno conserva los bloques originales. Cambiar de cliente
+//! entrega contexto público del mismo chat una sola vez; /new lo descarta.
+//! Otro chat sigue aislado. Adaptador ausente → fallo visible sin sustitución.
 #![cfg(target_os = "linux")]
 
 use serde_json::{json, Value};
@@ -90,7 +90,7 @@ for linea in sys.stdin:
         assert p['protocolVersion'] == 1 and not inicializado
         inicializado = True
         enviar(id=req['id'], result=dict(protocolVersion=1, authMethods=[],
-            agentCapabilities=dict(promptCapabilities=dict(image=True))))
+            agentCapabilities=dict(promptCapabilities=dict(image=True, embeddedContext=True))))
     elif metodo == 'session/new':
         assert inicializado
         sid = f'privada-{len(turnos)}'
@@ -116,9 +116,21 @@ for linea in sys.stdin:
         aviso(sid, 'agent_thought_chunk', content=dict(type='text', text='interno'))
         aviso(sid, 'tool_call', toolCallId='t17', kind='read', title='Lectura', status='in_progress',rawInput=dict(note='privado'),_meta=dict(secret='privado'))
         aviso(sid, 'tool_call_update', toolCallId='t17', status='completed',rawOutput='privado',content=[dict(type='content',content=dict(type='text',text='privado'))])
-        eco = json.dumps(p['prompt'], ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+        # Un recurso recibido nunca se convierte en respuesta pública ni en eco.
+        originales = [b for b in p['prompt'] if b.get('type') != 'resource']
+        eco = json.dumps(originales, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
         aviso(sid, 'agent_message_chunk', content=dict(type='text', text='Recibí ' + eco))
-        aviso(sid, 'usage_update', used=17, size=128)
+        uso = dict(used=17, size=128)
+        if any(b.get('text', '').startswith('FH-032') for b in originales):
+            recursos = [b.get('resource', {}) for b in p['prompt'] if b.get('type') == 'resource']
+            marcas = ['HISTORIA_CODEX_A', 'HISTORIA_CLAUDE_A', 'SECRETO_CHAT_B',
+                'Respuesta libre de codex', 'Respuesta libre de claude',
+                'interno', 'privado', 'rawInput', 'rawOutput', 'agent_thought_chunk',
+                'foreman://handoff']
+            # Solo hechos sobre la recepción: nunca devolvemos resource.text.
+            uso['recepcion'] = [dict(uri=r.get('uri'), texto=isinstance(r.get('text'), str),
+                marcas=[m for m in marcas if m in r.get('text', '')]) for r in recursos]
+        aviso(sid, 'usage_update', **uso)
         enviar(id=req['id'], result=dict(stopReason='end_turn'))
         if p['prompt']==[dict(type='text',text='Petición tardía')]:
             import socket, time
@@ -418,22 +430,6 @@ fn terminal_abre_el_cliente_elegido_solo_al_conversar_y_new_reinicia_su_historia
 }
 
 #[test]
-fn cambiar_de_cliente_en_linear_no_transfiere_el_historial_ni_cambia_otro_chat() {
-    let mut acp = Acp::iniciar(&[], &[CODEX, CLAUDE]);
-    let a = acp.sesion("codex");
-    let b = acp.sesion("codex");
-    acp.turno(&a, "codex", 1, texto("Privado de A"));
-    acp.turno(&b, "codex", 1, texto("Privado de B"));
-    let (res, _) = acp.pedir(
-        "session/set_model",
-        json!({"sessionId":a,"modelId":"claude"}),
-    );
-    assert!(res.get("result").is_some(), "{res}");
-    acp.turno(&a, "claude", 1, texto("Primer mensaje para Claude"));
-    acp.turno(&b, "codex", 2, texto("Sigo con Codex"));
-}
-
-#[test]
 fn se_puede_cancelar_al_recibir_el_primer_fragmento_sin_esperar_el_fin_del_turno() {
     let mut acp = Acp::iniciar(&["--terminal", "claude"], &[CODEX, CLAUDE]);
     let sid = acp.sesion("claude");
@@ -534,4 +530,311 @@ fn cancelar_durante_una_confirmacion_conserva_el_historial_si_el_cliente_respond
     let res = acp.siguiente(limit);
     assert_eq!(res["result"]["stopReason"], "cancelled");
     acp.turno(&sid, "codex", 3, texto("Continuar"));
+}
+
+// Tabla de decisión FH-032:
+// historial válido + otro CLI → un aviso al seleccionar y un recurso al primer prompt;
+// siguiente prompt / otro chat / selección idéntica / después de /new → cero recursos.
+// El recurso solo contiene usuario y respuesta pública; los bloques originales no cambian.
+fn restricciones_traspaso(recepcion: &Value, anterior: Option<&str>) -> Vec<&'static str> {
+    let mut fallos = vec![];
+    let recursos = recepcion
+        .as_array()
+        .expect("La fixture debe informar recepción ACP");
+    if recursos.len() != usize::from(anterior.is_some()) {
+        fallos.push("El primer prompt al nuevo CLI recibe un solo recurso; los demás ninguno");
+    }
+    for r in recursos {
+        if r["uri"] != "foreman://handoff" || r["texto"] != true {
+            fallos.push("El traspaso es un resource ACP con URI y texto");
+        }
+        let marcas = r["marcas"].as_array().unwrap();
+        if let Some(cliente) = anterior {
+            let usuario = if cliente == "codex" {
+                "HISTORIA_CODEX_A"
+            } else {
+                "HISTORIA_CLAUDE_A"
+            };
+            let respuesta = format!("Respuesta libre de {cliente}");
+            if !marcas.contains(&json!(usuario)) || !marcas.contains(&json!(respuesta)) {
+                fallos.push("El recurso incluye al usuario y la respuesta pública anteriores");
+            }
+        }
+        if [
+            "SECRETO_CHAT_B",
+            "interno",
+            "privado",
+            "rawInput",
+            "rawOutput",
+            "agent_thought_chunk",
+            "foreman://handoff",
+        ]
+        .iter()
+        .any(|m| marcas.contains(&json!(m)))
+        {
+            fallos.push("El recurso excluye otros chats, razonamiento, argumentos internos y recursos previos");
+        }
+    }
+    fallos
+}
+
+#[test]
+fn modelo_de_traspaso_exige_contexto_publico_una_vez_y_aislado() {
+    let valido = json!([{"uri":"foreman://handoff","texto":true,
+        "marcas":["HISTORIA_CODEX_A","Respuesta libre de codex"]}]);
+    assert_eq!(
+        restricciones_traspaso(&valido, Some("codex")),
+        Vec::<&str>::new()
+    );
+    assert_eq!(restricciones_traspaso(&json!([]), None), Vec::<&str>::new());
+    assert_eq!(
+        restricciones_traspaso(&json!([]), Some("codex")),
+        ["El primer prompt al nuevo CLI recibe un solo recurso; los demás ninguno"]
+    );
+    assert_eq!(
+        restricciones_traspaso(&valido, None),
+        ["El primer prompt al nuevo CLI recibe un solo recurso; los demás ninguno"]
+    );
+    let contaminado = json!([{"uri":"foreman://handoff","texto":true,
+        "marcas":["HISTORIA_CODEX_A","Respuesta libre de codex","SECRETO_CHAT_B","interno","privado"]}]);
+    assert_eq!(
+        restricciones_traspaso(&contaminado, Some("codex")),
+        ["El recurso excluye otros chats, razonamiento, argumentos internos y recursos previos"]
+    );
+    let incompleto = json!([{"uri":"otra","texto":false,"marcas":[]}]);
+    assert_eq!(
+        restricciones_traspaso(&incompleto, Some("codex")),
+        [
+            "El traspaso es un resource ACP con URI y texto",
+            "El recurso incluye al usuario y la respuesta pública anteriores"
+        ]
+    );
+}
+
+fn seleccionar(acp: &mut Acp, sid: &str, via: &str, cliente: &str) -> Vec<Value> {
+    let (res, avisos) = match via {
+        "/model" => acp.prompt(sid, texto(&format!("{via} {cliente}"))),
+        "session/set_model" => acp.pedir(via, json!({"sessionId":sid,"modelId":cliente})),
+        "session/set_config_option" => acp.pedir(
+            via,
+            json!({"sessionId":sid,"configId":"model","value":cliente}),
+        ),
+        "session/set_mode" => acp.pedir(via, json!({"sessionId":sid,"modeId":cliente})),
+        _ => panic!("Vía desconocida"),
+    };
+    assert!(res.get("result").is_some(), "{via}: {res}");
+    if via.starts_with('/') {
+        assert_eq!(res["result"]["stopReason"], "end_turn", "{res}");
+    }
+    if via == "session/set_model" {
+        assert!(
+            res["result"]["configOptions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o["id"] == "model" && o["currentValue"] == cliente),
+            "El selector debe responder con el cliente elegido: {res}"
+        );
+    }
+    avisos
+}
+
+fn comprobar_aviso(sid: &str, avisos: &[Value], cambio: bool, comando: bool) {
+    let mensajes: Vec<_> = avisos
+        .iter()
+        .filter(|v| v["params"]["update"]["sessionUpdate"] == "agent_message_chunk")
+        .collect();
+    let avisos_cambio: Vec<_> = mensajes
+        .iter()
+        .filter(|v| {
+            let texto = v["params"]["update"]["content"]["text"]
+                .as_str()
+                .unwrap_or_default();
+            texto.contains("Codex") && texto.contains("Claude")
+        })
+        .collect();
+    assert_eq!(
+        avisos_cambio.len(),
+        usize::from(cambio),
+        "El cambio debe avisar una vez con Codex y Claude en el hilo: {avisos:?}"
+    );
+    if cambio || !comando {
+        assert_eq!(
+            mensajes.len(),
+            usize::from(cambio),
+            "Sin avisos duplicados: {avisos:?}"
+        );
+    }
+    for v in mensajes {
+        assert_eq!(v["params"]["sessionId"], sid, "{v}");
+        assert!(v.get("id").is_none(), "{v}");
+    }
+}
+
+fn prompt_observado(
+    acp: &mut Acp,
+    sid: &str,
+    cliente: &str,
+    numero: usize,
+    anterior: Option<&str>,
+) {
+    let bloques = json!([
+        {"type":"text","text":"FH-032 ·  ¿Dónde\tva el cafe\u{301}?\n"},
+        {"type":"image","mimeType":"image/png","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="},
+        {"type":"text","text":"\u{a0} 私 🐦  \n"}
+    ]);
+    let (res, avisos) = acp.prompt(sid, bloques.clone());
+    assert_eq!(res["result"]["stopReason"], "end_turn", "{res}: {avisos:?}");
+    let uso = avisos
+        .iter()
+        .find(|v| v["params"]["update"]["sessionUpdate"] == "usage_update")
+        .expect("El cliente debe completar el prompt")["params"]["update"]
+        .clone();
+    assert_eq!(
+        restricciones_traspaso(&uso["recepcion"], anterior),
+        Vec::<&str>::new(),
+        "Recurso recibido por {cliente}: {uso}"
+    );
+    let esperados = [
+        json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":format!("Respuesta libre de {cliente} · {numero}.\n")}}),
+        json!({"sessionUpdate":"tool_call","toolCallId":"t17","kind":"read","title":"Lectura","status":"in_progress"}),
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"t17","status":"completed"}),
+        json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":format!("Recibí {bloques}")}}),
+        uso,
+    ];
+    assert_eq!(
+        restricciones_turno(sid, &esperados, &avisos),
+        Vec::<&str>::new(),
+        "Los bloques originales y la secuencia pública siguen intactos: {avisos:?}"
+    );
+}
+
+fn preparar_cambio(terminal: bool, origen: &str) -> (Acp, String, String) {
+    let args = if terminal {
+        vec!["--terminal", origen]
+    } else {
+        vec![]
+    };
+    let mut acp = Acp::iniciar(&args, &[CODEX, CLAUDE]);
+    let a = acp.sesion(if terminal { origen } else { "codex" });
+    if !terminal && origen == "claude" {
+        seleccionar(&mut acp, &a, "session/set_model", origen);
+    }
+    let b = acp.sesion(if terminal { origen } else { "codex" });
+    acp.turno(
+        &a,
+        origen,
+        1,
+        texto(if origen == "codex" {
+            "HISTORIA_CODEX_A"
+        } else {
+            "HISTORIA_CLAUDE_A"
+        }),
+    );
+    acp.turno(
+        &b,
+        if terminal { origen } else { "codex" },
+        1,
+        texto("SECRETO_CHAT_B"),
+    );
+    (acp, a, b)
+}
+
+fn traspaso_entre_clientes(terminal: bool, origen: &str, via: &str) {
+    let destino = if origen == "codex" { "claude" } else { "codex" };
+    let (mut acp, a, b) = preparar_cambio(terminal, origen);
+    let avisos = seleccionar(&mut acp, &a, via, destino);
+    // La recepción se comprueba antes del aviso: un rojo aquí identifica el mecanismo ausente.
+    prompt_observado(&mut acp, &a, destino, 1, Some(origen));
+    comprobar_aviso(&a, &avisos, true, via.starts_with('/'));
+    prompt_observado(&mut acp, &a, destino, 2, None);
+    prompt_observado(
+        &mut acp,
+        &b,
+        if terminal { origen } else { "codex" },
+        2,
+        None,
+    );
+    // El regreso es otro cambio real y no debe anidar el recurso recibido antes.
+    let vuelta = seleccionar(&mut acp, &a, via, origen);
+    comprobar_aviso(&a, &vuelta, true, via.starts_with('/'));
+    // El historial contiene al menos el primer usuario y la respuesta pública del chat.
+    prompt_observado(&mut acp, &a, origen, 1, Some(origen));
+}
+
+macro_rules! casos_traspaso {
+    ($( $nombre:ident: ($terminal:expr, $origen:expr, $via:expr) ),+ $(,)?) => {$(
+        #[test]
+        fn $nombre() { traspaso_entre_clientes($terminal, $origen, $via); }
+    )+};
+}
+
+casos_traspaso! {
+    linear_codex_a_claude_por_selector: (false, "codex", "session/set_model"),
+    linear_claude_a_codex_por_selector: (false, "claude", "session/set_model"),
+    terminal_codex_a_claude_por_selector: (true, "codex", "session/set_model"),
+    terminal_claude_a_codex_por_selector: (true, "claude", "session/set_model"),
+    linear_codex_a_claude_por_model: (false, "codex", "/model"),
+    linear_claude_a_codex_por_model: (false, "claude", "/model"),
+    terminal_codex_a_claude_por_model: (true, "codex", "/model"),
+    terminal_claude_a_codex_por_model: (true, "claude", "/model"),
+    linear_codex_a_claude_por_mode: (false, "codex", "session/set_mode"),
+    linear_claude_a_codex_por_mode: (false, "claude", "session/set_mode"),
+    terminal_codex_a_claude_por_mode: (true, "codex", "session/set_mode"),
+    terminal_claude_a_codex_por_mode: (true, "claude", "session/set_mode"),
+    linear_codex_a_claude_por_config: (false, "codex", "session/set_config_option"),
+    terminal_claude_a_codex_por_config: (true, "claude", "session/set_config_option"),
+}
+
+#[test]
+fn cada_cambio_avisa_en_el_hilo_antes_del_primer_prompt_al_nuevo_cli() {
+    for terminal in [false, true] {
+        for origen in ["codex", "claude"] {
+            for via in [
+                "session/set_model",
+                "session/set_mode",
+                "/model",
+                "session/set_config_option",
+            ] {
+                let (mut acp, a, _) = preparar_cambio(terminal, origen);
+                let destino = if origen == "codex" { "claude" } else { "codex" };
+                let avisos = seleccionar(&mut acp, &a, via, destino);
+                comprobar_aviso(&a, &avisos, true, via.starts_with('/'));
+            }
+        }
+    }
+}
+
+#[test]
+fn misma_seleccion_conserva_la_sesion_sin_aviso_ni_recurso() {
+    for terminal in [false, true] {
+        for origen in ["codex", "claude"] {
+            let (mut acp, a, _) = preparar_cambio(terminal, origen);
+            for (i, via) in ["session/set_model", "session/set_mode", "/model"]
+                .iter()
+                .enumerate()
+            {
+                let avisos = seleccionar(&mut acp, &a, via, origen);
+                comprobar_aviso(&a, &avisos, false, via.starts_with('/'));
+                prompt_observado(&mut acp, &a, origen, i + 2, None);
+            }
+        }
+    }
+}
+
+#[test]
+fn new_descarta_el_traspaso_pendiente_y_el_historial_para_cambios_futuros() {
+    for terminal in [false, true] {
+        for origen in ["codex", "claude"] {
+            for via in ["session/set_model", "session/set_mode", "/model"] {
+                let destino = if origen == "codex" { "claude" } else { "codex" };
+                let (mut acp, a, _) = preparar_cambio(terminal, origen);
+                seleccionar(&mut acp, &a, via, destino);
+                acp.local(&a, "/new", "sin encargo");
+                // Cambio sin ningún turno después de /new: no puede rescatar el chat anterior.
+                seleccionar(&mut acp, &a, via, origen);
+                prompt_observado(&mut acp, &a, origen, 1, None);
+            }
+        }
+    }
 }
