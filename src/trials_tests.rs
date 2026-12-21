@@ -418,3 +418,38 @@ fn un_perfil_de_un_solo_cliente_se_evalua_en_ese_cliente() {
     );
     assert_eq!(report["active"], json!(["codex"]));
 }
+
+#[test]
+fn la_comparacion_entrega_los_mismos_datos_y_distingue_errores_sin_revelar_respuestas() {
+    let mut inputs = cases();
+    inputs[0]["input"] = json!({"valor":"DATO_DE_PRUEBA"});
+    inputs[0]["response"] = json!({"simulada":"SOLO_CALCULO_LOCAL"});
+    let r = compare(&targets(), &inputs, ADDITION, &mut |_, _, prompt| {
+        assert!(prompt.contains("DATO_DE_PRUEBA"));
+        assert!(!prompt.contains("SOLO_CALCULO_LOCAL"));
+        if prompt.contains(ADDITION) {
+            return Ok("sin formato".into());
+        }
+        anyhow::bail!("mensaje reservado")
+    });
+    assert_eq!(r["results"][0]["withoutError"], "client_error");
+    assert_eq!(r["results"][0]["withError"], "invalid_response");
+    assert_observe(&r);
+}
+
+#[test]
+fn una_primera_prueba_incompleta_conserva_la_herramienta_instalada() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path();
+    std::fs::set_permissions(home, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    let dir = home.join("domains/finance/evals");
+    std::fs::create_dir_all(&dir)?;
+    let mut record = json!({"plan":{"kind":"tool","domain":"finance","name":"cash-flow"},"targets":[],"result":{"decision":"observe"},"fingerprint":"demo","active":[]});
+    let path = dir.join("tool-cash-flow.json");
+    std::fs::write(&path, record.to_string())?;
+    assert!(super::allows_tool(home, "finance", "cash-flow", "claude")?);
+    record["approved_cases"] = json!(cases());
+    std::fs::write(&path, record.to_string())?;
+    assert!(!super::allows_tool(home, "finance", "cash-flow", "claude")?);
+    Ok(())
+}

@@ -114,10 +114,17 @@ pub(super) fn respond_with_servers(
                 }
             }
             let output = if tool == "guide" {
-                if args != json!({}) {
+                if args == json!({}) {
+                    Ok(instructions(context, domain))
+                } else if args.as_object().is_some_and(|o| o.len() == 1)
+                    && args["path"]
+                        .as_str()
+                        .is_some_and(|p| p.split('/').next() == Some(domain))
+                {
+                    call(domain, tool, args)
+                } else {
                     return invalid();
                 }
-                Ok(instructions(context, domain))
             } else {
                 call(domain, tool, args)
             };
@@ -224,8 +231,8 @@ fn object(properties: Value, required: &[&str]) -> Value {
 fn definition(domain: &str, tool: &str, limit: Option<u64>) -> Option<(&'static str, Value)> {
     Some(match tool {
         "guide" => (
-            "Consulta la guía del dominio y las instrucciones de su especialidad antes de trabajar.",
-            object(json!({}), &[]),
+            "Consulta el índice del dominio con {}. Abre solo la rama necesaria con path, empezando por el dominio, por ejemplo finance/cierre.",
+            object(json!({"path":{"type":"string","maxLength":768}}), &[]),
         ),
         "project-note" => (
             "Consulta el índice técnico del proyecto con {} o una nota citada por su identificador completo, sin ruta ni extensión.",

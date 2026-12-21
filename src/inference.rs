@@ -184,12 +184,32 @@ pub fn generate(client: &str, model: &str, prompt: &str, cancel: &AtomicBool) ->
     let client = validate_request(client, model, prompt, cancel)?;
     #[cfg(target_os = "linux")]
     {
-        linux::generate(client, model, prompt, cancel)
+        linux::generate(client, model, prompt, cancel, linux::TIMEOUT)
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = client;
         bail!("La inferencia aislada requiere Linux")
+    }
+}
+
+pub(crate) fn evaluate(client: &str, model: &str, prompt: &str) -> Result<String> {
+    let cancel = AtomicBool::new(false);
+    let client = validate_request(client, model, prompt, &cancel)?;
+    #[cfg(target_os = "linux")]
+    {
+        linux::generate(
+            client,
+            model,
+            prompt,
+            &cancel,
+            std::time::Duration::from_secs(60),
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = client;
+        anyhow::bail!("La inferencia aislada requiere Linux")
     }
 }
 
@@ -333,7 +353,7 @@ pub(crate) mod linux {
         time::{Duration, Instant},
     };
 
-    const TIMEOUT: Duration = Duration::from_secs(180);
+    pub(super) const TIMEOUT: Duration = Duration::from_secs(180);
     pub(crate) const HOME: &str = "/home/inference";
     pub(crate) const NETWORK_FILES: [&str; 3] = [
         "/etc/resolv.conf",
@@ -554,9 +574,10 @@ pub(crate) mod linux {
         model: &str,
         prompt: &str,
         cancel: &AtomicBool,
+        timeout: Duration,
     ) -> Result<String> {
         let mut cmd = checked_command(client, model, false)?;
-        let output = run(&mut cmd, prompt, cancel, TIMEOUT, client)?;
+        let output = run(&mut cmd, prompt, cancel, timeout, client)?;
         match client {
             Client::Codex => {
                 let mut parser = CodexOutput::default();
@@ -818,7 +839,10 @@ pub(crate) mod linux {
         let start = Instant::now();
         loop {
             ensure!(!cancel.load(Ordering::Acquire), "Inferencia cancelada");
-            ensure!(start.elapsed() < timeout, "Tiempo de inferencia agotado");
+            ensure!(
+                start.elapsed() < timeout,
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "Tiempo de inferencia agotado")
+            );
             if let Some(writer) = input.as_mut() {
                 match writer.write(&request.bytes[offset..]) {
                     Ok(n) => offset += n,

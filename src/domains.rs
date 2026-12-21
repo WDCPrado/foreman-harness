@@ -1,3 +1,4 @@
+pub(crate) mod folders;
 use crate::{profile, safe};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
@@ -294,6 +295,9 @@ pub fn check(home: &Path) -> Result<Value> {
 
 pub fn command(home: &Path, args: &[String], input: &Value) -> Result<Value> {
     let sub = args.first().map(String::as_str).unwrap_or("");
+    if args == ["index"] {
+        return folders::rebuild(home);
+    }
     if sub == "list" && args.len() == 1 {
         return Ok(
             json!({"available":TEMPLATES.iter().map(|t|t.0).collect::<Vec<_>>(),"installed":installed(home)?}),
@@ -376,7 +380,11 @@ pub fn command(home: &Path, args: &[String], input: &Value) -> Result<Value> {
             fs::rename(tmp.path(), &folder)?;
         }
     }
-    Ok(json!({"id":id,"folder":folder,"dryRun":dry_run,"files":files}))
+    let mut result = json!({"id":id,"folder":folder,"dryRun":dry_run,"files":files});
+    if !dry_run && folders::rebuild(home).is_err() {
+        result["indexPending"] = json!(true);
+    }
+    Ok(result)
 }
 
 fn selection(list: &Value, allowed: &[String]) -> Result<Vec<String>> {
@@ -466,7 +474,7 @@ pub fn context(home: &Path, job: &Value, input: &Value) -> Result<Value> {
     ensure!(
         input.as_object().is_some_and(|o| o
             .keys()
-            .all(|k| matches!(k.as_str(), "work" | "domains" | "resource")))
+            .all(|k| matches!(k.as_str(), "work" | "domains" | "resource" | "path")))
             && input.get("resource").is_none_or(|v| v == "guide"),
         "El contexto solo permite guías"
     );
@@ -479,11 +487,21 @@ pub fn context(home: &Path, job: &Value, input: &Value) -> Result<Value> {
         Some(list) => selection(list, &assigned)?,
         None => assigned,
     };
+    let mut parts = vec![];
+    let ids = if let Some(path) = input.get("path") {
+        let mut path = path.as_str().context("Ruta inválida")?.split('/');
+        let domain = path.next().context("Falta dominio")?;
+        parts.extend(path);
+        selection(&json!([domain]), &ids)?
+    } else {
+        ids
+    };
     let mut guides = Vec::new();
     for id in &ids {
         let folder = home.join("domains").join(identifier(id)?);
         let data = spec(&folder, id)?;
-        guides.push(json!({"id":id,"title":data["title"],"guide":text(&folder.join("GUIDE.md"))?}));
+        guides
+            .push(json!({"id":id,"title":data["title"],"guide":folders::branch(&folder,&parts)?}));
     }
     Ok(json!({"work":job["work"],"domains":ids,"guides":guides}))
 }

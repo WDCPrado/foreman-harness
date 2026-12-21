@@ -187,6 +187,22 @@ impl Specialty {
         Ok(cases.clone())
     }
 
+    // En la prueba con modelos usamos el cálculo local o una respuesta de
+    // ejemplo de Crossref, nunca una búsqueda externa ni la respuesta esperada.
+    pub(crate) fn example(&self, home: &Path, case: &Value) -> Result<Value> {
+        let limit = self.limit(&domains::memory_folder(home, self.domain)?)?;
+        self.fixture(case, limit)
+    }
+
+    fn fixture(&self, case: &Value, limit: usize) -> Result<Value> {
+        if self.tool == "search-papers" {
+            papers::query(&case["input"], limit)?;
+            papers::parse(&case["response"])
+        } else {
+            calculations::run(self.tool, &case["input"], limit)
+        }
+    }
+
     fn score(&self, home: &Path) -> Result<(usize, usize)> {
         let folder = domains::memory_folder(home, self.domain)?;
         let cases = self.cases(&folder)?;
@@ -195,16 +211,13 @@ impl Specialty {
         };
         let mut passed = 0;
         for case in &cases {
-            let input = &case["input"];
-            let result = if self.tool == "search-papers" {
-                match papers::query(input, limit) {
-                    Ok(_) if case.get("response").is_none() => continue,
-                    Ok(_) => papers::parse(&case["response"]),
-                    Err(error) => Err(error),
-                }
-            } else {
-                calculations::run(self.tool, input, limit)
-            };
+            if self.tool == "search-papers"
+                && case.get("response").is_none()
+                && papers::query(&case["input"], limit).is_ok()
+            {
+                continue;
+            }
+            let result = self.fixture(case, limit);
             if match result {
                 Ok(actual) => actual == case["expect"],
                 Err(_) => case["reject"] == true,

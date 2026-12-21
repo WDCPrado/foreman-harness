@@ -179,6 +179,20 @@ impl Turn<'_> {
             mcp.is_some_and(|mcp| mcp.has_preview()),
             &servers,
             |domain, tool, input| {
+                if tool == "guide" {
+                    let mut scope = domains::context(
+                        &self.session.home,
+                        self.job,
+                        &json!({"domains":[domain],"path":input["path"]}),
+                    )?;
+                    crate::trials::add_guidance(
+                        &self.session.home,
+                        &self.session.model,
+                        &mut scope,
+                    )?;
+                    self.current(context)?;
+                    return Ok(scope["guides"][0].take());
+                }
                 if domain == "session_mcp" {
                     let started = Instant::now();
                     let mut status = "blocked";
@@ -802,6 +816,7 @@ impl Session {
             );
             self.check_tool(&job, &context, cancel, "software", "read-file")?;
         }
+        let sharing_access = self.catalog_for(&job, &self.disabled, &self.model)?;
         let mut recent = self.handoff.take();
         let configured_model = context.scope["models"]["coordinator"]
             .as_str()
@@ -875,7 +890,7 @@ impl Session {
                 if !question.is_empty() || !answer.is_empty() {
                     recent
                         .get_or_insert_with(|| History {
-                            access: bridge.context.access.clone(),
+                            access: sharing_access,
                             revision: bridge.revision.clone(),
                             turns: Vec::new(),
                         })

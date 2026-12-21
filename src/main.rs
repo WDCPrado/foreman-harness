@@ -166,8 +166,11 @@ fn run(cmd: &str, mut args: Vec<String>) -> Result<Value> {
     }
     let data = match cmd {
         "profile" => return Ok(profile),
+        "eval" if args == ["--trial"] => input(&mut args)?,
         "eval" | "sync" | "improve" | "brain" | "" => json!({}),
-        "domain" | "workflow" if args.first().is_some_and(|a| a == "list") => json!({}),
+        "domain" | "workflow" if args.first().is_some_and(|a| a == "list" || a == "index") => {
+            json!({})
+        }
         _ => input(&mut args)?,
     };
     let sub = args.first().map(String::as_str).unwrap_or("");
@@ -210,8 +213,7 @@ fn run(cmd: &str, mut args: Vec<String>) -> Result<Value> {
             let name = data["name"].as_str().unwrap_or("");
             match sub {
                 "create" => skills::create(&home, &data, true),
-                "link" => skills::link(&home, name, &profile["clients"], true),
-                "adopt" => skills::adopt(&home, name),
+                "link" | "adopt" => flow::activate_skill(&home, &profile, name, sub == "adopt"),
                 _ => bail!("Usa skill create, link o adopt"),
             }
         }
@@ -252,7 +254,7 @@ fn hook(args: &[String]) -> Result<String> {
 }
 
 fn render_hook(args: &[String], home: &Path, data: &Value, jobs: &[Value]) -> Result<String> {
-    let mut text = String::from("[foreman] ");
+    let mut text = format!("[foreman] {}\n", domains::folders::RULE);
     if jobs.is_empty() {
         text.push_str("Sin encargo registrado en esta carpeta. Foreman es opcional. Si el usuario lo solicita, usa la skill foreman y fh execute create.");
         if let Some(prompt) = data["prompt"].as_str() {
@@ -284,6 +286,13 @@ fn render_hook(args: &[String], home: &Path, data: &Value, jobs: &[Value]) -> Re
         }
     }
     let codex = args.iter().any(|a| a == "--codex");
+    let client = if codex { "codex" } else { "claude" };
+    if let Ok(instruction) = trials::instructions(home, client, None) {
+        if !instruction.is_empty() {
+            text.push('\n');
+            text.push_str(&instruction);
+        }
+    }
     if orchestrator::native::enabled(home) {
         if let Ok(guide) = hook_guide(home, if codex { "codex" } else { "claude" }, data, jobs) {
             if !guide.is_empty() {
@@ -327,10 +336,17 @@ fn hook_guide(home: &Path, client: &str, data: &Value, jobs: &[Value]) -> Result
             .any(|dir| project_files::repository_id(dir).is_some());
         domains::route(home, data["prompt"].as_str().unwrap_or(""), None, repo)?
     };
+    let mut scope = json!({"domains":selected});
+    domains::folders::focus(home, &mut scope, data["prompt"].as_str().unwrap_or(""))?;
     ensure!(
-        selected.as_array().is_some_and(|ids| ids.len() == 1),
+        scope["domains"]
+            .as_array()
+            .is_some_and(|ids| ids.len() == 1),
         "Se necesita un solo dominio"
     );
-    let scope = domains::context(home, &json!({"domains":selected}), &json!({}))?;
+    if scope.get("guides").is_none() {
+        scope = domains::context(home, &scope, &json!({}))?;
+    }
+    trials::add_guidance(home, client, &mut scope)?;
     Ok(domains::guide_text(&scope))
 }

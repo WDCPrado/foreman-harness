@@ -66,4 +66,38 @@ Si se combinan dominios, Foreman compara sus elecciones para cada tarea. Una pre
 
 `fh eval` y `fh eval --weekly` comparten las comprobaciones. En `domainChecks` se comprueba que se puedan leer las instrucciones y validar los controles, las asignaciones y la estructura de los casos. En `tools` se comparan los resultados de las herramientas autorizadas con las salidas esperadas. Si falla un dominio, revisa su fila antes de cambiarlo. Las cuatro pruebas de dominio se ejecutan sin modelos ni consultas externas. Si autorizaste `count-bytes`, su comprobación independiente sí usa el [gateway local de OpenShell](openshell.md).
 
-El informe de Foreman es determinista para la misma configuración, historial, ventana temporal y resultados de herramientas. No encarga a un modelo crear, juzgar ni publicar skills. Para valorar la calidad de una instrucción hace falta comparar el desempeño con y sin ella en casos reservados. La evaluación de la estructura del archivo por sí sola no demuestra una mejora.
+Los resultados de las pruebas con modelos aparecen en [otra sección del informe](evals.md). Requieren registrar los casos con `fh eval --trial`.
+
+## Contexto por carpeta
+
+En el directorio privado de Foreman, cada carpeta de contexto describe su tema y enlaza a sus hijas. Un proyecto puede tener varios repositorios. Cada proceso vive en su propia carpeta.
+
+```text
+INDEX.md
+general/INDEX.md
+domains/
+  INDEX.md
+  software/
+    INDEX.md
+    GUIDE.md
+    proyectos/
+      INDEX.md
+      demo/
+        INDEX.md
+        pagos/
+          INDEX.md
+          devoluciones/
+            INDEX.md
+            assets/ejemplo.json
+```
+
+Escribe en cada nivel lo que comparten sus hijos. El índice del proyecto puede apuntar al README, las pruebas y el flujo de entrega que ya existen en el repo. Añade un `INDEX.md` o `GUIDE.md` a cada carpeta que deba ser visible. Usa nombres con letras minúsculas, números y guiones. `fh domain index` reconstruye los enlaces entre marcadores y conserva tus notas fuera del bloque. La instalación del dominio y la revisión semanal también actualizan los índices. `general/` es un mapa opcional de consulta local.
+
+```sh
+fh domain index
+fh context '{"work":"DEMO-1","path":"software/proyectos/demo/pagos/devoluciones"}'
+```
+
+El encargo debe tener asignado Software. Si conoces la ruta puedes pedirla completa en una sola consulta. Recibes las guías y el texto manual de los índices de esa rama, con enlaces a los hijos y recursos del último nivel. Los archivos adjuntos, la memoria privada y las ramas hermanas quedan fuera. El límite de la rama es 12 niveles y 64 KiB de texto.
+
+Cada cliente recibe la regla de navegación. En una sesión nativa la herramienta `software_guide` acepta `{}` para orientarse o `{"path":"software/proyectos/demo/pagos"}` para abrir una rama. El hook reconoce una ruta al comienzo del mensaje en un dominio asignado. Mencionar una carpeta dentro del pedido no selecciona esa rama. Las guías pueden llegar al proveedor del modelo. Mantén los datos privados en la memoria con sus permisos.

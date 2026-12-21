@@ -23,15 +23,15 @@
   },
   "linear": "Prepara argumentos para save_issue. create con title, description, type y criteria. start con work y card de la tarjeta pendiente. Relee la tarjeta antes de execute",
   "workflow": "list | add {name,steps}. Cada elemento es un id del perfil o una etapa con label, tools y extensions opcionales. Selecciona workflow al crear",
-  "domain": "list | init {id} | create {id,title,keywords,guide,steps?}. Añade --plan para anticipar archivos sin escribir",
+  "domain": "list | index | init {id} | create {id,title,keywords,guide,steps?}. Añade --plan para anticipar archivos sin escribir",
   "route": "{prompt} propone dominios instalados. {domains} permite elegirlos de forma explícita",
-  "context": "{work} carga solo las guías de los dominios del encargo",
-  "skill": "create {name,description,steps} | link {name} | adopt {name}. improve lista las propuestas locales",
+  "context": "{work} muestra los índices asignados. Con path, por ejemplo software/proyectos/demo, carga solo esa rama",
+  "skill": "create {name,description,steps} | link {name} | adopt {name}. adopt y link exigen una prueba favorable con eval --trial. improve lista las propuestas locales",
   "hook": "Para UserPromptSubmit de Claude o Codex (--codex). Lee el JSON del cliente por stdin y entrega los encargos abiertos de la carpeta",
   "sync": "Perfil software. Cierra los trabajos cuyo PR se mergeó o cerró, aunque ya no exista el worktree",
   "brain": "check diagnostica índices y enlaces del brain local",
   "remember": "{\"note\":\"...\"} agrega una nota al brain local. section y title son opcionales. Una memoria externa usa su propia herramienta",
   "memory": "read {work,domain} | propose por stdin {work,domain,note} | approve {work,domain,id}. Requiere dominio asignado y trabajo en curso",
   "run": "JSON por stdin {work,domain,tool,input}. Requiere trabajo activo y autorización del dominio. cash-flow, check-schedule y diff-stat calculan localmente. search-papers envía input.query a Crossref. count-bytes requiere OpenShell",
-  "eval": "Revisa las adaptaciones del perfil, prueba los casos locales habilitados y compara los últimos siete días con la semana anterior, sin llamar a modelos. --weekly guarda evaluation.json en el directorio privado"
+  "eval": "Sin opciones revisa el historial y las pruebas locales. --trial recibe por stdin el candidato y los casos para comparar con y sin ayuda en cada CLI. --weekly repite las pruebas registradas con modelos y guarda evaluation.json"
 }

@@ -514,7 +514,9 @@ fn execute_in(
     if let Some(advice) =
         crate::skills::recommendation(home, action, step.as_str().unwrap_or("entry"))?
     {
-        event["advice"] = advice["name"].clone();
+        if crate::trials::advised(home, text(&advice, "name"), actor()) {
+            event["advice"] = advice["name"].clone();
+        }
     }
     let result = transition(
         home,
@@ -831,7 +833,18 @@ fn managed(
             ),
             ("run", []) => (
                 crate::sandbox::action(input).to_string(),
-                crate::sandbox::run(home, &job, input, &|| Ok(())),
+                (|| {
+                    let client = actor();
+                    let domain = text(input, "domain");
+                    let tool = text(input, "tool");
+                    if client != "cli" && crate::specialties::find(domain, tool).is_some() {
+                        require(
+                            crate::trials::allows_tool(home, domain, tool, client)?,
+                            "Herramienta inactiva para este cliente",
+                        )?;
+                    }
+                    crate::sandbox::run(home, &job, input, &|| Ok(()))
+                })(),
             ),
             _ => (
                 cmd.to_string(),
@@ -865,13 +878,32 @@ fn managed(
     }
 }
 
-fn evaluate(home: &Path, db: &Connection, args: &[String]) -> Result<Value> {
+pub(crate) fn activate_skill(
+    home: &Path,
+    profile: &Value,
+    name: &str,
+    adopt: bool,
+) -> Result<Value> {
+    crate::trials::activate_skill(home, profile, &history(&open(home)?, None)?, name, adopt)
+}
+
+fn evaluate(
+    home: &Path,
+    profile: &Value,
+    db: &Connection,
+    args: &[String],
+    input: &Value,
+) -> Result<Value> {
+    let events = history(db, None)?;
+    if args == ["--trial"] {
+        return crate::trials::trial(home, profile, &events, input);
+    }
     require(
         args.is_empty() || args == ["--weekly"],
-        "Usa fh eval o fh eval --weekly",
+        "Usa fh eval, fh eval --trial o fh eval --weekly",
     )?;
     let tools = crate::sandbox::checks(home)?;
-    let mut report = crate::evaluation::report(home, &history(db, None)?, &tools)?;
+    let mut report = crate::evaluation::report(home, &events, &tools)?;
     let example = json!({"work":"FH-CHECK","title":"Prueba","status":"In Progress","step":"check","actions":["complete"]});
     let mut hooks = Vec::new();
     for (client, args) in [("codex", vec!["--codex".into()]), ("claude", vec![])] {
@@ -905,6 +937,19 @@ fn evaluate(home: &Path, db: &Connection, args: &[String]) -> Result<Value> {
         report["recommendation"] = json!("review");
     }
     crate::specialties::diagnostics(home, &mut report)?;
+    if !args.is_empty() && crate::domains::folders::rebuild(home).is_err() {
+        report["recommendation"] = json!("review");
+        report["diagnostics"]["indexesIncomplete"] = json!(true);
+    }
+    let trials = crate::trials::report(home, profile, &events, !args.is_empty())
+        .unwrap_or_else(|_| vec![json!({"decision":"observe","reason":"invalid_registry"})]);
+    if trials
+        .iter()
+        .any(|t| t["decision"] == "observe" || t["decision"] == "revise")
+    {
+        report["recommendation"] = json!("review");
+    }
+    report["trials"] = json!(trials);
     if !args.is_empty() {
         use std::io::Write;
         let file = home.join("evaluation.json");
@@ -946,7 +991,9 @@ pub fn command(
                 if let Some(item) =
                     crate::skills::recommendation(home, action.as_str().unwrap_or(""), step)?
                 {
-                    advice.push(item);
+                    if crate::trials::advised(home, text(&item, "name"), actor()) {
+                        advice.push(item);
+                    }
                 }
             }
             view["history"] = json!(history(&db, Some(work))?);
@@ -954,7 +1001,7 @@ pub fn command(
             Ok(view)
         }
         "memory" | "run" => managed(home, &db, cmd, args, input),
-        "eval" => evaluate(home, &db, args),
+        "eval" => evaluate(home, profile, &db, args, input),
         "execute" => execute(home, &mut db, profile, input),
         "context" => {
             require(!text(input, "work").is_empty(), "Indica el ID del trabajo")?;

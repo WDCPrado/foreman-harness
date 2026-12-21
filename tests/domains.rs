@@ -433,7 +433,14 @@ fn plan_no_escribe_e_instalar_solo_crea_la_plantilla_elegida() {
     f.run(&["domain", "init", "--plan"], json!({"id":"finance"}));
     assert!(restricciones_conservacion(&before, &snapshot(f.root.path())).is_empty());
     f.instalar(&["finance"]);
-    assert_eq!(fs::read_dir(f.home.join("domains")).unwrap().count(), 1);
+    let entries = fs::read_dir(f.home.join("domains"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        entries,
+        BTreeSet::from(["INDEX.md".to_owned(), "finance".to_owned()])
+    );
     for file in ["domain.json", "GUIDE.md", "brain/MEMORY.md"] {
         let content = fs::read_to_string(f.dominio("finance").join(file)).unwrap();
         assert!(!content.trim().is_empty(), "Falta {file}");
@@ -620,7 +627,14 @@ fn animacion_admite_plan_creacion_privada_y_coincidencia_de_frase() {
         .unwrap()
         .trim()
         .is_empty());
-    assert_eq!(fs::read_dir(f.home.join("domains")).unwrap().count(), 1);
+    let entries = fs::read_dir(f.home.join("domains"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        entries,
+        BTreeSet::from(["INDEX.md".to_owned(), "animation".to_owned()])
+    );
     assert_eq!(fs::read_dir(&f.cwd).unwrap().count(), 0);
     assert_eq!(
         f.run(&["domain", "list"], json!({}))["installed"],
@@ -1446,4 +1460,51 @@ fn un_indice_enlazado_nunca_se_escribe_ni_se_entrega() {
         json!({"work":"CTX-CARPETAS","path":"finance/cierre/ventas"}),
     ));
     assert_eq!(fs::read_to_string(target).unwrap(), "PROTEGIDO");
+}
+
+#[test]
+fn mencionar_una_rama_no_la_carga_y_una_ruta_explicita_solo_abre_esa_rama() {
+    let f = entorno_contexto_carpetas();
+    let file = f.home.join("profile.json");
+    let mut profile: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    profile["clients"] = json!(["codex", "claude"]);
+    fs::write(&file, profile.to_string()).unwrap();
+    fs::create_dir(f.home.join("native")).unwrap();
+    let hook = |prompt: &str| {
+        f.run(&["hook", "--codex"], json!({"cwd":f.cwd,"prompt":prompt}))["hookSpecificOutput"]
+            ["additionalContext"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let general = hook("Revisa el cierre, no abras ventas");
+    assert!(!general.contains("GUIA-"), "{general}");
+    assert!(!general.contains("GUIA-VENTAS-PUBLICA"));
+    let specific = hook("finance/cierre/ventas: revisa solo esta rama");
+    assert!(specific.contains("GUIA-VENTAS-PUBLICA"), "{specific}");
+    assert!(!specific.contains("GUIA-COMPRAS-HERMANA"));
+    assert!(!specific.contains("GUIA-SOFTWARE-HERMANO"));
+}
+
+#[test]
+fn el_mapa_general_y_el_de_dominios_indexan_solo_su_nivel_y_preservan_las_notas() {
+    let f = entorno_contexto_carpetas();
+    let general = f.home.join("general");
+    fs::create_dir_all(general.join("personas")).unwrap();
+    fs::write(general.join("INDEX.md"), "Preferencias de prueba").unwrap();
+    fs::write(general.join("personas/INDEX.md"), "DETALLE_GENERAL").unwrap();
+    f.run(&["domain", "index"], json!({}));
+    let root = fs::read_to_string(f.home.join("INDEX.md")).unwrap();
+    assert!(root.contains("general/INDEX.md"));
+    assert!(root.contains("domains/INDEX.md"));
+    assert!(!root.contains("DETALLE_GENERAL"));
+    let general = fs::read_to_string(general.join("INDEX.md")).unwrap();
+    assert!(general.contains("personas/INDEX.md") && general.contains("Preferencias de prueba"));
+    let domains = fs::read_to_string(f.home.join("domains/INDEX.md")).unwrap();
+    assert!(domains.contains("finance/INDEX.md") && !domains.contains("cierre"));
+    let ctx = f.run(
+        &["context"],
+        json!({"work":"CTX-CARPETAS","path":"finance/cierre"}),
+    );
+    assert!(!ctx.to_string().contains("DETALLE_GENERAL"));
 }

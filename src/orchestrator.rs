@@ -823,7 +823,18 @@ impl Session {
     }
 
     fn catalog(&self, job: &Value, disabled: &BTreeSet<String>) -> Result<Access> {
-        self.catalog_for(job, disabled, &self.model)
+        let mut access = self.catalog_for(job, disabled, &self.model)?;
+        // El eval elige qué ofrecer. Los permisos reales con que se comprueba
+        // el traspaso siguen dependiendo de la política, no del resultado del eval.
+        for (id, tools) in access.tools.as_object_mut().context("Falta el catálogo")? {
+            if let Some(spec) = crate::specialties::for_domain(id) {
+                if !crate::trials::allows_tool(&self.home, id, spec.tool, &self.model)? {
+                    tools.as_array_mut().unwrap().retain(|t| t != spec.tool);
+                    access.automatic.remove(&(id.clone(), spec.tool.into()));
+                }
+            }
+        }
+        Ok(access)
     }
 
     fn catalog_for(
@@ -964,6 +975,7 @@ impl Session {
                 }
             }
         }
+        crate::trials::add_guidance(&self.home, &self.model, &mut scope)?;
         scope["skills"] = skills;
         scope["models"] = self.assignments(&job["domains"])?;
         Ok(InferenceContext { scope, access })
@@ -1130,11 +1142,19 @@ impl Session {
         } else {
             MAX_CALLS
         };
+        let mut focused = context.scope.clone();
+        let original = &context.scope["guides"];
+        domains::folders::focus(&self.home, &mut focused, text)?;
+        if focused["guides"] != *original {
+            crate::trials::add_guidance(&self.home, &self.model, &mut focused)?;
+        }
+        let global = crate::trials::instructions(&self.home, &self.model, None)?;
+        let rule = domains::folders::RULE;
         while calls < max_calls {
-            let input = json!({"guides":context.scope["guides"],"skills":context.scope["skills"],"step":job["step"],"catalog":context.access.tools,
+            let input = json!({"guides":focused["guides"],"skills":context.scope["skills"],"step":job["step"],"catalog":context.access.tools,
                 "previous":self.previous.as_ref().map(|h|&h.turns),"request":text,"results":results,
                 "budget":{"callsRemaining":max_calls-calls,"delegationsRemaining":MAX_DELEGATIONS-delegations}});
-            let mut prompt = format!("{INSTRUCTION}\n{input}");
+            let mut prompt = format!("{rule}\n{global}\n{INSTRUCTION}\n{input}");
             if prompt.len() > crate::inference::MAX_PROMPT {
                 let mut compacted = 0;
                 // El último resultado es la respuesta a la llamada en curso.
@@ -1154,7 +1174,7 @@ impl Session {
                     compacted += 1;
                     let mut reduced = input.clone();
                     reduced["results"] = json!(results);
-                    prompt = format!("{INSTRUCTION}\n{reduced}");
+                    prompt = format!("{rule}\n{global}\n{INSTRUCTION}\n{reduced}");
                     if prompt.len() <= crate::inference::MAX_PROMPT {
                         break;
                     }

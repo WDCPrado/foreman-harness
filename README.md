@@ -201,7 +201,7 @@ fh query '{"work":"P-2"}'
 
 Un `workflow` o `code` explícito conserva sus verificaciones. En su ausencia, un dominio único con etapas aporta el flujo. Para varios dominios o si faltan etapas se conserva la secuencia del perfil. Para ajustar la selección durante el trabajo usa `fh execute` con `action` igual a `domains`, el ID `work`, el `step` actual y la lista `domains`. Queda registrado sin cambiar la etapa ni reescribir el historial.
 
-`fh context` solo devuelve guías asignadas. Puedes acotar la lista. Pedir otra guía o una memoria se rechaza. `fh remember` es solo para la memoria general. Los límites se aplican en el CLI. El usuario local sigue controlando sus archivos, los permisos de los clientes y los cambios en la selección. El motor comprueba la presencia de evidencia declarada, sin evaluar la veracidad de esa declaración.
+Con [los índices por carpeta](docs/domains.md#contexto-por-carpeta), `fh context` devuelve las guías asignadas y permite seleccionar una ruta concreta con `path`. Puedes acotar la lista. Pedir otra guía o una memoria se rechaza. `fh remember` es solo para la memoria general. Los límites se aplican en el CLI. El usuario local sigue controlando sus archivos, los permisos de los clientes y los cambios en la selección. El motor comprueba la presencia de evidencia declarada, sin evaluar la veracidad de esa declaración.
 
 ## Un encargo de diseño
 
@@ -253,11 +253,13 @@ Si seleccionas otra carpeta de memoria local con `brainPath`, su índice queda c
 
 ```sh
 fh skill create '{"name":"revisar-cartel","description":"Revisar artes finales antes de imprimir un cartel.","steps":["Compara el tamaño con la orden.","Verifica el sangrado y las fuentes."]}'
+# Prepara primero los ejemplos descritos en docs/evals.md
+fh eval --trial < casos-cartel.json
 fh skill link '{"name":"revisar-cartel"}'
 fh improve
 ```
 
-Una misma acción bloqueada o fallida en la misma etapa de dos trabajos distintos genera una propuesta local. En la siguiente consulta del paso aparece una pauta preventiva. La siguiente ejecución registra la sugerencia disponible y el resultado. Las propuestas usan instrucciones predefinidas, sin copiar los errores. Lee el archivo indicado por `fh improve` antes de usar `fh skill adopt` con su `name`. El enlace a los clientes se pide por separado con `fh skill link`. Las skills existentes se conservan.
+Una misma acción bloqueada o fallida en la misma etapa de dos trabajos distintos genera una propuesta local. Al probar, aprobar y enlazar la propuesta aparece una pauta preventiva para el cliente seleccionado. La siguiente ejecución registra la sugerencia disponible y el resultado. Las propuestas usan instrucciones predefinidas, sin copiar los errores. Lee el archivo indicado por `fh improve` y comprueba la mejora con [una prueba por cliente](docs/evals.md) antes de usar `fh skill adopt` con su `name`. El enlace a los clientes se pide por separado con `fh skill link`. Las skills existentes se conservan.
 
 ### Memoria y permisos por dominio
 
@@ -318,7 +320,7 @@ La propuesta permanece en el directorio privado. Aprobar dos veces no duplica el
 - **Hooks y herramientas.** Se prueba el formato del recordatorio de Codex y de Claude con un encargo ficticio. El campo `adapters` indica qué falta en cada cliente habilitado. Comprueba la configuración de `UserPromptSubmit`, los [hooks compartidos declarados](docs/linear-acp.md#hooks-compartidos) y los adaptadores ACP instalados. Es una inspección estática. Para comprobar que los clientes cargan las reglas hay que abrirlos. Cada especialidad autorizada ejecuta [casos locales con salidas conocidas](docs/domains.md#skills-controles-y-evaluación). La prueba de `count-bytes` usa OpenShell si está autorizado. Una política defectuosa se informa sin detener las demás.
 - **Decisión.** Reproduce el fallo con un caso pequeño. Si el resultado esperado es exacto, usa una herramienta o una validación. Si se repite un procedimiento que requiere criterio, prueba una skill. Un hook sirve cuando la comprobación depende de un evento del cliente. Prueba el cambio con el mismo caso y con otro que antes funcionaba. Si falla, conserva la versión anterior y ajusta el borrador. Retira una pieza solo tras comprobar que no empeora los casos que cubría.
 
-`fh eval --weekly` reemplaza el informe local de forma atómica, con permisos 0600. No modifica permisos ni publica, adopta o elimina skills. El historial de trabajo puede contener las evidencias que declaraste. Las operaciones de memoria y de herramientas registran metadatos sin copiar sus entradas al evento. Los informes agregados omiten notas, identificadores de encargo, argumentos y errores libres.
+`fh eval --weekly` reemplaza el informe local de forma atómica, con permisos 0600. Repite con modelos las [pruebas registradas](docs/evals.md), actualiza los índices y ajusta las ayudas según el resultado de cada cliente. Solo gestiona los enlaces de skills que ya publicaste con Foreman. El historial de trabajo puede contener las evidencias que declaraste. Las operaciones de memoria y de herramientas registran metadatos sin copiar sus entradas al evento. Los informes agregados omiten notas, identificadores de encargo, argumentos y errores libres.
 
 Para habilitar el diagnóstico en Linux con systemd de usuario y la ubicación predeterminada de `fh`, ejecuta desde el repositorio lo siguiente. Si usas un `FH_HOME` personalizado, configura esa variable también en la unidad de usuario.
 
