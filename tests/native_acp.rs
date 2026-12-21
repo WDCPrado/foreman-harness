@@ -2297,3 +2297,5 @@ fn fh039_un_cierre_abrupto_no_deja_auxiliares_del_adaptador() {
         thread::sleep(Duration::from_millis(10));
     }
 }
+
+include!("cases/folders_fh041.rs");

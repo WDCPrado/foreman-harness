@@ -1,5 +1,5 @@
 //! Memoria distribuible por dominio. No consulta el brain general ni perfiles personales.
-use crate::{domains, safe};
+use crate::{domains, project_files, safe};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -7,7 +7,7 @@ use std::{
     fs::{File, OpenOptions},
     io::{Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 const NOTE_LIMIT: usize = 16 * 1024;
@@ -44,6 +44,10 @@ fn permitted(policy: &Value, permission: &str, actor: &str) -> Result<()> {
 }
 
 fn read(path: &Path, limit: usize) -> Result<String> {
+    read_private(path, limit, false)
+}
+
+fn read_private(path: &Path, limit: usize, exact_mode: bool) -> Result<String> {
     ensure!(safe::file_exists(path)?, "Falta un archivo de memoria");
     let file = OpenOptions::new()
         .read(true)
@@ -55,6 +59,7 @@ fn read(path: &Path, limit: usize) -> Result<String> {
             && meta.nlink() == 1
             && meta.uid() == unsafe { libc::geteuid() }
             && meta.mode() & 0o077 == 0
+            && (!exact_mode || meta.mode() & 0o7777 == 0o600)
             && meta.len() <= limit as u64,
         "Archivo de memoria inseguro o demasiado grande"
     );
@@ -64,7 +69,12 @@ fn read(path: &Path, limit: usize) -> Result<String> {
     String::from_utf8(bytes).context("Memoria con texto inválido")
 }
 
-fn atomic(path: &Path, content: &str, publication: &mut safe::Publication<'_>) -> Result<()> {
+fn atomic(
+    path: &Path,
+    content: &str,
+    publication: &mut safe::Publication<'_>,
+    revalidate: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     safe::file_exists(path)?;
     let parent = path.parent().context("Ruta de memoria inválida")?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
@@ -73,6 +83,7 @@ fn atomic(path: &Path, content: &str, publication: &mut safe::Publication<'_>) -
     #[cfg(test)]
     crate::project_files::commit_hook("before-proposal");
     publication.publish(|| {
+        revalidate()?;
         temp.persist(path)?;
         Ok(())
     })?;
@@ -90,11 +101,91 @@ fn proposal_id(work: &str, domain: &str, note: &str) -> String {
     )
 }
 
+// El destino histórico conserva su identidad; las ramas agregan la ruta al id.
+fn scoped_id(work: &str, domain: &str, path: Option<&str>, note: &str) -> String {
+    match path {
+        None => proposal_id(work, domain, note),
+        Some(path) => format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&json!([work, domain, path, note])).unwrap())
+        ),
+    }
+}
+
+fn branch_path<'a>(input: &'a Value, domain: &str) -> Result<Option<&'a str>> {
+    input
+        .get("path")
+        .map(|_| field(input, "path", 4096))
+        .transpose()
+        .map(|path| path.filter(|p| *p != domain))
+}
+
+// El diálogo y la operación comprueban la misma ruta. El primero usa
+// el acceso efectivo del chat y la segunda vuelve a consultar la política.
+pub(crate) fn validate_branch(
+    home: &Path,
+    job: &Value,
+    domain: &str,
+    path: &str,
+    project: impl FnOnce() -> Option<String>,
+) -> Result<()> {
+    let mut parts = path.split('/');
+    ensure!(parts.next() == Some(domain), "Ruta ajena al dominio");
+    if domain == "software" && parts.next() == Some("proyectos") {
+        let id = parts.next().context("Falta seleccionar el proyecto")?;
+        ensure!(
+            project().as_deref() == Some(id),
+            "Proyecto ajeno o sin permiso"
+        );
+    }
+    domains::context(home, job, &json!({"path":path}))?;
+    Ok(())
+}
+
+fn destination(
+    home: &Path,
+    job: &Value,
+    domain: &str,
+    branch: Option<&str>,
+    policy: &Value,
+    actor: &str,
+) -> Result<PathBuf> {
+    let folder = domains::memory_folder(home, domain)?;
+    let Some(branch) = branch else {
+        let brain = folder.join("brain");
+        domains::memory_dir(&brain)?;
+        return Ok(brain.join("MEMORY.md"));
+    };
+    validate_branch(home, job, domain, branch, || {
+        let root = Path::new(job["root"].as_str()?);
+        project_files::project_index(root, policy, actor)
+    })?;
+    let mut target = folder;
+    for part in branch.split('/').skip(1) {
+        target.push(part);
+        domains::memory_dir(&target)?;
+    }
+    Ok(target.join("MEMORY.md"))
+}
+
+fn memory_snapshot(path: &Path, branch: Option<&str>) -> Result<Option<String>> {
+    if branch.is_some() && !safe::file_exists(path)? {
+        Ok(None)
+    } else {
+        Ok(Some(read_private(path, INDEX_LIMIT, branch.is_some())?))
+    }
+}
+
+fn memory_content(path: &Path, branch: Option<&str>) -> Result<String> {
+    Ok(memory_snapshot(path, branch)?.unwrap_or_default())
+}
+
 // Solo existe en memoria y nunca se serializa en el historial del trabajo.
 #[derive(Debug)]
 pub struct Confirmation {
     work: String,
     domain: String,
+    destination: PathBuf,
     note: String,
     id: String,
 }
@@ -110,6 +201,7 @@ impl Confirmation {
         let Self {
             work,
             domain,
+            destination,
             note,
             id,
         } = self;
@@ -121,7 +213,8 @@ impl Confirmation {
             .context("Esta política requiere confirmación en una terminal local")?;
         writeln!(
             tty,
-            "Memoria de {domain}, trabajo {work}. Propuesta {note:?}"
+            "Memoria de {domain}, destino {}, trabajo {work}. Propuesta {note:?}",
+            destination.display()
         )?;
         write!(tty, "Escribe el código {} para guardarla: ", &id[..8])?;
         tty.flush()?;
@@ -169,14 +262,17 @@ pub fn apply_checked(
     publication: &mut safe::Publication<'_>,
 ) -> Result<Value> {
     let keys: &[&str] = match sub {
-        "propose" => &["work", "domain", "note"],
+        "propose" => &["work", "domain", "note", "path"],
         "approve" => &["work", "domain", "id"],
-        "read" => &["work", "domain"],
+        "read" => &["work", "domain", "path"],
         _ => anyhow::bail!("Usa memory propose, approve o read"),
     };
     let object = input.as_object().context("La entrada debe ser un objeto")?;
     ensure!(
-        object.len() == keys.len() && object.keys().all(|k| keys.contains(&k.as_str())),
+        keys.iter()
+            .filter(|k| **k != "path")
+            .all(|k| object.contains_key(*k))
+            && object.keys().all(|k| keys.contains(&k.as_str())),
         "Campos de memoria inesperados o ausentes"
     );
     let work = field(input, "work", 128)?;
@@ -196,17 +292,19 @@ pub fn apply_checked(
         "propose" => "proposers",
         _ => "writers",
     };
-    permitted(&domains::policy(home, domain)?, permission, actor)?;
+    let policy = domains::policy(home, domain)?;
+    permitted(&policy, permission, actor)?;
+    let branch = branch_path(input, domain)?;
     let folder = domains::memory_folder(home, domain)?;
-    let brain = folder.join("brain");
-    domains::memory_dir(&brain)?;
-    ensure!(
-        !brain.join(".git").is_symlink() && !brain.join(".git").try_exists()?,
-        "La memoria del dominio debe quedar fuera de Git"
-    );
-    let index = brain.join("MEMORY.md");
-    if sub == "read" {
-        return Ok(json!({"domain":domain,"content":read(&index, INDEX_LIMIT)?}));
+    if sub != "approve" {
+        let index = destination(home, job, domain, branch, &policy, actor)?;
+        if sub == "read" {
+            return Ok(json!({"domain":domain,"content":memory_content(&index, branch)?}));
+        }
+        // Una propuesta tampoco acepta una memoria existente insegura.
+        if branch.is_some() {
+            memory_content(&index, branch)?;
+        }
     }
     let note = if sub == "propose" {
         Some(field(input, "note", NOTE_LIMIT)?)
@@ -214,7 +312,7 @@ pub fn apply_checked(
         None
     };
     let id = if let Some(note) = note {
-        proposal_id(work, domain, note)
+        scoped_id(work, domain, branch, note)
     } else {
         let id = field(input, "id", 64)?;
         ensure!(
@@ -263,7 +361,14 @@ pub fn apply_checked(
     );
     let path = pending.join(format!("{id}.json"));
     if let Some(note) = note {
-        let record = json!({"work":work,"domain":domain,"note":note});
+        let index = destination(home, job, domain, branch, &policy, actor)?;
+        if branch.is_some() {
+            memory_content(&index, branch)?;
+        }
+        let mut record = json!({"work":work,"domain":domain,"note":note});
+        if let Some(branch) = branch {
+            record["path"] = json!(branch);
+        }
         if safe::file_exists(&path)? {
             let previous: Value =
                 serde_json::from_str(&read(&path, RECORD_LIMIT)?).context("Propuesta inválida")?;
@@ -273,6 +378,15 @@ pub fn apply_checked(
                 &path,
                 &(serde_json::to_string(&record)? + "\n"),
                 publication,
+                || {
+                    let policy = domains::policy(home, domain)?;
+                    permitted(&policy, permission, actor)?;
+                    let target = destination(home, job, domain, branch, &policy, actor)?;
+                    if branch.is_some() {
+                        memory_content(&target, branch)?;
+                    }
+                    Ok(())
+                },
             )?;
         }
         return Ok(json!({"id":id,"status":"pending"}));
@@ -280,18 +394,32 @@ pub fn apply_checked(
     let record: Value =
         serde_json::from_str(&read(&path, RECORD_LIMIT)?).context("Propuesta inválida")?;
     ensure!(
-        record.as_object().is_some_and(|o| o.len() == 3)
+        record
+            .as_object()
+            .is_some_and(|o| o.len() == if o.contains_key("path") { 4 } else { 3 }
+                && o.keys()
+                    .all(|k| matches!(k.as_str(), "work" | "domain" | "note" | "path")))
             && record["work"] == work
             && record["domain"] == domain,
         "La propuesta no pertenece al trabajo y dominio"
     );
+    let branch = branch_path(&record, domain)?;
     let note = field(&record, "note", NOTE_LIMIT)?;
     ensure!(
-        proposal_id(work, domain, note) == id,
+        scoped_id(work, domain, branch, note) == id,
         "La propuesta no coincide con su identificador"
     );
-    let mut content = read(&index, INDEX_LIMIT)?;
-    let marker = format!("<!-- fh-memory:{id} -->");
+    let index = destination(home, job, domain, branch, &policy, actor)?;
+    let previous = memory_snapshot(&index, branch)?;
+    let mut content = previous.clone().unwrap_or_default();
+    // El registro pertenece al trabajo, pero la nota aprobada pertenece a la
+    // rama: reproponer desde otro trabajo no la publica por segunda vez.
+    let marker_id = if branch.is_some() {
+        scoped_id("", domain, branch, note)
+    } else {
+        id.clone()
+    };
+    let marker = format!("<!-- fh-memory:{marker_id} -->");
     if !content.lines().any(|line| line == marker) {
         if actor == "cli" && policy["memory"]["confirmCli"] == true {
             match approval {
@@ -299,6 +427,7 @@ pub fn apply_checked(
                     return Err(Confirmation {
                         work: work.into(),
                         domain: domain.into(),
+                        destination: index.clone(),
                         note: note.into(),
                         id: id.clone(),
                     }
@@ -319,7 +448,21 @@ pub fn apply_checked(
             content.len() <= INDEX_LIMIT,
             "El índice de memoria supera el límite"
         );
-        atomic(&index, &content, publication)?;
+        atomic(&index, &content, publication, || {
+            let current = domains::policy(home, domain)?;
+            permitted(&current, permission, actor)?;
+            ensure!(
+                !(actor == "cli" && current["memory"]["confirmCli"] == true)
+                    || approval == Some(true),
+                "La política requiere confirmación local"
+            );
+            let target = destination(home, job, domain, branch, &current, actor)?;
+            ensure!(
+                memory_snapshot(&target, branch)? == previous,
+                "La memoria cambió antes de publicar; vuelve a aprobar la propuesta"
+            );
+            Ok(())
+        })?;
     }
     Ok(json!({"id":id,"status":"approved"}))
 }
@@ -490,6 +633,157 @@ mod tests {
             approval["work"] = json!("OTRO");
             assert!(command(h, &other, "approve", &approval, "cli").is_err());
         });
+    }
+
+    #[test]
+    fn reproponer_la_misma_nota_desde_otro_trabajo_no_duplica_la_rama() {
+        sandbox(
+            "reproponer_la_misma_nota_desde_otro_trabajo_no_duplica_la_rama",
+            |h| {
+                let mut job = init(h);
+                let branch = h.join("domains/software/decisiones");
+                safe::dir(&branch, true).unwrap();
+                safe::write_once(&branch.join("GUIDE.md"), "Decisiones").unwrap();
+                let mut data = input();
+                data["path"] = json!("software/decisiones");
+                data["note"] = json!("Una decisión para esta rama");
+                let mut ids = Vec::new();
+                for work in ["FH-TEST", "OTRO"] {
+                    job["work"] = json!(work);
+                    data["work"] = json!(work);
+                    let proposal = command(h, &job, "propose", &data, "codex").unwrap();
+                    let approval = json!({"work":work,"domain":"software","id":proposal["id"]});
+                    assert_eq!(
+                        command(h, &job, "approve", &approval, "cli").unwrap()["status"],
+                        "approved"
+                    );
+                    ids.push(proposal["id"].clone());
+                }
+                assert_ne!(ids[0], ids[1]);
+                let content = read(&branch.join("MEMORY.md"), INDEX_LIMIT).unwrap();
+                assert_eq!(
+                    content.matches("> Una decisión para esta rama\n").count(),
+                    1
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn revocar_al_publicar_impide_crear_la_memoria_de_rama() {
+        sandbox("revocar_al_publicar_impide_crear_la_memoria_de_rama", |h| {
+            let job = init(h);
+            let branch = h.join("domains/software/decisiones");
+            safe::dir(&branch, true).unwrap();
+            safe::write_once(&branch.join("GUIDE.md"), "Decisiones").unwrap();
+            let proposal = command(h, &job, "propose", &json!({
+                "work":"FH-TEST", "domain":"software", "path":"software/decisiones", "note":"Revocable"
+            }), "codex").unwrap();
+            let mut policy = domains::policy(h, "software").unwrap();
+            policy["memory"]["writers"] = json!([]);
+            let revoke = || {
+                fs::write(h.join("domains/software/policy.json"), policy.to_string())?;
+                Ok(())
+            };
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let mut publication = safe::Publication::new(&cancel).revalidate(&revoke);
+            assert!(apply_checked(
+                h,
+                &job,
+                "approve",
+                &json!({
+                    "work":"FH-TEST", "domain":"software", "id":proposal["id"]
+                }),
+                "cli",
+                None,
+                &mut publication
+            )
+            .is_err());
+            assert!(!publication.applied());
+            assert!(!branch.join("MEMORY.md").exists());
+        });
+    }
+
+    #[test]
+    fn una_edicion_externa_antes_de_publicar_aborta_y_conserva_la_edicion() {
+        sandbox(
+            "una_edicion_externa_antes_de_publicar_aborta_y_conserva_la_edicion",
+            |h| {
+                let job = init(h);
+                let branch = h.join("domains/software/decisiones");
+                safe::dir(&branch, true).unwrap();
+                safe::write_once(&branch.join("GUIDE.md"), "Decisiones").unwrap();
+                // Ausente → vacío y vacío → ausente también son cambios de estado.
+                for (before, after) in [
+                    (None, Some("")),
+                    (Some(""), None),
+                    (Some("Anterior"), Some("Edición externa")),
+                ] {
+                    let target = branch.join("MEMORY.md");
+                    if target.exists() {
+                        fs::remove_file(&target).unwrap();
+                    }
+                    if let Some(before) = before {
+                        safe::write_once(&target, before).unwrap();
+                    }
+                    let proposal = command(h, &job, "propose", &json!({
+                    "work":"FH-TEST", "domain":"software", "path":"software/decisiones", "note":"No sobrescribir"
+                }), "codex").unwrap();
+                    let edit = || {
+                        if let Some(after) = after {
+                            if target.exists() {
+                                fs::write(&target, after)?;
+                            } else {
+                                safe::write_once(&target, after)?;
+                            }
+                        } else {
+                            fs::remove_file(&target)?;
+                        }
+                        Ok(())
+                    };
+                    let cancel = std::sync::atomic::AtomicBool::new(false);
+                    let mut publication = safe::Publication::new(&cancel).revalidate(&edit);
+                    let result = apply_checked(
+                        h,
+                        &job,
+                        "approve",
+                        &json!({
+                            "work":"FH-TEST", "domain":"software", "id":proposal["id"]
+                        }),
+                        "cli",
+                        None,
+                        &mut publication,
+                    );
+                    assert!(
+                        result.is_err(),
+                        "Se sobrescribió un cambio externo: {before:?} → {after:?}"
+                    );
+                    assert!(!publication.applied());
+                    assert_eq!(target.exists(), after.is_some());
+                    if let Some(after) = after {
+                        assert_eq!(read(&target, INDEX_LIMIT).unwrap(), after);
+                    }
+                    // El rechazo deja la propuesta pendiente: reintentar la aprueba
+                    // a partir de la edición nueva, conservándola.
+                    assert_eq!(
+                        command(
+                            h,
+                            &job,
+                            "approve",
+                            &json!({
+                                "work":"FH-TEST", "domain":"software", "id":proposal["id"]
+                            }),
+                            "cli"
+                        )
+                        .unwrap()["status"],
+                        "approved"
+                    );
+                    let content = read(&target, INDEX_LIMIT).unwrap();
+                    assert!(content.starts_with(after.unwrap_or_default()));
+                    assert_eq!(content.matches("> No sobrescribir\n").count(), 1);
+                }
+            },
+        );
     }
 
     #[test]

@@ -31,7 +31,7 @@
   "sync": "Perfil software. Cierra los trabajos cuyo PR se mergeó o cerró, aunque ya no exista el worktree",
   "brain": "check diagnostica índices y enlaces del brain local",
   "remember": "{\"note\":\"...\"} agrega una nota al brain local. section y title son opcionales. Una memoria externa usa su propia herramienta",
-  "memory": "read {work,domain} | propose por stdin {work,domain,note} | approve {work,domain,id}. Requiere dominio asignado y trabajo en curso",
+  "memory": "read {work,domain} | propose por stdin {work,domain,note} | approve {work,domain,id}. read y propose aceptan path opcional desde el dominio. Requiere dominio asignado y trabajo en curso",
   "run": "JSON por stdin {work,domain,tool,input}. Requiere trabajo activo y autorización del dominio. cash-flow, check-schedule y diff-stat calculan localmente. search-papers envía input.query a Crossref. count-bytes requiere OpenShell",
   "eval": "Sin opciones revisa el historial y las pruebas locales. --trial recibe por stdin el candidato y los casos para comparar con y sin ayuda en cada CLI. --weekly repite las pruebas registradas con modelos y guarda evaluation.json"
 }

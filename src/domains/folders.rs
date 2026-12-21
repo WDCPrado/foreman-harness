@@ -2,7 +2,7 @@
 use super::*;
 use std::io::Write;
 
-pub(crate) const RULE:&str="Empieza por el índice del dominio relevante. Sigue únicamente las carpetas de la tarea y abre sus recursos según los necesites. Al cambiar de tema vuelve al índice. Consulta el proyecto activo solo si corresponde al pedido.";
+pub(crate) const RULE:&str="Empieza por el índice del dominio relevante. Sigue únicamente las carpetas de la tarea y abre sus recursos según los necesites. Al cambiar de tema vuelve al índice. Consulta el proyecto activo solo si corresponde al pedido. Lee antes de proponer. Guarda cada hecho estable una sola vez en la carpeta más específica que lo comparte (general, dominio, proyecto o tarea). Para la memoria de un dominio usa la misma ruta al leer y al proponer. Evita secretos y datos pasajeros.";
 const START: &str = "<!-- fh:index -->";
 const END: &str = "<!-- /fh:index -->";
 const MAX_DEPTH: usize = 12;
@@ -11,7 +11,7 @@ fn topic(name: &str) -> bool {
     identifier(name).is_ok()
         && !matches!(
             name,
-            "brain" | "evals" | "skills" | "assets" | "hooks" | "models" | "tools"
+            "brain" | "proposals" | "evals" | "skills" | "assets" | "hooks" | "models" | "tools"
         )
 }
 

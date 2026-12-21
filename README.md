@@ -310,6 +310,8 @@ fh memory approve '{"work":"P-2","domain":"finance","id":"REEMPLAZA_CON_EL_ID_DE
 fh memory read '{"work":"P-2","domain":"finance"}'
 ```
 
+Para un flujo concreto, pasa el mismo `path` a `read` y a `propose`. Por ejemplo, `finance/cierre` selecciona solo la memoria de la carpeta de cierre si existe en el [mapa del dominio](docs/domains.md). Sin ese campo se usa la memoria común de Finanzas.
+
 La propuesta permanece en el directorio privado. Aprobar dos veces no duplica el contenido. Una política ausente o inválida bloquea el acceso. Tras actualizar, repite `fh domain init` para cada dominio antiguo. También repara dominios personalizados que conservan su manifiesto y su guía. El diagnóstico marca las políticas dañadas para que puedas revisarlas. Las notas y el perfil se guardan solo en esta máquina. Planifica un respaldo privado si perder el disco es un riesgo.
 
 ### Cómo saber si una mejora funciona

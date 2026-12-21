@@ -631,7 +631,7 @@ pub fn while_current<T>(
     home: &Path,
     job: &Value,
     cancel: &AtomicBool,
-    apply: impl FnOnce() -> Result<T>,
+    apply: impl FnOnce(&Value) -> Result<T>,
 ) -> Result<T> {
     let mut db = open(home)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -640,7 +640,9 @@ pub fn while_current<T>(
         current["revision"] == job["revision"] && !cancel.load(Ordering::Acquire),
         "Turno desactualizado",
     )?;
-    let output = apply()?;
+    // La vista del chat omite la raíz original. Exponerla solo dentro de
+    // la transacción que ya comprobó la revisión del encargo.
+    let output = apply(&current["root"])?;
     tx.commit()?;
     Ok(output)
 }

@@ -252,12 +252,12 @@ fn definition(domain: &str, tool: &str, limit: Option<u64>) -> Option<(&'static 
             object(json!({}), &[]),
         ),
         "memory-read" => (
-            "Consulta el índice de memoria aprobada del dominio.",
-            object(json!({}), &[]),
+            "Lee solo la memoria aprobada de una carpeta de la guía. Sin path lee la del dominio.",
+            object(json!({"path":{"type":"string","minLength":1,"maxLength":4096}}), &[]),
         ),
         "memory-propose" => (
-            "Propón una nota de hasta 16 KiB para la memoria del dominio. Queda pendiente de aprobación.",
-            object(json!({"note":{"type":"string","minLength":1,"maxLength":16384}}), &["note"]),
+            "Propón un hecho estable en la misma ruta de memory-read. Omite path solo para el dominio entero. Requiere aprobación local.",
+            object(json!({"note":{"type":"string","minLength":1,"maxLength":16384},"path":{"type":"string","minLength":1,"maxLength":4096}}), &["note"]),
         ),
         "count-bytes" => (
             "Cuenta los bytes UTF-8 de un texto de hasta 64 KiB.",

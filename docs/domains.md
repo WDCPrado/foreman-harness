@@ -101,3 +101,17 @@ fh context '{"work":"DEMO-1","path":"software/proyectos/demo/pagos/devoluciones"
 El encargo debe tener asignado Software. Si conoces la ruta puedes pedirla completa en una sola consulta. Recibes las guías y el texto manual de los índices de esa rama, con enlaces a los hijos y recursos del último nivel. Los archivos adjuntos, la memoria privada y las ramas hermanas quedan fuera. El límite de la rama es 12 niveles y 64 KiB de texto.
 
 Cada cliente recibe la regla de navegación. En una sesión nativa la herramienta `software_guide` acepta `{}` para orientarse o `{"path":"software/proyectos/demo/pagos"}` para abrir una rama. El hook reconoce una ruta al comienzo del mensaje en un dominio asignado. Mencionar una carpeta dentro del pedido no selecciona esa rama. Las guías pueden llegar al proveedor del modelo. Mantén los datos privados en la memoria con sus permisos.
+
+### Guardar en la carpeta que corresponde
+
+Usa la carpeta más específica que comparten los casos afectados. Una convención de todos los proyectos pertenece a Software. Una decisión sobre devoluciones de Demo va en su flujo. Lee primero esa memoria y propón solo lo que cambió y por qué.
+
+```sh
+fh memory read '{"work":"DEMO-1","domain":"software","path":"software/proyectos/demo/pagos/devoluciones"}'
+printf '%s\n' '{"work":"DEMO-1","domain":"software","path":"software/proyectos/demo/pagos/devoluciones","note":"Reutilizar el identificador de devolución al reintentar para evitar cobros duplicados."}' | fh memory propose
+fh memory approve '{"work":"DEMO-1","domain":"software","id":"ID_DEVUELTO"}'
+```
+
+En el chat, `software_memory-read` y `software_memory-propose` aceptan el mismo `path`. El encargo aporta el dominio y el trabajo. Solo se admiten carpetas que ya se pueden consultar con la guía. En `software/proyectos` se exige el identificador del proyecto autorizado para el repositorio activo y acceso a `project-note`. La ruta forma parte de la propuesta y se valida otra vez al aprobarla.
+
+La primera aprobación crea `MEMORY.md` privado (0600) en esa carpeta. Repetir la nota exacta en la misma rama conserva una sola entrada. Los índices y las guías permanecen separados de la memoria. Omitir `path` o dar solo el dominio conserva el destino histórico `brain/MEMORY.md` del dominio. La memoria general sigue siendo de solo lectura para estas herramientas.

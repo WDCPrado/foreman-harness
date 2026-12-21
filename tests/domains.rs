@@ -1365,9 +1365,11 @@ fn contexto_carpeta_rechaza_carpetas_internas_en_cualquier_nivel() {
         "brain",
         "skills",
         "evals",
+        "proposals",
         "cierre/brain",
         "cierre/skills",
         "cierre/evals",
+        "cierre/proposals",
     ] {
         escribir_guia_carpeta(&f, &format!("finance/{relative}"), "SECRETO-AJENO");
     }
@@ -1377,9 +1379,11 @@ fn contexto_carpeta_rechaza_carpetas_internas_en_cualquier_nivel() {
             "finance/brain",
             "finance/skills",
             "finance/evals",
+            "finance/proposals",
             "finance/cierre/brain",
             "finance/cierre/skills",
             "finance/cierre/evals",
+            "finance/cierre/proposals",
         ],
     );
 }
