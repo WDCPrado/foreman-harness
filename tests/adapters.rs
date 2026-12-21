@@ -335,3 +335,203 @@ fn adaptadores_ficticios_y_oficiales_distinguen_instalacion_completa_y_parcial()
         escribir(&entry, "// ficticio", 0o600);
     }
 }
+
+// FH039 · Tabla de decisión de paridad, aplicada solo a clientes activos:
+// archivo ausente / hook privado extra                    -> conserva diagnóstico
+// regla sin adaptación / sin registro / evento incorrecto -> hook:<regla>
+// comando distinto / hooks desactivados                   -> hook:<regla>
+// cada adaptación registrada en su propio evento          -> sin faltantes
+// restricciones_diagnostico verifica filas, ok y código; cada escenario agrega
+// el identificador literal esperado, independiente del algoritmo del producto.
+impl Fixture {
+    fn paridad_fh039(clientes: &[&str]) -> Self {
+        let f = Self::nueva(clientes, false);
+        for cliente in clientes {
+            f.hook(
+                cliente,
+                if *cliente == "codex" {
+                    "fh hook --codex"
+                } else {
+                    "fh hook"
+                },
+            );
+        }
+        escribir(
+            &f.casa.path().join("bin/mi-check"),
+            "#!/bin/sh\nprintf ejecutado > \"$HOME/hook-ejecutado\"\n",
+            0o700,
+        );
+        f
+    }
+
+    fn compartidos_fh039(&self, reglas: Value) {
+        escribir(
+            &self.casa.path().join("data/shared-hooks.json"),
+            &reglas.to_string(),
+            0o600,
+        );
+    }
+
+    fn registrar_fh039(&self, cliente: &str, evento: &str, comando: &str) {
+        let ruta = self.casa.path().join(if cliente == "codex" {
+            ".codex/hooks.json"
+        } else {
+            ".claude/settings.json"
+        });
+        let mut config: Value = serde_json::from_slice(&fs::read(&ruta).unwrap()).unwrap();
+        let grupos = config["hooks"]
+            .as_object_mut()
+            .unwrap()
+            .entry(evento)
+            .or_insert_with(|| json!([]));
+        grupos.as_array_mut().unwrap().push(json!({
+            "hooks":[{"type":"command","command":comando}]
+        }));
+        escribir(&ruta, &config.to_string(), 0o600);
+    }
+}
+
+#[test]
+fn fh039_cada_cliente_activo_exige_su_adaptacion_de_cada_regla_compartida() {
+    for (cliente, otro) in [("codex", "claude"), ("claude", "codex")] {
+        let f = Fixture::paridad_fh039(&[cliente]);
+        f.compartidos_fh039(json!({
+            "seguridad":{otro:{"event":"PreToolUse","command":"mi-check"}},
+            "entrega":{}
+        }));
+        let salida = f.diagnostico(&[cliente]);
+        assert!(falta(&salida, cliente, "hook:seguridad"), "{salida}");
+        assert!(falta(&salida, cliente, "hook:entrega"), "{salida}");
+        assert_eq!(salida["ok"], false);
+    }
+}
+
+#[test]
+fn fh039_cada_regla_exige_registro_real_aunque_otra_regla_este_instalada() {
+    for cliente in ["codex", "claude"] {
+        let f = Fixture::paridad_fh039(&[cliente]);
+        f.compartidos_fh039(json!({
+            "seguridad":{cliente:{"event":"PreToolUse","command":"mi-check seguridad"}},
+            "entrega":{cliente:{"event":"PostToolUse","command":"mi-check entrega"}}
+        }));
+        f.registrar_fh039(cliente, "PreToolUse", "mi-check seguridad");
+        let salida = f.diagnostico(&[cliente]);
+        assert!(falta(&salida, cliente, "hook:entrega"), "{salida}");
+        assert!(!falta(&salida, cliente, "hook:seguridad"), "{salida}");
+        assert!(!falta(&salida, cliente, "hook"), "{salida}");
+    }
+}
+
+#[test]
+fn fh039_el_comando_en_otro_evento_no_cubre_la_regla_compartida() {
+    for cliente in ["codex", "claude"] {
+        let f = Fixture::paridad_fh039(&[cliente]);
+        f.compartidos_fh039(json!({
+            "seguridad":{cliente:{"event":"PreToolUse","command":"mi-check"}}
+        }));
+        f.registrar_fh039(cliente, "PostToolUse", "mi-check");
+        let salida = f.diagnostico(&[cliente]);
+        assert!(falta(&salida, cliente, "hook:seguridad"), "{salida}");
+    }
+}
+
+#[test]
+fn fh039_el_registro_debe_conservar_el_comando_exacto_sin_publicar_secretos() {
+    for cliente in ["codex", "claude"] {
+        for comando in [
+            "mi-check --token OTRO_VALOR",
+            "mi-check --token PRIVADO_FICTICIO_NO_PUBLICAR --extra",
+            "mi-check  --token PRIVADO_FICTICIO_NO_PUBLICAR",
+            "mi-check --token 'PRIVADO_FICTICIO_NO_PUBLICAR'",
+        ] {
+            let f = Fixture::paridad_fh039(&[cliente]);
+            f.compartidos_fh039(json!({
+                "seguridad":{cliente:{"event":"PreToolUse",
+                    "command":"mi-check --token PRIVADO_FICTICIO_NO_PUBLICAR"}}
+            }));
+            f.registrar_fh039(cliente, "PreToolUse", comando);
+            let salida = f.diagnostico(&[cliente]);
+            assert!(falta(&salida, cliente, "hook:seguridad"), "{salida}");
+        }
+    }
+}
+
+#[test]
+fn fh039_desactivar_hooks_invalida_tambien_las_reglas_compartidas() {
+    for cliente in ["codex", "claude"] {
+        let f = Fixture::paridad_fh039(&[cliente]);
+        f.compartidos_fh039(json!({
+            "seguridad":{cliente:{"event":"PreToolUse","command":"mi-check"}}
+        }));
+        f.registrar_fh039(cliente, "PreToolUse", "mi-check");
+        let ruta = f.casa.path().join(if cliente == "codex" {
+            ".codex/hooks.json"
+        } else {
+            ".claude/settings.json"
+        });
+        let mut config: Value = serde_json::from_slice(&fs::read(&ruta).unwrap()).unwrap();
+        config["disableAllHooks"] = json!(true);
+        escribir(&ruta, &config.to_string(), 0o600);
+        let salida = f.diagnostico(&[cliente]);
+        assert!(falta(&salida, cliente, "hook:seguridad"), "{salida}");
+        assert!(falta(&salida, cliente, "hook"), "{salida}");
+    }
+}
+
+#[test]
+fn fh039_eventos_y_comandos_por_adaptador_son_validos_sin_ejecutarlos_ni_publicarlos() {
+    let clientes = ["codex", "claude"];
+    let f = Fixture::paridad_fh039(&clientes);
+    f.compartidos_fh039(json!({
+        "seguridad":{
+            "codex":{"event":"PreToolUse","command":"mi-check --codex PRIVADO_FICTICIO_NO_PUBLICAR"},
+            "claude":{"event":"PostToolUse","command":"mi-check PRIVADO_FICTICIO_NO_PUBLICAR"}
+        }
+    }));
+    f.registrar_fh039(
+        "codex",
+        "PreToolUse",
+        "mi-check --codex PRIVADO_FICTICIO_NO_PUBLICAR",
+    );
+    f.registrar_fh039(
+        "claude",
+        "PostToolUse",
+        "mi-check PRIVADO_FICTICIO_NO_PUBLICAR",
+    );
+    // Este hook privado solo existe en Claude y no exige contraparte en Codex.
+    f.registrar_fh039(
+        "claude",
+        "SessionStart",
+        "mi-check privado PRIVADO_FICTICIO_NO_PUBLICAR",
+    );
+    let salida = f.diagnostico(&clientes);
+    assert_eq!(salida["ok"], true, "{salida}");
+    for cliente in clientes {
+        assert!(!falta(&salida, cliente, "hook:seguridad"), "{salida}");
+    }
+}
+
+#[test]
+fn fh039_no_exige_adaptaciones_para_clientes_que_no_estan_en_el_perfil() {
+    for cliente in ["codex", "claude"] {
+        let f = Fixture::paridad_fh039(&[cliente]);
+        f.compartidos_fh039(json!({
+            "seguridad":{cliente:{"event":"PreToolUse","command":"mi-check"}}
+        }));
+        f.registrar_fh039(cliente, "PreToolUse", "mi-check");
+        assert_eq!(f.diagnostico(&[cliente])["ok"], true);
+    }
+}
+
+#[test]
+fn fh039_sin_archivo_compartido_conserva_hook_y_lanzador_actuales() {
+    let clientes = ["codex", "claude"];
+    let f = Fixture::paridad_fh039(&clientes);
+    assert_eq!(f.diagnostico(&clientes)["ok"], true);
+    fs::create_dir_all(f.casa.path().join("data/native/bin")).unwrap();
+    let salida = f.diagnostico(&clientes);
+    for cliente in clientes {
+        assert!(falta(&salida, cliente, "adapter"), "{salida}");
+        assert!(!falta(&salida, cliente, "hook"), "{salida}");
+    }
+}

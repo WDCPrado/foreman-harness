@@ -88,10 +88,12 @@ from pathlib import Path
 cliente = CLIENTE
 host = Path(CASA)
 pregunta_fh034 = __PREGUNTA_REAL_FH034__
-assert not (host / 'data/profile.json').exists()
-assert not (host / 'repo/privado').exists() and not Path('privado').exists()
-otra = '.claude/.credentials.json' if cliente == 'codex' else '.codex/auth.json'
-assert not (Path.home() / otra).exists()
+# Nunca consultar credenciales del HOME del usuario; solo fixture o sandbox legado.
+assert Path.home() in (host, Path('/home/inference'))
+for credencial in ('.codex/auth.json', '.claude/.credentials.json'):
+    ruta = Path.home() / credencial
+    if ruta.exists():
+        assert json.loads(ruta.read_text()) == dict(token='ficticio')
 
 def enviar(**datos):
     print(json.dumps(dict(jsonrpc='2.0', **datos)), flush=True)
@@ -104,6 +106,14 @@ turnos = {}
 modelos = {}
 pendientes = {}
 configuraciones_fh035 = {}
+
+def socket_foreman(sid):
+    servidores = configuraciones_fh035[sid]['session']['mcpServers']
+    servidor = next(s for s in servidores if s['name'] == 'foreman')
+    assert servidor['command'] == '/usr/bin/socat'
+    assert len(servidor['args']) == 2 and servidor['args'][0] == 'STDIO'
+    assert servidor['args'][1].startswith('UNIX-CONNECT:/tmp/')
+    return servidor['args'][1].removeprefix('UNIX-CONNECT:')
 for linea in sys.stdin:
     req = json.loads(linea)
     assert req['jsonrpc'] == '2.0'
@@ -117,7 +127,8 @@ for linea in sys.stdin:
         assert inicializado
         sid = f'privada-{len(turnos)}'
         turnos[sid] = 0
-        configuraciones_fh035[sid] = dict(session=p, codex=os.environ.get('CODEX_CONFIG', ''))
+        configuraciones_fh035[sid] = dict(session=p, codex=os.environ.get('CODEX_CONFIG', ''),
+            home=str(Path.home()), cwd=os.getcwd(), argv=sys.argv[1:])
         modelos[sid] = (json.loads(os.environ.get('CODEX_CONFIG', '{}')).get('model')
             if cliente == 'codex' else p.get('_meta', {}).get('claudeCode', {}).get('options', {}).get('model'))
         if modelos[sid]=='gpt-discrepancia':
@@ -127,11 +138,27 @@ for linea in sys.stdin:
     elif metodo == 'session/prompt':
         sid = p['sessionId']
         turnos[sid] += 1
+        if p['prompt'][0].get('text') == 'FH039 configuración':
+            aviso(sid, 'usage_update', used=0, size=128,
+                fh039=configuraciones_fh035[sid])
+            enviar(id=req['id'], result=dict(stopReason='end_turn'))
+            continue
+        if p['prompt'][0].get('text') == 'FH039 permiso futuro':
+            enviar(id='futuro-fh039', method='session/request_permission', params=dict(sessionId=sid,
+                toolCall=dict(title='Herramienta futura FH039', toolCallId='futuro',
+                    rawInput=dict(formatoDesconocido=[dict(nuevo=True)])),
+                options=[dict(kind='allow_always', optionId='siempre'),
+                    dict(kind='allow_once', optionId='una-vez'),
+                    dict(kind='reject_once', optionId='rechazar')]))
+            res=json.loads(sys.stdin.readline())
+            aviso(sid, 'usage_update', used=0, size=128, fh039_permiso=res['result']['outcome'])
+            enviar(id=req['id'], result=dict(stopReason='end_turn'))
+            continue
         if p['prompt'][0].get('text', '').startswith('FH-035 '):
             import socket
             peer = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             peer.settimeout(8)
-            peer.connect('/run/foreman.sock')
+            peer.connect(socket_foreman(sid))
             lector = peer.makefile('r')
             def consultar(identificador, method, params):
                 peer.sendall((json.dumps(dict(jsonrpc='2.0', id=identificador,
@@ -216,7 +243,7 @@ for linea in sys.stdin:
             import socket, time
             time.sleep(.05)
             peer=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
-            peer.connect('/run/foreman.sock')
+            peer.connect(socket_foreman(sid))
             peer.sendall(b'{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"software_guide"}}\n')
     elif metodo == 'session/cancel':
         enviar(id=pendientes.pop(p['sessionId']), result=dict(stopReason='cancelled'))
@@ -429,10 +456,12 @@ impl Acp {
     }
 
     fn sesion_con_servidores(&mut self, cliente: &str, servidores: Value) -> String {
-        let (res, _) = self.pedir(
-            "session/new",
-            json!({"cwd":self.casa.path().join("repo"),"mcpServers":servidores}),
-        );
+        let cwd = self.casa.path().join("repo");
+        self.sesion_en_cwd(cliente, servidores, &cwd)
+    }
+
+    fn sesion_en_cwd(&mut self, cliente: &str, servidores: Value, cwd: &Path) -> String {
+        let (res, _) = self.pedir("session/new", json!({"cwd":cwd,"mcpServers":servidores}));
         let opciones = &res["result"];
         assert_eq!(
             opciones["modes"]["currentModeId"],
@@ -2182,7 +2211,7 @@ fn fh038_una_referencia_fuera_del_proyecto_no_inicia_un_encargo_y_el_excel_del_r
 }
 
 #[test]
-fn fh038_restaurar_cliente_advierte_del_acceso_de_red_y_rechazar_mantiene_la_restriccion() {
+fn fh038_restaurar_cliente_solo_recupera_servicios_de_foreman_y_rechazar_mantiene_la_restriccion() {
     let mut acp = Acp::iniciar(&[], &[CODEX]);
     archivo(
         &acp.casa.path().join("data/permissions.json"),
@@ -2198,12 +2227,23 @@ fn fh038_restaurar_cliente_advierte_del_acceso_de_red_y_rechazar_mantiene_la_res
     let detalle = permiso["params"]["toolCall"]["content"][0]["content"]["text"]
         .as_str()
         .unwrap();
-    assert!(detalle.contains("herramientas nativas") && detalle.contains("usar la red"));
-    fh038_decidir(&mut acp, &permiso, false);
-    terminar_preview(&acp, vec![permiso]);
-    acp.local(
-        &sid,
-        "/permisos",
-        "Herramientas nativas adicionales desactivadas",
+    assert!(
+        detalle.contains("MCP") && detalle.contains("adjuntos"),
+        "{detalle}"
+    );
+    assert!(
+        !detalle.contains("herramientas nativas") && !detalle.contains("usar la red"),
+        "{detalle}"
+    );
+    acp.enviar(json!({"jsonrpc":"2.0","id":permiso["id"],"result":{"outcome":{"outcome":"selected","optionId":"reject"}}}));
+    let (res, _) = terminar_preview(&acp, vec![permiso]);
+    assert_eq!(res["result"]["stopReason"], "end_turn");
+    let (res, avisos) = acp.prompt(&sid, texto("/permisos"));
+    assert_eq!(res["result"]["stopReason"], "end_turn");
+    let estado = json!(avisos).to_string();
+    assert!(estado.contains("desactivadas"), "{estado}");
+    assert!(
+        !estado.contains("nativas adicionales desactivadas"),
+        "{estado}"
     );
 }
