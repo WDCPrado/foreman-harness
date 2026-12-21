@@ -256,6 +256,44 @@ mod linux {
     const TIMEOUT: Duration = Duration::from_secs(180);
     const HOME: &str = "/home/inference";
 
+    // El resolvedor de systemd escribe estos dos archivos con su propia cuenta.
+    // Los ejecutables, certificados y el resto de la ruta siguen exigiendo el dueño del sistema.
+    fn resolver_owner() -> Option<u32> {
+        let mut buf = [0_u8; 16384];
+        let mut record = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut out = std::ptr::null_mut();
+        // SAFETY: getpwnam_r rellena record y usa buf solo durante esta llamada.
+        // Se lee el UID únicamente tras éxito y una entrada encontrada.
+        unsafe {
+            if libc::getpwnam_r(
+                c"systemd-resolve".as_ptr(),
+                record.as_mut_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut out,
+            ) != 0
+                || out.is_null()
+            {
+                return None;
+            }
+            let uid = record.assume_init().pw_uid;
+            (uid != libc::geteuid()).then_some(uid)
+        }
+    }
+
+    fn resolver_path(path: &Path, resolved: &Path, ancestor: &Path) -> bool {
+        path == Path::new("/etc/resolv.conf")
+            && matches!(
+                resolved.to_str(),
+                Some("/run/systemd/resolve/stub-resolv.conf" | "/run/systemd/resolve/resolv.conf")
+            )
+            && (ancestor == resolved || ancestor == Path::new("/run/systemd/resolve"))
+    }
+
+    fn owner_allowed(uid: u32, mode: u32, system: u32, service: Option<u32>, dns: bool) -> bool {
+        (uid == system || (dns && service == Some(uid))) && mode & 0o022 == 0
+    }
+
     fn trusted_system(path: &Path) -> Result<()> {
         let resolved = fs::canonicalize(path)
             .map_err(|_| anyhow::anyhow!("Runtime de inferencia no disponible"))?;
@@ -270,11 +308,23 @@ mod linux {
         let system_owner = fs::metadata("/")
             .map_err(|_| anyhow::anyhow!("Runtime de inferencia no disponible"))?
             .uid();
+        let resolver = if resolver_path(path, &resolved, &resolved) {
+            ensure!(resolved.is_file(), "Configuración DNS inválida");
+            resolver_owner()
+        } else {
+            None
+        };
         for ancestor in resolved.ancestors() {
             let m = fs::metadata(ancestor)
                 .map_err(|_| anyhow::anyhow!("Runtime de inferencia no disponible"))?;
             ensure!(
-                m.uid() == system_owner && m.mode() & 0o022 == 0,
+                owner_allowed(
+                    m.uid(),
+                    m.mode(),
+                    system_owner,
+                    resolver,
+                    resolver_path(path, &resolved, ancestor)
+                ),
                 "Runtime de inferencia no confiable"
             );
         }
@@ -571,6 +621,48 @@ mod linux {
     mod tests {
         use super::*;
         use std::os::unix::fs::PermissionsExt;
+
+        #[test]
+        fn dns_del_sistema_real_es_apto_para_ambos_clientes() {
+            trusted_system(Path::new("/etc/resolv.conf")).unwrap();
+        }
+
+        #[test]
+        fn la_excepcion_dns_no_se_extiende_a_otros_archivos_ni_ancestros() {
+            let dns = Path::new("/etc/resolv.conf");
+            for name in ["stub-resolv.conf", "resolv.conf"] {
+                let file = Path::new("/run/systemd/resolve").join(name);
+                assert!(resolver_path(dns, &file, &file));
+                assert!(resolver_path(dns, &file, file.parent().unwrap()));
+                assert!(!resolver_path(dns, &file, Path::new("/run/systemd")));
+                assert!(!resolver_path(Path::new("/etc/hosts"), &file, &file));
+                assert!(!resolver_path(Path::new("/usr/bin/bwrap"), &file, &file));
+            }
+            for name in [
+                "/run/systemd/resolve/otro",
+                "/tmp/resolv.conf",
+                "/etc/hosts",
+            ] {
+                let file = Path::new(name);
+                assert!(!resolver_path(dns, file, file));
+            }
+        }
+        #[test]
+        fn el_uid_del_resolvedor_solo_autoriza_dns_sin_escritura_ajena() {
+            for (uid, mode, dns, valid) in [
+                (0, 0o755, false, true),
+                (974, 0o644, true, true),
+                (974, 0o755, true, true),
+                (974, 0o644, false, false),
+                (1000, 0o644, true, false),
+                (974, 0o664, true, false),
+                (974, 0o646, true, false),
+                (0, 0o777, true, false),
+            ] {
+                assert_eq!(owner_allowed(uid, mode, 0, Some(974), dns), valid);
+            }
+            assert!(!owner_allowed(974, 0o644, 0, None, true));
+        }
 
         fn fake(script: &str) -> (tempfile::TempDir, Command) {
             let temp = tempfile::tempdir().unwrap();
