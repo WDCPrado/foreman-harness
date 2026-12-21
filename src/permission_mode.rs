@@ -81,7 +81,7 @@ pub fn command(home: &Path, args: &[String]) -> Result<Value> {
         tmp.persist(home.join("permissions.json"))?;
     }
     Ok(
-        json!({"mode":mode,"nombre":mode.label(),"alcance":"Toad, chat y Linear con este perfil. Solo el proyecto activo y las herramientas habilitadas. Cerebro general de solo lectura.",
+        json!({"mode":mode,"nombre":mode.label(),"alcance":"Foreman en OpenCode, Toad, chat y Linear con este perfil. Solo el proyecto activo y las herramientas habilitadas. Cerebro general de solo lectura.",
         "opciones":{"preguntar":"Confirma el índice general, propuestas y consultas externas.",
         "auto":"Aprueba las lecturas autorizadas y propuestas locales. Confirma consultas externas.",
         "full":"Aprueba también búsquedas públicas habilitadas. Los comandos siguen en el proyecto sin red.",

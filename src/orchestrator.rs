@@ -1408,13 +1408,22 @@ pub fn tui(args: &[String]) -> Result<()> {
     );
     if opencode {
         let installed = std::env::var_os("HOME")
-            .map(|h| PathBuf::from(h).join(".local/share/foreman-opencode/node_modules"));
+            .map(|h| PathBuf::from(h).join(".local/share/foreman-opencode"));
         let mut command = if let Some(dir) = installed.filter(|dir| dir.is_dir()) {
-            let mut command = std::process::Command::new(dir.join(".bin/oc-acp-client"));
-            command.env(
-                "OPENCODE_BIN",
-                dir.join("@opencode/cli-linux-x64/bin/opencode"),
-            );
+            let modules = dir.join("node_modules");
+            let mut command = std::process::Command::new(modules.join(".bin/oc-acp-client"));
+            // El conector muestra como conectados los MCP que encuentre en
+            // opencode.json, aunque la sesión de Foreman no los tenga.
+            command
+                .env(
+                    "OPENCODE_BIN",
+                    modules.join("@opencode/cli-linux-x64/bin/opencode"),
+                )
+                .env("XDG_CONFIG_HOME", dir.join("config"))
+                .env_remove("OPENCODE_CONFIG")
+                .env_remove("OPENCODE_CONFIG_CONTENT")
+                .env_remove("OPENCODE_CONFIG_DIR")
+                .env_remove("OPENCODE_ACP_CLIENT_HELPER_CONFIG");
             command
         } else {
             std::process::Command::new("oc-acp-client")

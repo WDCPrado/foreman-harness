@@ -16,7 +16,7 @@ Sin la carpeta `native`, Foreman usa la coordinación clásica. Si la carpeta ex
 
 ## Interfaz de terminal
 
-Para usar OpenCode en Linux x86_64 ejecuta `./install-desktop.sh --opencode` y abre **Foreman OpenCode** en Aplicaciones. Desde tu repositorio usa `fh tui --opencode codex` o `fh tui --opencode claude`. El instalador prepara OpenCode 2.6.6 y [opencode-acp-client](https://github.com/pi-is314/opencode-acp-client) 0.4.0-rc.0 en `~/.local/share/foreman-opencode`. Cada ventana usa un conector privado que termina al cerrarla. No modifica la selección de agente de Omarchy ni requiere Toad.
+Para usar OpenCode en Linux x86_64 ejecuta `./install-desktop.sh --opencode` y abre **Foreman OpenCode** en Aplicaciones. Desde tu repositorio usa `fh tui --opencode codex` o `fh tui --opencode claude`. El instalador prepara OpenCode 2.6.6 y [opencode-acp-client](https://github.com/pi-is314/opencode-acp-client) 0.4.0-rc.0 en `~/.local/share/foreman-opencode`. La instalación usa una configuración propia para evitar que el panel muestre servicios del OpenCode independiente. Cada ventana usa un conector privado que termina al cerrarla. No modifica la selección de agente de Omarchy ni requiere Toad.
 
 Desde un clon con `fh setup` completado, ejecuta `./install-desktop.sh`. Requiere `uv`, prepara [Toad](https://github.com/batrachianai/toad) 0.6.20 en `~/.local/share/foreman-toad` y registra **Foreman** en Aplicaciones. En Omarchy pulsa **Super+Espacio** y busca **Foreman**. Para fijar la carpeta, ejecuta `foreman` o `fh` en la raíz del repo. También puedes elegir `fh tui codex` o `fh tui claude`. La bienvenida muestra la carpeta, el modelo configurado y el modo de permisos. Si hay un `linear.json` con equipo y proyecto, la bienvenida y `/status` muestran el nombre declarado. El campo **Project** del compositor de Linear se elige en Workbench. Esa etiqueta local no cambia el proyecto de Linear ni autoriza una nota.
 
@@ -98,7 +98,7 @@ La integración inicial usa las rutas de Arch Linux `/usr/bin/bwrap`, `/usr/lib/
 
 ### Quién concede acceso
 
-Ejecuta `fh permisos` en tu terminal para consultar el modo. Se guarda en el archivo privado `permissions.json` del perfil. Toad, `fh chat` y Linear consultan la misma preferencia si comparten `FH_HOME`. El motor vuelve a comprobarla antes de actuar. Un cambio durante una inferencia invalida esa operación. Si retiras el permiso o cancelas una búsqueda de Crossref en curso, Foreman corta la espera. Una consulta ya enviada puede haber llegado al servicio.
+Ejecuta `fh permisos` en tu terminal para consultar el modo. Se guarda en el archivo privado `permissions.json` del perfil. Foreman en OpenCode, Toad, `fh chat` y Linear consultan la misma preferencia si comparten `FH_HOME`. El motor vuelve a comprobarla antes de actuar. Un cambio durante una inferencia invalida esa operación. Si retiras el permiso o cancelas una búsqueda de Crossref en curso, Foreman corta la espera. Una consulta ya enviada puede haber llegado al servicio.
 
 | Selección en tu terminal | Acciones sin confirmación |
 | --- | --- |

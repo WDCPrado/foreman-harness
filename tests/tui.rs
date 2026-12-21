@@ -63,6 +63,10 @@ impl Casa {
             .env("HOME", self.root.path().join("home"))
             .env("FH_HOME", self.root.path().join("data"))
             .env("XDG_CONFIG_HOME", self.root.path().join("home/.config"))
+            .env("OPENCODE_CONFIG", "personal.json")
+            .env("OPENCODE_CONFIG_CONTENT", "{}")
+            .env("OPENCODE_CONFIG_DIR", "/personal")
+            .env("OPENCODE_ACP_CLIENT_HELPER_CONFIG", "/personal")
             .env("XDG_DATA_HOME", self.root.path().join("home/.local/share"))
             .env("PATH", self.root.path().join("bin"))
             .env("TERM", "xterm-256color")
@@ -471,6 +475,8 @@ fn opencode_privado_usa_la_interfaz_instalada_del_usuario() {
         &command,
         r#"#!/bin/sh
 test "$OPENCODE_BIN" = "$HOME/.local/share/foreman-opencode/node_modules/@opencode/cli-linux-x64/bin/opencode" || exit 1
+test "$XDG_CONFIG_HOME" = "$HOME/.local/share/foreman-opencode/config" || exit 1
+test -z "$OPENCODE_CONFIG$OPENCODE_CONFIG_CONTENT$OPENCODE_CONFIG_DIR$OPENCODE_ACP_CLIENT_HELPER_CONFIG" || exit 1
 test "$1" = --standalone && test "$2" = -- && test -x "$3" || exit 1
 printf "%s %s %s\n" "$4" "$5" "$6"
 read -r _"#,
