@@ -8,6 +8,7 @@ mod inference;
 mod mcp_http;
 #[cfg(test)]
 mod memory_tests;
+mod model_route;
 mod obsidian;
 mod orchestrator;
 mod private;

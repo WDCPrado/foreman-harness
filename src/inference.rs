@@ -38,11 +38,13 @@ impl Client {
         }
     }
 
-    fn args(self) -> Vec<&'static str> {
+    fn args(self, model: &str) -> Vec<&str> {
         match self {
             Self::Codex => {
                 let mut args = vec![
                     "exec",
+                    "--model",
+                    model,
                     "--ephemeral",
                     "--ignore-user-config",
                     "--ignore-rules",
@@ -107,6 +109,8 @@ impl Client {
             }
             Self::Claude => vec![
                 "-p",
+                "--model",
+                model,
                 "--tools",
                 "",
                 "--strict-mcp-config",
@@ -130,10 +134,11 @@ impl Client {
     }
 }
 
-/// Solo acepta `codex` y `claude`; el prompt viaja exclusivamente por stdin.
+/// Solo acepta pares cliente/modelo de la tabla; el prompt viaja exclusivamente por stdin.
 /// Requiere Linux, Bubblewrap y credenciales ya instaladas por el usuario.
 /// No realiza login, renueva archivos de credenciales ni utiliza claves del entorno.
-pub fn generate(client: &str, prompt: &str, cancel: &AtomicBool) -> Result<String> {
+pub fn generate(client: &str, model: &str, prompt: &str, cancel: &AtomicBool) -> Result<String> {
+    crate::model_route::validate(client, model)?;
     let client = Client::parse(client)?;
     ensure!(
         prompt.len() <= MAX_PROMPT,
@@ -142,11 +147,11 @@ pub fn generate(client: &str, prompt: &str, cancel: &AtomicBool) -> Result<Strin
     ensure!(!cancel.load(Ordering::Acquire), "Inferencia cancelada");
     #[cfg(target_os = "linux")]
     {
-        linux::generate(client, prompt, cancel)
+        linux::generate(client, model, prompt, cancel)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (client, prompt, cancel);
+        let _ = (client, model, prompt, cancel);
         bail!("La inferencia aislada requiere Linux")
     }
 }
@@ -309,7 +314,7 @@ mod linux {
     }
 
     // Construcción independiente para comprobar el aislamiento sin cuentas reales.
-    fn command(client: Client, auth: &Path) -> Command {
+    fn command(client: Client, model: &str, auth: &Path) -> Command {
         let mut cmd = Command::new("/usr/bin/bwrap");
         cmd.env_clear().current_dir("/").args([
             "--unshare-all",
@@ -389,11 +394,18 @@ mod linux {
         cmd.arg("--ro-bind")
             .arg(auth)
             .arg(Path::new(HOME).join(client.credentials()));
-        cmd.arg("--").arg(client.executable()).args(client.args());
+        cmd.arg("--")
+            .arg(client.executable())
+            .args(client.args(model));
         cmd
     }
 
-    pub(super) fn generate(client: Client, prompt: &str, cancel: &AtomicBool) -> Result<String> {
+    pub(super) fn generate(
+        client: Client,
+        model: &str,
+        prompt: &str,
+        cancel: &AtomicBool,
+    ) -> Result<String> {
         trusted_system(Path::new("/usr/bin/bwrap"))?;
         trusted_system(Path::new("/usr/lib"))?;
         trusted_system(Path::new(client.executable()))?;
@@ -405,7 +417,7 @@ mod linux {
             trusted_system(Path::new(p))?;
         }
         let auth = credentials(client)?;
-        let mut cmd = command(client, &auth);
+        let mut cmd = command(client, model, &auth);
         let output = run(&mut cmd, prompt, cancel, TIMEOUT, client)?;
         match client {
             Client::Codex => {
@@ -573,6 +585,13 @@ mod linux {
             (temp, cmd)
         }
 
+        fn model_for(client: Client) -> &'static str {
+            match client {
+                Client::Codex => "gpt-6.3-astra",
+                Client::Claude => "opus",
+            }
+        }
+
         #[test]
         fn prompt_solo_por_stdin_y_errores_sin_datos() {
             let (_temp, mut cmd) = fake("cat >/dev/null; printf 'SECRETO' >&2; exit 7");
@@ -680,7 +699,7 @@ mod linux {
                 let temp = tempfile::tempdir().unwrap();
                 let auth = temp.path().join("dummy-auth");
                 fs::write(&auth, "{}").unwrap();
-                let mut cmd = command(client, &auth);
+                let mut cmd = command(client, model_for(client), &auth);
                 cmd.arg("--help");
                 let output = run(
                     &mut cmd,
@@ -701,7 +720,7 @@ mod linux {
                 let auth = temp.path().join("dummy-auth");
                 fs::write(&auth, "credencial-ficticia").unwrap();
                 fs::set_permissions(&auth, fs::Permissions::from_mode(0o600)).unwrap();
-                let original = command(client, &auth);
+                let original = command(client, model_for(client), &auth);
                 let args: Vec<_> = original.get_args().take_while(|a| *a != "--").collect();
                 let mut cmd = Command::new("/usr/bin/bwrap");
                 cmd.env_clear()
@@ -752,9 +771,10 @@ print('aislamiento-verificado')
         #[test]
         fn montaje_solo_autenticacion_seleccionada_y_entorno_limpio() {
             for client in [Client::Codex, Client::Claude] {
-                let cmd = command(client, Path::new("/tmp/fake-auth"));
+                let cmd = command(client, model_for(client), Path::new("/tmp/fake-auth"));
                 let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
                 assert!(args.windows(2).any(|w| w == ["--chdir", "/work"]));
+                assert!(args.windows(2).any(|w| w == ["--model", model_for(client)]));
                 assert!(args.contains(&"--unshare-all"));
                 assert!(args.contains(&"--die-with-parent"));
                 assert!(args.contains(&"--share-net"));
@@ -787,16 +807,101 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn modelos_invalidos_se_rechazan_antes_de_autenticar() {
+        for (client, model) in [
+            ("codex", "opus"),
+            ("claude", "gpt-6.3-astra"),
+            ("codex", "--help"),
+            ("claude", "sonnet --tools Bash"),
+            ("codex", "gpt-6-luna\0"),
+            ("claude", ""),
+        ] {
+            assert_eq!(
+                generate(client, model, "", &AtomicBool::new(false))
+                    .unwrap_err()
+                    .to_string(),
+                "Modelo de inferencia no permitido para el cliente"
+            );
+        }
+    }
+
+    #[test]
+    fn modelo_es_un_argumento_real_sin_habilitar_herramientas() {
+        for (client, models) in [
+            (
+                Client::Codex,
+                vec!["gpt-6.3-astra", "gpt-6-luna", "gpt-6.2-sol", "gpt-6.1-sol"],
+            ),
+            (Client::Claude, vec!["opus", "haiku", "sonnet"]),
+        ] {
+            for model in models {
+                let args = client.args(model);
+                assert_eq!(args.iter().filter(|arg| **arg == "--model").count(), 1);
+                assert!(args.windows(2).any(|w| w == ["--model", model]));
+                match client {
+                    Client::Codex => {
+                        assert_eq!(args.first(), Some(&"exec"));
+                        assert_eq!(args.last(), Some(&"-"));
+                        for flag in [
+                            "--ephemeral",
+                            "--ignore-user-config",
+                            "--ignore-rules",
+                            "--skip-git-repo-check",
+                            "--json",
+                        ] {
+                            assert!(args.contains(&flag));
+                        }
+                        for pair in [
+                            ["--sandbox", "read-only"],
+                            ["-c", "web_search=\"disabled\""],
+                            ["-c", "approval_policy=\"never\""],
+                            ["-c", "mcp_servers={}"],
+                            ["--disable", "shell_tool"],
+                            ["--disable", "multi_agent"],
+                            ["--disable", "hooks"],
+                        ] {
+                            assert!(args.windows(2).any(|w| w == pair));
+                        }
+                    }
+                    Client::Claude => {
+                        assert_eq!(args.first(), Some(&"-p"));
+                        for flag in [
+                            "--strict-mcp-config",
+                            "--disable-slash-commands",
+                            "--no-chrome",
+                            "--no-session-persistence",
+                        ] {
+                            assert!(args.contains(&flag));
+                        }
+                        for pair in [
+                            ["--tools", ""],
+                            ["--mcp-config", "{\"mcpServers\":{}}"],
+                            ["--setting-sources", ""],
+                            ["--settings", "{\"disableAllHooks\":true}"],
+                            ["--permission-mode", "dontAsk"],
+                            ["--permission-prompts", "none"],
+                            ["--output-format", "json"],
+                        ] {
+                            assert!(args.windows(2).any(|w| w == pair));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn rechaza_cliente_prompt_grande_y_cancelacion_antes_de_autenticar() {
-        assert!(generate("/bin/sh", "", &AtomicBool::new(false)).is_err());
+        assert!(generate("/bin/sh", "opus", "", &AtomicBool::new(false)).is_err());
         assert!(generate(
             "codex",
+            "gpt-6.3-astra",
             &"x".repeat(MAX_PROMPT + 1),
             &AtomicBool::new(false)
         )
         .is_err());
         assert_eq!(
-            generate("claude", "", &AtomicBool::new(true))
+            generate("claude", "opus", "", &AtomicBool::new(true))
                 .unwrap_err()
                 .to_string(),
             "Inferencia cancelada"

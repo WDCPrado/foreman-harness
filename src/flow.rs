@@ -652,6 +652,40 @@ pub fn audit(
     started: Instant,
     result: &str,
 ) -> Result<()> {
+    save_event(
+        home,
+        chat_event(job, client, action, domain, started, result),
+    )
+}
+
+pub fn audit_model(
+    home: &Path,
+    job: &Value,
+    client: &str,
+    model: &str,
+    kind: &str,
+    started: Instant,
+    result: &str,
+) -> Result<()> {
+    // Solo identificadores elegidos por el motor, nunca la petición del coordinador.
+    require(
+        crate::model_route::model(client, kind)? == model,
+        "Asignación de modelo inválida",
+    )?;
+    let mut event = chat_event(job, client, "acp_model", None, started, result);
+    event["model"] = json!(model);
+    event["kind"] = json!(kind);
+    save_event(home, event)
+}
+
+fn chat_event(
+    job: &Value,
+    client: &str,
+    action: &str,
+    domain: Option<&str>,
+    started: Instant,
+    result: &str,
+) -> Value {
     let mut event = json!({"work":job["work"],"action":action,"date":crate::safe::now(),"step":job["step"],
         "client":client,"source":job["channel"],"durationMs":started.elapsed().as_millis(),"result":result});
     if result == "applied_unverified" {
@@ -667,9 +701,13 @@ pub fn audit(
     } else {
         event["domains"] = job["domains"].clone();
     }
+    event
+}
+
+fn save_event(home: &Path, event: Value) -> Result<()> {
     open(home)?.execute(
         "INSERT INTO events(work,data) VALUES (?,?)",
-        params![text(job, "work"), event.to_string()],
+        params![text(&event, "work"), event.to_string()],
     )?;
     Ok(())
 }

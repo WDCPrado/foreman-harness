@@ -446,10 +446,17 @@ fn models_muestra_la_tabla_del_cliente_activo_sin_inferencia() {
     acp.initialize();
     let id = acp.session(&casa)["sessionId"].clone();
     for (client, expected, foreign) in [
-        ("codex", ["gpt-6.3-astra", "gpt-6-luna", "gpt-6.2-sol", "gpt-6.1-sol"], "haiku"),
+        (
+            "codex",
+            ["gpt-6.3-astra", "gpt-6-luna", "gpt-6.2-sol", "gpt-6.1-sol"],
+            "haiku",
+        ),
         ("claude", ["opus", "haiku", "sonnet", "sonnet"], "gpt-6"),
     ] {
-        acp.ok("session/set_model", json!({"sessionId":id,"modelId":client}));
+        acp.ok(
+            "session/set_model",
+            json!({"sessionId":id,"modelId":client}),
+        );
         let text = acp.prompt(&id, "/models");
         for label in ["coordinator", "research", "implement", "tests", "review"] {
             assert!(text.contains(label), "Falta {label}: {text}");
@@ -668,6 +675,45 @@ fn la_terminal_usa_el_mismo_perfil_y_no_lanza_proveedores_para_comandos_locales(
     let bad = casa.command().args(["chat", "otro"]).output().unwrap();
     assert!(!bad.status.success());
     casa.no_provider();
+}
+
+#[test]
+fn chat_models_muestra_la_tabla_del_cliente_elegido_sin_inferencia() {
+    for (client, models, foreign) in [
+        (
+            "codex",
+            ["gpt-6.3-astra", "gpt-6-luna", "gpt-6.2-sol", "gpt-6.1-sol"],
+            "haiku",
+        ),
+        ("claude", ["opus", "haiku", "sonnet", "sonnet"], "gpt-6"),
+    ] {
+        let casa = Casa::new(Some(&["codex", "claude"]));
+        let mut child = casa
+            .command()
+            .args(["chat", client])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"/models\n/exit\n")
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        let text = String::from_utf8(out.stdout).unwrap();
+        for label in ["coordinator", "research", "implement", "tests", "review"] {
+            assert!(text.contains(label), "Falta {label}: {text}");
+        }
+        for model in models {
+            assert!(text.contains(model), "Falta {model}: {text}");
+        }
+        assert!(!text.contains(foreign));
+        casa.no_provider();
+    }
 }
 
 fn servidor(listener: &TcpListener) -> Value {

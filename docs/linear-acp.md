@@ -46,7 +46,7 @@ Escribe cada línea en un mensaje aparte. Las dos primeras consultas se resuelve
 
 - `/route` permite previsualizar los dominios. `/new` inicia otro encargo al recibir el siguiente mensaje. Si omites los dominios, el motor los elige a partir de ese mensaje. Si no hay coincidencias, trabaja sin herramientas de dominio. El alcance se mantiene hasta cambiar de trabajo. Al cambiarlo se descartan la conversación y las lecturas anteriores.
 - `/status` muestra ID, cliente, etapa y dominios. `/work ID` recupera un trabajo activo de la misma carpeta. Si registró un worktree, hay que abrirlo allí. El ID recupera el estado del trabajo. El contenido del chat anterior no se reconstruye.
-- `/model codex` y `/model claude` seleccionan uno de los clientes habilitados en el perfil. Se usa el modelo predeterminado del cliente en un entorno limpio. Cambiar de cliente descarta el intercambio previo. En ACP también se ofrece el selector `model`. No se crean subagentes automáticos.
+- `/model codex` y `/model claude` seleccionan uno de los clientes habilitados en el perfil. Cambiar de cliente descarta el intercambio previo y las lecturas de la sesión. En ACP también se ofrece el selector `model`. Con `/models` puedes ver la tabla del cliente activo sin iniciar una inferencia.
 - `/complete evidencia` avanza un paso manual de un encargo creado desde el chat. La evidencia se guarda en el historial local. Un trabajo registrado por otro flujo mantiene sus comprobaciones originales. El modelo no puede confirmar pasos. `/help` muestra los comandos y `/exit` cierra la terminal.
 
 ## Qué puede ejecutar
@@ -75,8 +75,30 @@ El permiso `projectTools` es opcional, independiente de `tools` y vacío por def
 
 En Linux, el reemplazo usa intercambio atómico y conserva la versión desplazada en `recovery/` dentro de los datos privados, fuera de Git. El destino y esa carpeta deben compartir sistema de archivos. Si falla la verificación después del intercambio, el chat avisa que hubo una escritura y el historial registra `result = failed` y `effect = applied_unverified` en la operación y en el turno. Revisa ambas versiones antes de volver a editar. No se sobrescribe automáticamente una tercera edición para revertir. El usuario controla cuándo borrar las copias de recuperación. Se rechaza editar archivos con ACL o atributos extendidos que el motor no pueda preservar.
 
-## Elección de modelos para tareas futuras
+## Modelos por tarea
 
-La versión actual permite elegir cliente por sesión y cambiarlo manualmente. Para distribuir subtareas, la política del dominio tendría que acotar primero los datos, herramientas y proveedores permitidos. Después vendría la selección por tarea. Un coordinador fiable podría encargar una revisión complicada a un especialista de mayor capacidad y reservar los cálculos exactos para código determinista.
+En el menú de Linear elige **foreman → codex** o **foreman → claude**. En la terminal usa `fh chat codex` o `fh chat claude`. Escribe el pedido normalmente. Por ejemplo, «Propón una función para sumar dos enteros sin desbordamiento y pide una revisión independiente de los casos límite».
+
+El coordinador decide si responde directamente, pide una herramienta o encarga una subtarea. Cuando delega, indica el tipo de tarea y una instrucción acotada. Foreman elige el modelo en [la tabla del motor](../src/model_route.rs) y devuelve el resultado al coordinador para que lo compruebe y prepare la respuesta.
+
+| Función | Tipo | Codex | Claude |
+| --- | --- | --- | --- |
+| Coordinar y sintetizar | `coordinator` | `gpt-6.3-astra` | `opus` |
+| Investigar con la información recibida | `research` | `gpt-6-luna` | `haiku` |
+| Proponer una implementación | `implement` | `gpt-6.2-sol` | `sonnet` |
+| Preparar pruebas | `tests` | `gpt-6.1-sol` | `sonnet` |
+| Revisar por separado | `review` | `gpt-6.3-astra` | `opus` |
+
+Cada delegado es una llamada aislada dentro del cliente elegido. Recibe el tipo y la instrucción del coordinador, que puede incluir datos necesarios para esa subtarea. Se excluyen el historial automático, el catálogo de herramientas, los archivos y la memoria directa. El delegado devuelve texto. Los cambios en el proyecto siguen pasando por los permisos habituales del coordinador. La delegación de pruebas prepara casos o código y no ejecuta una suite.
+
+Se admiten hasta dos delegaciones secuenciales por mensaje dentro de seis llamadas totales, reservando una llamada para sintetizar. Las llamadas adicionales consumen cuota del cliente elegido. Si el modelo solicitado falla, el turno se detiene. Foreman no intenta enviar el encargo a otro proveedor. Los clientes directos conservan su configuración.
+
+Para comprobar un turno, toma el ID de `/status` y consulta su historial en la terminal. Sustituye `ACP-…` por el ID completo.
+
+```sh
+fh query '{"work":"ACP-…"}' | jq '.history[] | select(.action=="acp_model") | {client,kind,model,result,durationMs}'
+```
+
+Cada evento identifica el modelo solicitado al CLI. Los alias de Claude pueden resolver versiones distintas según el cliente. Estos eventos omiten la instrucción y la respuesta. La tabla es una asignación inicial, pendiente de evaluar con el trabajo real de cada dominio.
 
 Como referencia inicial, [SWE-bench](https://www.swebench.com/) evalúa resolución de incidencias de software, [τ²-bench](https://github.com/sierra-research/tau2-bench) evalúa interacción con usuarios y herramientas, y [BrowseComp](https://openai.com/index/browsecomp/) mide búsqueda de información difícil de encontrar. La elección final debe validarse con las mismas herramientas y casos del dominio, datos ficticios, pruebas reservadas, éxito verificado al primer intento, tiempo y coste. Un modelo que incumple un límite de acceso queda fuera aunque sea rápido. Para flujos clínicos o financieros conviene usar casos locales con resultados esperados y sin datos personales.
