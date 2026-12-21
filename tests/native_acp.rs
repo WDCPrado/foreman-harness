@@ -1,4 +1,4 @@
-//! FH-031/FH-032. El turno conserva los bloques originales. Cambiar de cliente
+//! FH-031/FH-032/FH-033. El turno conserva los bloques originales. Cambiar de modelo
 //! entrega contexto público del mismo chat una sola vez; /new lo descarta.
 //! Otro chat sigue aislado. Adaptador ausente → fallo visible sin sustitución.
 #![cfg(target_os = "linux")]
@@ -61,6 +61,23 @@ fn modelo_del_turno_nativo_conserva_la_sesion_y_la_secuencia_publica() {
 const CODEX: (&str, &str) = ("codex-acp", "codex");
 const CLAUDE: (&str, &str) = ("claude-agent-acp", "claude");
 
+fn id_actual(id: &str) -> &str {
+    match id {
+        "codex" => "codex:gpt-6.3-astra",
+        "claude" => "claude:opus",
+        _ => id,
+    }
+}
+
+fn modelo_actual(opciones: &Value) -> &Value {
+    &opciones["configOptions"]
+        .as_array()
+        .expect("El selector debe ofrecer opciones")
+        .iter()
+        .find(|o| o["id"] == "model")
+        .expect("Debe existir el selector de modelo")["currentValue"]
+}
+
 // El eco vuelve únicamente por ACP. No se abre un canal de escritura hacia el host.
 const ADAPTADOR: &str = r#"#!/usr/bin/python3
 import os, json, sys
@@ -81,6 +98,7 @@ def aviso(sid, tipo, **datos):
 
 inicializado = False
 turnos = {}
+modelos = {}
 pendientes = {}
 for linea in sys.stdin:
     req = json.loads(linea)
@@ -95,6 +113,8 @@ for linea in sys.stdin:
         assert inicializado
         sid = f'privada-{len(turnos)}'
         turnos[sid] = 0
+        modelos[sid] = (json.loads(os.environ.get('CODEX_CONFIG', '{}')).get('model')
+            if cliente == 'codex' else p.get('_meta', {}).get('claudeCode', {}).get('options', {}).get('model'))
         enviar(id=req['id'], result=dict(sessionId=sid))
     elif metodo == 'session/prompt':
         sid = p['sessionId']
@@ -124,6 +144,7 @@ for linea in sys.stdin:
         aviso(sid, 'agent_message_chunk', content=dict(type='text', text='Recibí ' + eco))
         uso = dict(used=17, size=128)
         if any(b.get('text', '').startswith('FH-032') for b in originales):
+            uso['modelo'] = modelos[sid]
             recursos = [b.get('resource', {}) for b in p['prompt'] if b.get('type') == 'resource']
             marcas = ['HISTORIA_CODEX_A', 'HISTORIA_CLAUDE_A', 'SECRETO_CHAT_B',
                 'Respuesta libre de codex', 'Respuesta libre de claude',
@@ -205,6 +226,8 @@ impl Acp {
         for ruta in [".codex/auth.json", ".claude/.credentials.json"] {
             archivo(&home.join(ruta), r#"{"token":"ficticio"}"#, 0o600);
         }
+        // Solo credenciales ficticias: los modelos deben estar disponibles sin caché local.
+        assert!(!home.join(".codex/models_cache.json").exists());
         let perfil = json!({"name":"Prueba","occupation":"Diseño","description":"ACP","tools":[],
             "deliverables":"Texto","kind":"custom","obsidian":"none","clients":["codex","claude"],
             "steps":[{"id":"entrega","label":"Entrega","tools":[]}]});
@@ -334,7 +357,28 @@ impl Acp {
             "session/new",
             json!({"cwd":self.casa.path().join("repo"),"mcpServers":[]}),
         );
-        assert_eq!(res["result"]["modes"]["currentModeId"], cliente, "{res}");
+        let opciones = &res["result"];
+        assert_eq!(
+            opciones["modes"]["currentModeId"],
+            id_actual(cliente),
+            "{res}"
+        );
+        assert_eq!(
+            opciones["models"]["currentModelId"],
+            id_actual(cliente),
+            "{res}"
+        );
+        assert_eq!(modelo_actual(opciones), id_actual(cliente), "{res}");
+        let modos = opciones["modes"]["availableModes"].as_array().unwrap();
+        for id in ["codex:gpt-6.3-astra", "claude:opus"] {
+            assert!(modos.iter().any(|m| m["id"] == id), "{res}");
+        }
+        assert!(
+            modos
+                .iter()
+                .all(|m| m["id"] != "codex" && m["id"] != "claude"),
+            "Los nombres de cliente solo son alias de entrada: {res}"
+        );
         let sid = res["result"]["sessionId"].as_str().unwrap().to_owned();
         if self.terminal {
             let limite = Instant::now() + Duration::from_secs(5);
@@ -534,9 +578,10 @@ fn cancelar_durante_una_confirmacion_conserva_el_historial_si_el_cliente_respond
     acp.turno(&sid, "codex", 3, texto("Continuar"));
 }
 
-// Tabla de decisión FH-032:
-// historial válido + otro CLI → un aviso al seleccionar y un recurso al primer prompt;
+// Tabla de decisión FH-032/FH-033 (sin caché):
+// historial válido + otro modelo (mismo u otro CLI) → un recurso al primer prompt;
 // siguiente prompt / otro chat / selección idéntica / después de /new → cero recursos.
+// ID ajeno → error, conserva modelo, sesión y cualquier traspaso pendiente.
 // El recurso solo contiene usuario y respuesta pública; los bloques originales no cambian.
 fn restricciones_traspaso(recepcion: &Value, anterior: Option<&str>) -> Vec<&'static str> {
     let mut fallos = vec![];
@@ -613,29 +658,29 @@ fn modelo_de_traspaso_exige_contexto_publico_una_vez_y_aislado() {
     );
 }
 
-fn seleccionar(acp: &mut Acp, sid: &str, via: &str, cliente: &str) -> Vec<Value> {
-    let (res, avisos) = match via {
-        "/model" => acp.prompt(sid, texto(&format!("{via} {cliente}"))),
-        "session/set_model" => acp.pedir(via, json!({"sessionId":sid,"modelId":cliente})),
-        "session/set_config_option" => acp.pedir(
-            via,
-            json!({"sessionId":sid,"configId":"model","value":cliente}),
-        ),
-        "session/set_mode" => acp.pedir(via, json!({"sessionId":sid,"modeId":cliente})),
+fn pedir_seleccion(acp: &mut Acp, sid: &str, via: &str, id: &str) -> (Value, Vec<Value>) {
+    match via {
+        "/model" => acp.prompt(sid, texto(&format!("{via} {id}"))),
+        "session/set_model" => acp.pedir(via, json!({"sessionId":sid,"modelId":id})),
+        "session/set_config_option" => {
+            acp.pedir(via, json!({"sessionId":sid,"configId":"model","value":id}))
+        }
+        "session/set_mode" => acp.pedir(via, json!({"sessionId":sid,"modeId":id})),
         _ => panic!("Vía desconocida"),
-    };
+    }
+}
+
+fn seleccionar(acp: &mut Acp, sid: &str, via: &str, id: &str) -> Vec<Value> {
+    let (res, avisos) = pedir_seleccion(acp, sid, via, id);
     assert!(res.get("result").is_some(), "{via}: {res}");
     if via.starts_with('/') {
         assert_eq!(res["result"]["stopReason"], "end_turn", "{res}");
     }
-    if via == "session/set_model" {
-        assert!(
-            res["result"]["configOptions"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|o| o["id"] == "model" && o["currentValue"] == cliente),
-            "El selector debe responder con el cliente elegido: {res}"
+    if matches!(via, "session/set_model" | "session/set_config_option") {
+        assert_eq!(
+            modelo_actual(&res["result"]),
+            id_actual(id),
+            "El selector debe responder con el ID completo del modelo elegido: {res}"
         );
     }
     avisos
@@ -679,7 +724,7 @@ fn prompt_observado(
     cliente: &str,
     numero: usize,
     anterior: Option<&str>,
-) {
+) -> Value {
     let bloques = json!([
         {"type":"text","text":"FH-032 ·  ¿Dónde\tva el cafe\u{301}?\n"},
         {"type":"image","mimeType":"image/png","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="},
@@ -702,13 +747,14 @@ fn prompt_observado(
         json!({"sessionUpdate":"tool_call","toolCallId":"t17","kind":"read","title":"Lectura","status":"in_progress"}),
         json!({"sessionUpdate":"tool_call_update","toolCallId":"t17","status":"completed"}),
         json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":format!("Recibí {bloques}")}}),
-        uso,
+        uso.clone(),
     ];
     assert_eq!(
         restricciones_turno(sid, &esperados, &avisos),
         Vec::<&str>::new(),
         "Los bloques originales y la secuencia pública siguen intactos: {avisos:?}"
     );
+    uso
 }
 
 fn preparar_cambio(terminal: bool, origen: &str) -> (Acp, String, String) {
@@ -819,6 +865,93 @@ fn misma_seleccion_conserva_la_sesion_sin_aviso_ni_recurso() {
                 let avisos = seleccionar(&mut acp, &a, via, origen);
                 comprobar_aviso(&a, &avisos, false, via.starts_with('/'));
                 prompt_observado(&mut acp, &a, origen, i + 2, None);
+            }
+        }
+    }
+}
+
+fn comprobar_cambio_de_modelo(origen: &str, destino: &str, id: &str, modelo: &str) {
+    for via in [
+        "session/set_model",
+        "session/set_config_option",
+        "session/set_mode",
+    ] {
+        let (mut acp, a, b) = preparar_cambio(false, origen);
+        seleccionar(&mut acp, &a, via, id);
+        for (numero, anterior) in [(1, Some(origen)), (2, None)] {
+            let uso = prompt_observado(&mut acp, &a, destino, numero, anterior);
+            assert_eq!(
+                uso["modelo"], modelo,
+                "{via}: el modelo elegido debe llegar al adaptador falso: {uso}"
+            );
+        }
+        let avisos = seleccionar(&mut acp, &a, via, id);
+        comprobar_aviso(&a, &avisos, false, false);
+        let uso = prompt_observado(&mut acp, &a, destino, 3, None);
+        assert_eq!(uso["modelo"], modelo);
+        let otro = prompt_observado(&mut acp, &b, "codex", 2, None);
+        assert_eq!(
+            otro["modelo"], "gpt-6.3-astra",
+            "El otro chat conserva su modelo"
+        );
+    }
+}
+
+#[test]
+fn selector_acp_del_mismo_cli_entrega_el_modelo_y_un_solo_traspaso() {
+    for (cliente, id, modelo) in [
+        ("codex", "codex:gpt-6.2-sol", "gpt-6.2-sol"),
+        ("claude", "claude:sonnet", "sonnet"),
+    ] {
+        comprobar_cambio_de_modelo(cliente, cliente, id, modelo);
+    }
+}
+
+#[test]
+fn selector_acp_entre_cli_entrega_el_modelo_y_un_solo_traspaso() {
+    for (origen, destino, id, modelo) in [
+        ("codex", "claude", "claude:sonnet", "sonnet"),
+        ("claude", "codex", "codex:gpt-6.2-sol", "gpt-6.2-sol"),
+    ] {
+        comprobar_cambio_de_modelo(origen, destino, id, modelo);
+    }
+}
+
+#[test]
+fn un_id_ajeno_no_cambia_el_modelo_la_sesion_ni_el_traspaso_pendiente() {
+    for (cliente, id, modelo) in [
+        ("codex", "codex:gpt-6.2-sol", "gpt-6.2-sol"),
+        ("claude", "claude:sonnet", "sonnet"),
+    ] {
+        for via in [
+            "session/set_model",
+            "session/set_config_option",
+            "session/set_mode",
+        ] {
+            let (mut acp, sid, _) = preparar_cambio(false, cliente);
+            seleccionar(&mut acp, &sid, via, id);
+            acp.leyo_adaptador();
+            for (numero, anterior) in [(1, Some(cliente)), (2, None)] {
+                for ajeno in [
+                    "otro:sonnet",
+                    "codex:sonnet",
+                    "claude:gpt-6.2-sol",
+                    "desconocido",
+                ] {
+                    let (res, avisos) = pedir_seleccion(&mut acp, &sid, via, ajeno);
+                    assert!(res.get("error").is_some(), "{via} aceptó {ajeno}: {res}");
+                    assert!(
+                        avisos.is_empty(),
+                        "El rechazo no cambia el selector: {avisos:?}"
+                    );
+                }
+                assert!(!acp.leyo_adaptador(), "El rechazo no invoca adaptadores");
+                let uso = prompt_observado(&mut acp, &sid, cliente, numero, anterior);
+                assert_eq!(
+                    uso["modelo"], modelo,
+                    "El rechazo conserva el modelo elegido"
+                );
+                acp.leyo_adaptador();
             }
         }
     }

@@ -245,7 +245,8 @@ fn modelos_del_alcance_respetan_cliente_y_desacuerdo_por_rol() {
         .contains("research: gpt-6.2-sol"));
     let claude = a.models("claude", "/new finance");
     assert!(claude.contains("research: sonnet"));
-    assert!(!claude.contains("gpt-6"));
+    assert!(!claude.contains("research: gpt-6"));
+    assert!(claude.contains("codex:gpt-6.3-astra"));
     a.write(
         "software",
         "models.json",

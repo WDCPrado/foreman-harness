@@ -262,7 +262,19 @@ fn restricciones_modelos(clients: &[&str], result: &Value) -> Vec<&'static str> 
     let mut errors = vec![];
     let options = result["configOptions"].as_array();
     let model = options.and_then(|options| options.iter().find(|v| v["id"] == "model"));
-    let expected: BTreeSet<_> = clients.iter().copied().collect();
+    let expected: BTreeSet<_> = clients
+        .iter()
+        .flat_map(|c| match *c {
+            "codex" => vec![
+                "codex:gpt-6.3-astra",
+                "codex:gpt-6-luna",
+                "codex:gpt-6.2-sol",
+                "codex:gpt-6.1-sol",
+            ],
+            "claude" => vec!["claude:opus", "claude:haiku", "claude:sonnet"],
+            _ => panic!("Cliente desconocido"),
+        })
+        .collect();
     if let Some(model) = model {
         let values: Vec<_> = model["options"]
             .as_array()
@@ -305,7 +317,13 @@ fn restricciones_modelos(clients: &[&str], result: &Value) -> Vec<&'static str> 
 
 #[test]
 fn modelo_catalogos_limitados_al_perfil() {
-    let good = json!({"configOptions":[{"id":"model","type":"select","currentValue":"codex","options":[{"value":"codex"}]}],"models":{"currentModelId":"codex","availableModels":[{"modelId":"codex"}]}});
+    let ids = [
+        "codex:gpt-6.3-astra",
+        "codex:gpt-6-luna",
+        "codex:gpt-6.2-sol",
+        "codex:gpt-6.1-sol",
+    ];
+    let good = json!({"configOptions":[{"id":"model","type":"select","currentValue":ids[0],"options":ids.map(|v|json!({"value":v}))}],"models":{"currentModelId":ids[0],"availableModels":ids.map(|v|json!({"modelId":v}))}});
     assert_eq!(restricciones_modelos(&["codex"], &good), Vec::<&str>::new());
     assert_eq!(
         restricciones_modelos(&["claude"], &good),
@@ -380,7 +398,7 @@ fn ambos_selectores_permiten_cambiar_y_rechazan_modelos_ajenos() {
         .iter()
         .find(|v| v["id"] == "model")
         .unwrap();
-    assert_eq!(model["currentValue"], "claude");
+    assert_eq!(model["currentValue"], "claude:opus");
     acp.ok(
         "session/set_model",
         json!({"sessionId":session,"modelId":"codex"}),
@@ -678,7 +696,7 @@ fn la_terminal_usa_el_mismo_perfil_y_no_lanza_proveedores_para_comandos_locales(
 }
 
 #[test]
-fn chat_models_muestra_la_tabla_del_cliente_elegido_sin_inferencia() {
+fn chat_models_lista_modelos_y_muestra_solo_las_asignaciones_del_cliente_activo() {
     for (client, models, foreign) in [
         (
             "codex",
@@ -711,7 +729,8 @@ fn chat_models_muestra_la_tabla_del_cliente_elegido_sin_inferencia() {
         for model in models {
             assert!(text.contains(model), "Falta {model}: {text}");
         }
-        assert!(!text.contains(foreign));
+        assert!(!text.contains(&format!("research: {foreign}")));
+        assert!(text.contains("codex:gpt-6.3-astra") && text.contains("claude:sonnet"));
         casa.no_provider();
     }
 }
@@ -898,9 +917,9 @@ fn mcp_descarta_destinos_ajenos_duplicados_o_sin_autenticacion() {
     }
     casa.no_provider();
 }
-// FH-027: IDs de protocolo estables; nombres que ve la persona en ambos selectores.
+// Sin cachés locales se ofrecen las rutas conocidas, una vez por modelo.
 #[test]
-fn fh027_ambas_listas_de_sesion_muestran_foreman_con_ids_internos() {
+fn ambas_listas_muestran_modelos_con_el_mismo_identificador() {
     let casa = Casa::new(Some(&["codex", "claude"]));
     let mut acp = Acp::start(&casa);
     acp.initialize();
@@ -915,7 +934,10 @@ fn fh027_ambas_listas_de_sesion_muestran_foreman_con_ids_internos() {
         .iter()
         .find(|option| option["id"] == "model")
         .unwrap();
-    for (id, name) in [("codex", "Foreman Codex"), ("claude", "Foreman Claude")] {
+    for (id, name) in [
+        ("codex:gpt-6.3-astra", "gpt-6.3-astra"),
+        ("claude:opus", "Claude Opus"),
+    ] {
         for (list, key) in [
             (&options["options"], "value"),
             (&result["models"]["availableModels"], "modelId"),
@@ -1268,5 +1290,84 @@ fn fh027_revocar_politica_durante_confirmacion_impide_restaurar_con_aprobacion()
         Vec::<&str>::new(),
         "{texto}"
     );
+    casa.no_provider();
+}
+
+#[test]
+fn linear_descubre_las_altas_y_bajas_de_ambos_cli_sin_invocar_modelos() {
+    let casa = Casa::new(Some(&["codex", "claude"]));
+    let codex = casa.home.join(".codex/models_cache.json");
+    let claude = casa
+        .home
+        .join(".claude/cache/model-catalog/fixture-cc.json");
+    for path in [&codex, &claude] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+    }
+    fs::write(
+        &codex,
+        json!({"models":[
+            {"slug":"gpt-6.3-astra","visibility":"list","display_name":"GPT-6.3-Astra"},
+            {"slug":"gpt-nuevo","visibility":"list","display_name":"GPT Nuevo"},
+            {"slug":"privado","visibility":"hide"},{"slug":"--help","visibility":"list"}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(&claude,json!({"catalog":{"config":{"provider_alias_targets":{"opus":{"default":"claude-nuevo"}},"models":[
+        {"id":"claude-nuevo","name":"Opus Nuevo","section":"main"},
+        {"id":"claude-otro","name":"Otro","section":"overflow"},
+        {"id":"claude-viejo","section":"deprecated"}
+    ]}}}).to_string()).unwrap();
+    let mut acp = Acp::start(&casa);
+    acp.initialize();
+    let first = acp.session(&casa);
+    let ids = |s: &Value| {
+        s["models"]["availableModels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["modelId"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        ids(&first),
+        vec![
+            "codex:gpt-6.3-astra",
+            "codex:gpt-nuevo",
+            "claude:claude-nuevo",
+            "claude:claude-otro"
+        ]
+    );
+    assert_eq!(
+        first["configOptions"][0]["options"][2]["name"],
+        "Claude Opus Nuevo"
+    );
+    let changed = acp.ok(
+        "session/set_model",
+        json!({"sessionId":first["sessionId"],"modelId":"codex:gpt-nuevo"}),
+    );
+    assert_eq!(
+        changed["configOptions"][0]["currentValue"],
+        "codex:gpt-nuevo"
+    );
+    fs::write(
+        codex,
+        json!({"models":[{"slug":"gpt-siguiente","visibility":"list"}]}).to_string(),
+    )
+    .unwrap();
+    let second = acp.session(&casa);
+    assert_eq!(second["models"]["currentModelId"], "codex:gpt-siguiente");
+    assert!(!ids(&second).contains(&json!("codex:gpt-nuevo")));
+    assert!(acp
+        .request(
+            "session/set_model",
+            json!({"sessionId":first["sessionId"],"modelId":"codex:gpt-nuevo"})
+        )
+        .0
+        .get("error")
+        .is_some());
+    assert!(acp
+        .prompt(&first["sessionId"], "hola")
+        .contains("disponible"));
     casa.no_provider();
 }

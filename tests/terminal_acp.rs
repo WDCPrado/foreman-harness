@@ -101,7 +101,7 @@ impl Acp {
                 .as_array()
                 .unwrap()
                 .len(),
-            2
+            7
         );
         let sid = value["result"]["sessionId"].as_str().unwrap().to_owned();
         if terminal {
@@ -163,19 +163,19 @@ fn terminal_anuncia_modos_y_sincroniza_seleccion_por_ambos_caminos() {
     assert_eq!(reply["result"], json!({}));
     assert_eq!(
         notices[0]["params"]["update"],
-        json!({"sessionUpdate":"current_mode_update","currentModeId":"codex"})
+        json!({"sessionUpdate":"current_mode_update","currentModeId":"codex:gpt-6.3-astra"})
     );
     assert!(notices.iter().any(|v| {
         let update = &v["params"]["update"];
         update["sessionUpdate"] == "config_option_update"
-            && update["configOptions"][0]["currentValue"] == "codex"
+            && update["configOptions"][0]["currentValue"] == "codex:gpt-6.3-astra"
     }));
     acp.prompt(4, &sid, "/model claude");
     let (reply, notices) = acp.response(4);
     assert_eq!(reply["result"]["stopReason"], "end_turn");
     assert!(notices
         .iter()
-        .any(|v| v["params"]["update"]["currentModeId"] == "claude"));
+        .any(|v| v["params"]["update"]["currentModeId"] == "claude:opus"));
     acp.send(json!({"jsonrpc":"2.0","id":5,"method":"session/set_mode","params":{"sessionId":sid,"modeId":"ajeno"}}));
     assert!(acp.response(5).0.get("error").is_some());
 }
@@ -497,8 +497,11 @@ fn el_selector_de_modelos_refleja_el_cliente_sin_ofrecer_otro_selector_de_agente
     let (value, _) = acp.response(2);
     let options = &value["result"];
     assert!(options.get("modes").is_none());
-    assert_eq!(options["configOptions"][0]["currentValue"], "claude");
-    assert_eq!(options["configOptions"][0]["options"][0]["value"], "claude");
+    assert_eq!(options["configOptions"][0]["currentValue"], "claude:opus");
+    assert_eq!(
+        options["configOptions"][0]["options"][0]["value"],
+        "claude:opus"
+    );
     acp.send(
         json!({"jsonrpc":"2.0","id":3,"method":"session/set_config_option",
         "params":{"sessionId":options["sessionId"],"configId":"model","value":"codex"}}),
@@ -506,7 +509,7 @@ fn el_selector_de_modelos_refleja_el_cliente_sin_ofrecer_otro_selector_de_agente
     let (changed, notices) = acp.response(3);
     assert_eq!(
         changed["result"]["configOptions"][0]["currentValue"],
-        "codex"
+        "codex:gpt-6.3-astra"
     );
     assert!(!notices
         .iter()
