@@ -337,6 +337,7 @@ fn chat_conserva_texto_simple_y_modelos_locales_para_ambos_clientes() {
         (vec!["chat"], "codex", "gpt-6.3-astra"),
         (vec!["chat", "codex"], "codex", "gpt-6.3-astra"),
         (vec!["chat", "claude"], "claude", "opus"),
+        (vec!["chat", "claude:sonnet"], "claude", "sonnet"),
     ] {
         let casa = Casa::new(&["codex", "claude"]);
         let (status, out, err) = casa.pipe(&args, b"/status\n/models\n/new\n/status\n/exit\n");
@@ -386,6 +387,7 @@ fn con_perfil_y_tty_el_arranque_por_defecto_y_explicito_es_tui() {
         (vec!["tui"], "codex"),
         (vec!["tui", "codex"], "codex"),
         (vec!["tui", "claude"], "claude"),
+        (vec!["tui", "claude:sonnet"], "claude:sonnet"),
     ] {
         let casa = Casa::new(&["codex", "claude"]);
         let toad = casa.root.path().join("bin/toad");
@@ -456,8 +458,8 @@ read -r _"#,
     )
     .unwrap();
     fs::set_permissions(&command, fs::Permissions::from_mode(0o700)).unwrap();
-    let mut tui = Terminal::start(&casa, &["tui", "--opencode", "claude"]);
-    tui.expect("acp --terminal claude");
+    let mut tui = Terminal::start(&casa, &["tui", "--opencode", "claude:sonnet"]);
+    tui.expect("acp --terminal claude:sonnet");
     tui.finish(b"\r");
     casa.no_provider();
 }

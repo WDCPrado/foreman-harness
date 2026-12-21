@@ -188,6 +188,34 @@ impl Turn<'_> {
     }
 }
 
+// Algunos adaptadores solo anuncian el modelo como opción de configuración.
+// La sesión privada todavía no ha recibido la conversación.
+fn check_selected_model(started: &Value, client: &str, requested: &str) -> Result<()> {
+    let reported = started["configOptions"]
+        .as_array()
+        .and_then(|opts| {
+            opts.iter()
+                .find(|c| c["category"] == "model" || c["id"] == "model")
+        })
+        .and_then(|c| c["currentValue"].as_str())
+        .or_else(|| started["models"]["currentModelId"].as_str());
+    if let Some(reported) = reported {
+        let actual = if client == "codex" {
+            reported.split('[').next().unwrap_or(reported)
+        } else {
+            reported
+        };
+        ensure!(
+            actual == requested
+                || model_route::choices(client)
+                    .iter()
+                    .any(|c| c.matches(requested) && c.matches(actual)),
+            ModelUnavailable
+        );
+    }
+    Ok(())
+}
+
 impl Bridge {
     fn start(turn: &mut Turn<'_>, context: InferenceContext) -> Result<Self> {
         let dir = tempfile::Builder::new().prefix("fh-acp-").tempdir()?;
@@ -253,6 +281,7 @@ impl Bridge {
                 "allowedTools":["mcp__foreman__*"],"allowDangerouslySkipPermissions":false}}});
         }
         let started = bridge.request(turn, "session/new", new)?;
+        check_selected_model(&started, &turn.session.model, &model)?;
         bridge.session_id = started["sessionId"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -502,8 +531,18 @@ impl Session {
         mut event: impl FnMut(Value) -> Result<()>,
     ) -> Result<&'static str> {
         self.changes.clear();
+        let job = match self.prepare_job(text, cancel) {
+            Ok(job) => job,
+            Err(error) => {
+                let pending = self.handoff.take();
+                if error.is::<ModelUnavailable>() {
+                    self.handoff =
+                        pending.filter(|h| self.active().is_ok_and(|job| h.shareable(self, &job)));
+                }
+                return Err(error);
+            }
+        };
         let mut recent = self.handoff.take();
-        let job = self.prepare_job(text, cancel)?;
         let start = Instant::now();
         let context = self.inference_context(&job)?;
         let result = (|| {
@@ -523,7 +562,7 @@ impl Session {
                 event(update)
             };
             let mut turn = Turn {
-                pending: if switched { recent.take() } else { None },
+                pending: None,
                 session: self,
                 job: &job,
                 cancel,
@@ -532,8 +571,19 @@ impl Session {
             };
             let mut bridge = match existing {
                 Some(bridge) => bridge,
-                None => Bridge::start(&mut turn, context)?,
+                None => match Bridge::start(&mut turn, context) {
+                    Ok(bridge) => bridge,
+                    Err(err) => {
+                        if err.is::<ModelUnavailable>() {
+                            self.handoff = recent.filter(|history| history.shareable(self, &job));
+                        }
+                        return Err(err);
+                    }
+                },
             };
+            if switched {
+                turn.pending = recent.take();
+            }
             let response = bridge.request(
                 &mut turn,
                 "session/prompt",

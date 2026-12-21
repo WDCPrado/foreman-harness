@@ -115,7 +115,10 @@ for linea in sys.stdin:
         turnos[sid] = 0
         modelos[sid] = (json.loads(os.environ.get('CODEX_CONFIG', '{}')).get('model')
             if cliente == 'codex' else p.get('_meta', {}).get('claudeCode', {}).get('options', {}).get('model'))
-        enviar(id=req['id'], result=dict(sessionId=sid))
+        if modelos[sid]=='gpt-discrepancia':
+            enviar(id=req['id'], result=dict(sessionId=sid,configOptions=[dict(id='model',currentValue='gpt-otro')]))
+        else:
+            enviar(id=req['id'], result=dict(sessionId=sid))
     elif metodo == 'session/prompt':
         sid = p['sessionId']
         turnos[sid] += 1
@@ -997,6 +1000,14 @@ fn una_revocacion_antes_del_envio_descarta_el_historial_aunque_se_reactive_el_cl
                 .any(|n| n["params"]["update"]["recepcion"] == json!([])));
         }
         archivo(&path, &original, 0o600);
+        let (_, avisos) = acp.prompt(&sid, texto("/status"));
+        assert_eq!(
+            avisos
+                .iter()
+                .filter(|u| u["params"]["update"]["sessionUpdate"] == "config_option_update")
+                .count(),
+            1
+        );
         prompt_observado(
             &mut acp,
             &sid,
@@ -1032,5 +1043,123 @@ fn rechazar_una_seleccion_revocada_tambien_borra_el_traspaso_pendiente() {
     );
     assert!(res.get("error").is_some());
     archivo(&path, &original, 0o600);
+    let (_, avisos) = acp.prompt(&sid, texto("/status"));
+    assert!(avisos.iter().any(|v| v["params"]["update"]["sessionUpdate"]
+        == "config_option_update"
+        && v.to_string().contains("codex:gpt-6.3-astra")));
     prompt_observado(&mut acp, &sid, "claude", 1, None);
+}
+
+#[test]
+fn si_retiraron_el_modelo_antes_de_contestar_otro_puede_recibir_el_traspaso() {
+    let (mut acp, sid, _) = preparar_cambio(false, "codex");
+    seleccionar(&mut acp, &sid, "session/set_model", "codex:gpt-6.2-sol");
+    let path = acp.casa.path().join(".codex/models_cache.json");
+    archivo(
+        &path,
+        r#"{"models":[{"slug":"gpt-nuevo","visibility":"list"}]}"#,
+        0o600,
+    );
+    acp.leyo_adaptador();
+    let (res, updates) = acp.prompt(&sid, texto("no enviar"));
+    assert!(res.get("error").is_some() && !acp.leyo_adaptador());
+    assert!(updates
+        .iter()
+        .any(
+            |u| u["params"]["update"]["sessionUpdate"] == "config_option_update"
+                && u.to_string().contains("codex:gpt-nuevo")
+        ));
+    seleccionar(&mut acp, &sid, "session/set_model", "codex:gpt-nuevo");
+    let uso = prompt_observado(&mut acp, &sid, "codex", 1, Some("codex"));
+    assert_eq!(uso["modelo"], "gpt-nuevo");
+}
+
+#[test]
+fn el_predeterminado_retirado_tampoco_recibe_el_mensaje() {
+    let mut acp = Acp::iniciar(&[], &[CODEX, CLAUDE]);
+    let sid = acp.sesion("codex");
+    archivo(
+        &acp.casa.path().join(".codex/models_cache.json"),
+        r#"{"models":[{"slug":"gpt-nuevo","visibility":"list"}]}"#,
+        0o600,
+    );
+    let (res, _) = acp.prompt(&sid, texto("no enviar"));
+    assert!(res.get("error").is_some() && !acp.leyo_adaptador());
+}
+
+#[test]
+fn elegir_la_version_del_alias_activo_conserva_el_proceso() {
+    let mut acp = Acp::iniciar(&["--terminal", "claude"], &[CODEX, CLAUDE]);
+    let cache = acp.casa.path().join(".claude/cache/model-catalog");
+    fs::create_dir_all(&cache).unwrap();
+    archivo(
+        &cache.join("fixture-cc.json"),
+        r#"{"catalog":{"config":{"provider_alias_targets":{"opus":{"default":"claude-opus-nuevo"}},"models":[{"id":"claude-opus-nuevo","name":"Opus Nuevo","section":"main"}]}}}"#,
+        0o600,
+    );
+    let (res, _) = acp.pedir(
+        "session/new",
+        json!({"cwd":acp.casa.path().join("repo"),"mcpServers":[]}),
+    );
+    let sid = res["result"]["sessionId"].as_str().unwrap();
+    assert_eq!(modelo_actual(&res["result"]), "claude:claude-opus-nuevo");
+    acp.local(sid, "/status", "claude");
+    acp.turno(sid, "claude", 1, texto("Primero"));
+    seleccionar(
+        &mut acp,
+        sid,
+        "session/set_model",
+        "claude:claude-opus-nuevo",
+    );
+    acp.turno(sid, "claude", 2, texto("Siguiente"));
+}
+
+#[test]
+fn un_adaptador_que_anuncia_otro_modelo_no_recibe_el_prompt() {
+    let (mut acp, sid, _) = preparar_cambio(false, "codex");
+    archivo(
+        &acp.casa.path().join(".codex/models_cache.json"),
+        r#"{"models":[{"slug":"gpt-discrepancia","visibility":"list"}]}"#,
+        0o600,
+    );
+    seleccionar(
+        &mut acp,
+        &sid,
+        "session/set_model",
+        "codex:gpt-discrepancia",
+    );
+    let (res, avisos) = acp.prompt(&sid, texto("No reenviar"));
+    assert!(res.get("error").is_some(), "{res}");
+    assert!(!json!(avisos).to_string().contains("No reenviar"));
+    assert!(json!(avisos).to_string().contains("disponible"));
+    seleccionar(&mut acp, &sid, "session/set_model", "claude");
+    prompt_observado(&mut acp, &sid, "claude", 1, Some("codex"));
+}
+
+#[test]
+fn renovar_un_alias_no_reemplaza_el_modelo_de_un_chat_abierto() {
+    let mut acp = Acp::iniciar(&[], &[CODEX, CLAUDE]);
+    let sid = acp.sesion("codex");
+    let dir = acp.casa.path().join(".claude/cache/model-catalog");
+    fs::create_dir_all(&dir).unwrap();
+    let cambiar = |version: &str| {
+        archivo(
+            &dir.join("fixture-cc.json"),
+            &json!({"catalog":{"config":{"provider_alias_targets":{"opus":{"default":version}},
+        "models":[{"id":"claude-a","section":"main"},{"id":"claude-b","section":"main"}]}}})
+            .to_string(),
+            0o600,
+        )
+    };
+    cambiar("claude-a");
+    let (res, _) = acp.pedir(
+        "session/set_model",
+        json!({"sessionId":sid,"modelId":"claude"}),
+    );
+    assert_eq!(modelo_actual(&res["result"]), "claude:claude-a");
+    let first = prompt_observado(&mut acp, &sid, "claude", 1, None);
+    assert_eq!(first["modelo"], "claude-a");
+    cambiar("claude-b");
+    let next = prompt_observado(&mut acp, &sid, "claude", 2, None);
+    assert_eq!(next["modelo"], "claude-a");
 }

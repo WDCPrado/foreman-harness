@@ -29,7 +29,7 @@ pub(crate) enum Client {
 
 impl Client {
     pub(crate) fn validated(name: &str, model: &str) -> Result<Self> {
-        crate::model_route::validate(name, model)?;
+        crate::model_route::validate_runtime(name, model)?;
         match name {
             "codex" => Ok(Self::Codex),
             "claude" => Ok(Self::Claude),

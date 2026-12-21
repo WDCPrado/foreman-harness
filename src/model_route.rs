@@ -1,10 +1,11 @@
 //! Selección determinista de modelos dentro del cliente elegido.
+mod catalog;
 use anyhow::{bail, ensure, Context, Result};
+pub(crate) use catalog::{choices, valid_id, Choice};
 use serde_json::{json, Value};
 use std::path::Path;
 
-// Cada fila es (kind, modelo Codex, modelo Claude). Esta es la única tabla
-// tanto para seleccionar como para validar y mostrar /models.
+// Asignaciones base por tarea. También sirven para arrancar sin caché del CLI.
 const ROUTES: [(&str, [&str; 2]); 5] = [
     ("coordinator", ["gpt-6.3-astra", "opus"]),
     ("research", ["gpt-6-luna", "haiku"]),
@@ -32,15 +33,6 @@ pub fn model(client: &str, kind: &str) -> Result<&'static str> {
         .find(|(name, _)| *name == kind)
         .map(|(_, models)| models[column])
         .ok_or_else(|| anyhow::anyhow!("Tipo de inferencia no permitido"))
-}
-
-pub fn table(client: &str) -> Result<String> {
-    let column = column(client)?;
-    Ok(ROUTES
-        .iter()
-        .map(|(kind, models)| format!("{kind}: {}", models[column]))
-        .collect::<Vec<_>>()
-        .join("\n"))
 }
 
 // Los nombres locales solo seleccionan identificadores que el adaptador ya conoce.
@@ -85,16 +77,22 @@ pub fn assignments(home: &Path, client: &str, domains: &Value) -> Result<Value> 
     Ok(map)
 }
 
-pub fn scoped_table(home: &Path, client: &str, domains: &Value) -> Result<String> {
-    if domains.as_array().is_some_and(Vec::is_empty) {
-        return table(client);
-    }
-    let choices = assignments(home, client, domains)?;
-    Ok(ROUTES
+pub fn scoped_table(choices: &Value) -> String {
+    ROUTES
         .iter()
         .map(|(kind, _)| format!("{kind}: {}", choices[*kind].as_str().unwrap()))
         .collect::<Vec<_>>()
-        .join("\n"))
+        .join("\n")
+}
+
+// La configuración de delegados sigue restringida a ROUTES. Solo la elección
+// interactiva puede añadir un modelo procedente del catálogo público del CLI.
+pub(crate) fn validate_runtime(client: &str, model: &str) -> Result<()> {
+    ensure!(
+        choices(client).iter().any(|c| c.matches(model)),
+        "Modelo de inferencia no permitido para el cliente"
+    );
+    Ok(())
 }
 
 pub(crate) fn validate(client: &str, model: &str) -> Result<()> {
@@ -136,7 +134,8 @@ mod tests {
                 .zip(expected)
                 .map(|(kind, model)| format!("{kind}: {model}"))
                 .collect();
-            assert_eq!(table(client).unwrap(), lines.join("\n"));
+            let rows = assignments(Path::new("/"), client, &json!([])).unwrap();
+            assert_eq!(scoped_table(&rows), lines.join("\n"));
         }
     }
 
@@ -144,7 +143,6 @@ mod tests {
     fn rechaza_clientes_tipos_y_modelos_fuera_de_la_lista() {
         for client in ["", "Codex", "claude ", "otro"] {
             assert!(model(client, "coordinator").is_err());
-            assert!(table(client).is_err());
             assert!(validate(client, "opus").is_err());
         }
         for client in ["codex", "claude"] {

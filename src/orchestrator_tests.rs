@@ -19,6 +19,8 @@ pub(super) fn fixture() -> (TempDir, Session) {
     fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
     let session = Session {
         bridge: None,
+        primary: None,
+        resolved_alias: None,
         handoff: None,
         root_id: project_files::repository_id(&root),
         disabled: BTreeSet::new(),
@@ -2885,4 +2887,26 @@ fn retirar_lectura_al_origen_invalida_el_traspaso_aunque_el_destino_la_conserve(
     policy["memory"]["readers"] = json!(["cli", "claude"]);
     fs::write(&path, policy.to_string()).unwrap();
     assert!(!history.shareable(&session, &job));
+}
+
+#[test]
+fn elegir_el_principal_respeta_la_asignacion_del_investigador_en_finanzas() {
+    let (_tmp, mut s) = fixture();
+    s.select("codex:gpt-6.1-sol").unwrap();
+    let mut trace = vec![];
+    s.prompt(
+        "presupuesto",
+        &AtomicBool::new(false),
+        no_consent,
+        |_, model, _, _| {
+            trace.push(model.to_owned());
+            if trace.len() == 1 {
+                Ok(delegate("research", "analizar"))
+            } else {
+                Ok(answer("ok"))
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(trace, ["gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.1-sol"]);
 }

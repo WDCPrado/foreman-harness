@@ -10,7 +10,7 @@ mod progress;
 #[path = "session_permissions.rs"]
 mod session_permissions;
 
-use crate::{acp, domain_memory, domains, flow, private, project_files, sandbox};
+use crate::{acp, domain_memory, domains, flow, model_route, private, project_files, sandbox};
 use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -22,7 +22,7 @@ use std::{
     time::Instant,
 };
 
-const HELP:&str="Foreman · /status muestra el cliente y el trabajo. /route <texto> anticipa los dominios sin iniciar un trabajo. /new [dominios separados por espacios] empieza otro encargo con el próximo mensaje. /work <ID> retoma un trabajo de esta carpeta. /permisos muestra las acciones autónomas. /permisos quitar <nombre|todo> restringe este chat. /permisos permitir <nombre> o /permisos inicial restaura con confirmación. Usa el selector de tu interfaz para cambiar de cliente. En fh chat, /model <cliente> cambia de cliente y /models muestra el modelo configurado. /complete <evidencia> confirma el paso actual de un trabajo de chat y guarda la evidencia local. /help muestra esta ayuda.";
+const HELP:&str="Foreman · /status muestra el cliente y el trabajo. /route <texto> anticipa los dominios sin iniciar un trabajo. /new [dominios separados por espacios] empieza otro encargo con el próximo mensaje. /work <ID> retoma un trabajo de esta carpeta. /permisos muestra las acciones autónomas. /permisos quitar <nombre|todo> restringe este chat. /permisos permitir <nombre> o /permisos inicial restaura con confirmación. Elige el modelo principal en el selector de tu interfaz. En fh chat, /models muestra las opciones y /model <cliente:modelo> elige una. /complete <evidencia> confirma el paso actual de un trabajo de chat y guarda la evidencia local. /help muestra esta ayuda.";
 
 const INSTRUCTION: &str = r#"Trabajas para Foreman. Responde en el idioma del usuario. Respeta la etapa y las guías seleccionadas. Solo puedes devolver un objeto JSON, sin Markdown exterior:
 {"action":"answer","text":"respuesta final"}
@@ -227,6 +227,17 @@ enum Operation {
     Stop(&'static str, String),
 }
 
+#[derive(Debug)]
+pub(crate) struct ModelUnavailable;
+impl std::fmt::Display for ModelUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "El modelo elegido ya no está disponible. Elige otro modelo antes de continuar.",
+        )
+    }
+}
+impl std::error::Error for ModelUnavailable {}
+
 pub struct Session {
     bridge: Option<native::Bridge>,
     handoff: Option<History>,
@@ -235,6 +246,10 @@ pub struct Session {
     root: PathBuf,
     pub(crate) channel: &'static str,
     pub(crate) model: String,
+    // Sin selección explícita, el dominio decide la coordinación.
+    primary: Option<String>,
+    // Versión concreta del alias al empezar este encargo nativo.
+    resolved_alias: Option<String>,
     work: Option<String>,
     selected: Option<Value>,
     previous: Option<History>,
@@ -257,8 +272,8 @@ pub(crate) fn role(kind: &str) -> &'static str {
 
 fn client_label(id: &str) -> &str {
     match id {
-        "codex" => "Foreman Codex",
-        "claude" => "Foreman Claude",
+        "codex" => "Codex",
+        "claude" => "Claude",
         _ => id,
     }
 }
@@ -289,7 +304,7 @@ impl Session {
     pub fn new(root: PathBuf) -> Result<Self> {
         let home = private::storage(false)?;
         let model = clients(&home)?.into_iter().next().unwrap_or_default();
-        Ok(Self {
+        let mut session = Self {
             bridge: None,
             handoff: None,
             on_call: None,
@@ -299,30 +314,75 @@ impl Session {
             root,
             channel: "acp",
             model,
+            primary: None,
+            resolved_alias: None,
             work: None,
             selected: None,
             previous: None,
             reads: HashMap::new(),
             changes: Vec::new(),
-        })
+        };
+        if !session.model.is_empty() {
+            let choices = session.available()?;
+            let preferred = session.configured_model()?;
+            if !choices
+                .iter()
+                .any(|c| c.client == session.model && c.matches(&preferred))
+            {
+                let first = choices
+                    .first()
+                    .context("No hay modelos disponibles en el perfil")?;
+                session.model.clone_from(&first.client);
+                session.primary = Some(first.id.clone());
+            }
+        }
+        Ok(session)
     }
+    fn available(&self) -> Result<Vec<model_route::Choice>> {
+        Ok(clients(&self.home)?
+            .iter()
+            .flat_map(|client| model_route::choices(client))
+            .collect())
+    }
+
+    fn current_key(&self, choices: &[model_route::Choice]) -> Result<String> {
+        if self.model.is_empty() {
+            return Ok(String::new());
+        }
+        let id = self.configured_model()?;
+        Ok(choices
+            .iter()
+            .find(|c| c.client == self.model && c.matches(&id))
+            .map_or_else(|| format!("{}:{id}", self.model), model_route::Choice::key))
+    }
+
     pub fn options(&self) -> Result<Value> {
-        let mut available = clients(&self.home)?;
-        available.sort_by_key(|client| client != &self.model);
-        let names = available
+        let mut available = self.available()?;
+        let current = self.current_key(&available)?;
+        // El primer elemento también es el predeterminado en OpenCode.
+        available.sort_by_key(|c| (c.key() != current, c.client != self.model));
+        let mut names = available
             .iter()
-            .map(|v| json!({"value":v,"name":client_label(v)}))
+            .map(|c| json!({"value":c.key(),"name":c.name}))
             .collect::<Vec<_>>();
-        let models = available
+        let mut models = available
             .iter()
-            .map(|v| json!({"modelId":v,"name":client_label(v)}))
+            .map(|c| json!({"modelId":c.key(),"name":c.name}))
             .collect::<Vec<_>>();
+        // ACP exige que el valor actual exista en la lista. Si desaparece a mitad
+        // del chat, no seleccionar otro cliente en nombre del usuario.
+        if !current.is_empty() && !available.iter().any(|c| c.key() == current) {
+            let name = "Modelo no disponible · elige otro";
+            names.push(json!({"value":current,"name":name}));
+            models.push(json!({"modelId":current,"name":name}));
+        }
         Ok(
-            json!({"configOptions":[{"id":"model","name":"Cliente de Foreman","category":"model","type":"select","currentValue":self.model,"options":names}],
-            "models":{"availableModels":models,"currentModelId":self.model}}),
+            json!({"configOptions":[{"id":"model","name":"Modelo principal","category":"model","type":"select","currentValue":current,"options":names}],
+            "models":{"availableModels":models,"currentModelId":current}}),
         )
     }
     fn clear(&mut self) {
+        self.resolved_alias = None;
         self.bridge = None;
         self.handoff = None;
         self.previous = None;
@@ -330,17 +390,36 @@ impl Session {
     }
     pub fn select(&mut self, id: &str) -> Result<Option<String>> {
         let recent = self.handoff.take();
-        let enabled = clients(&self.home)?.iter().any(|s| s == id);
-        let previous = self.model.clone();
-        if enabled && previous != id {
-            self.clear();
-            self.model = id.into();
+        let choices = self.available()?;
+        let previous = self.current_key(&choices)?;
+        let old_client = self.model.clone();
+        // Los nombres de cliente se conservan como atajos de entrada, nunca como filas.
+        let selection = if id.contains(':') {
+            choices.iter().find(|c| c.key() == id)
+        } else {
+            let default = self.default_model(id).ok();
+            choices
+                .iter()
+                .filter(|c| c.client == id)
+                .min_by_key(|c| !default.as_ref().is_some_and(|m| c.matches(m)))
+        };
+        if let Some(choice) = selection {
+            if previous != choice.key() {
+                self.clear();
+            }
+            self.model.clone_from(&choice.client);
+            self.primary =
+                if !id.contains(':') && self.default_model(id).is_ok_and(|m| choice.matches(&m)) {
+                    None
+                } else {
+                    Some(choice.id.clone())
+                };
         }
         // También descartar un traspaso revocado al rechazar una selección.
         self.handoff =
             recent.filter(|history| self.active().is_ok_and(|job| history.shareable(self, &job)));
-        ensure!(enabled, "Cliente no habilitado");
-        if previous == id {
+        let choice = selection.context("Cliente o modelo no disponible en el perfil")?;
+        if previous == choice.key() {
             return Ok(None);
         }
         let detail = if self.handoff.is_some() {
@@ -348,10 +427,22 @@ impl Session {
         } else {
             "Sin historial compartido."
         };
+        let old_name = choices
+            .iter()
+            .find(|c| c.key() == previous)
+            .map_or(previous.as_str(), |c| c.name.as_str());
+        let label = |client: &str, name: &str| {
+            let prefix = client_label(client);
+            if name.starts_with(prefix) {
+                name.to_owned()
+            } else {
+                format!("{prefix} · {name}")
+            }
+        };
         Ok(Some(format!(
             "{} → {}. {detail}",
-            client_label(&previous),
-            client_label(id)
+            label(&old_client, old_name),
+            label(&choice.client, &choice.name)
         )))
     }
     fn scope<'a>(&'a self, cancel: &'a AtomicBool) -> flow::ChatScope<'a> {
@@ -371,12 +462,19 @@ impl Session {
         Ok(job)
     }
     fn configured_model(&self) -> Result<String> {
+        match self.primary.as_ref().or(self.resolved_alias.as_ref()) {
+            Some(model) => Ok(model.clone()),
+            None => self.default_model(&self.model),
+        }
+    }
+
+    fn default_model(&self, client: &str) -> Result<String> {
         let domains = if self.work.is_some() {
             self.active()?["domains"].clone()
         } else {
             self.route("", self.selected.as_ref())?
         };
-        let models = crate::model_route::assignments(&self.home, &self.model, &domains)?;
+        let models = model_route::assignments(&self.home, client, &domains)?;
         Ok(models["coordinator"]
             .as_str()
             .context("Falta modelo")?
@@ -416,9 +514,9 @@ impl Session {
         let mut status = self.job_status();
         if self.native_enabled() {
             status.push_str(" · sesión nativa ACP");
-            if let Ok(model) = self.configured_model() {
-                status.push_str(&format!(" · modelo configurado {model}"));
-            }
+        }
+        if let Ok(model) = self.configured_model() {
+            status.push_str(&format!(" · modelo configurado {model}"));
         }
         if self.channel == "terminal" {
             status.push_str(&format!("\nCarpeta `{}`", self.folder()));
@@ -489,19 +587,27 @@ impl Session {
                 }
             }
             "/model" | "/models" => {
-                if self.native_enabled() {
-                    let model = self.configured_model()?;
-                    return Ok(format!(
-                        "{} · {model} · sesión nativa ACP\nEl cliente administra sus subagentes.",
-                        client_label(&self.model)
-                    ));
-                }
-                let domains = if self.work.is_some() {
-                    self.active()?["domains"].clone()
+                let mut info = if self.native_enabled() {
+                    format!(
+                        "{} · {} · sesión nativa ACP\nEl cliente administra sus subagentes.",
+                        client_label(&self.model),
+                        self.configured_model()?
+                    )
                 } else {
-                    self.selected.clone().unwrap_or_else(|| json!([]))
+                    let domains = if self.work.is_some() {
+                        self.active()?["domains"].clone()
+                    } else {
+                        self.selected.clone().unwrap_or_else(|| json!([]))
+                    };
+                    model_route::scoped_table(&self.assignments(&domains)?)
                 };
-                return crate::model_route::scoped_table(&self.home, &self.model, &domains);
+                if command == "/models" {
+                    info.push_str("\n\nElige con /model <cliente:modelo>");
+                    for choice in self.available()? {
+                        info.push_str(&format!("\n{} · {}", choice.key(), choice.name));
+                    }
+                }
+                return Ok(info);
             }
             "/route" => {
                 return Ok(format!(
@@ -625,8 +731,22 @@ impl Session {
             clients(&self.home)?.contains(&self.model),
             "Cliente deshabilitado"
         );
+        let domains = if self.work.is_none() {
+            self.route(text, self.selected.as_ref())?
+        } else {
+            self.active()?["domains"].clone()
+        };
+        let models = self.assignments(&domains)?;
+        let id = models["coordinator"].as_str().context("Falta modelo")?;
+        let chosen = model_route::choices(&self.model)
+            .into_iter()
+            .find(|c| c.matches(id))
+            .ok_or(ModelUnavailable)?;
+        if self.primary.is_none() && self.native_enabled() && chosen.id != id {
+            self.resolved_alias = Some(chosen.id);
+        }
         if self.work.is_none() {
-            let selected = self.route(text, self.selected.as_ref())?;
+            let selected = domains;
             let id = format!("ACP-{}", acp::token()?);
             flow::chat_start(&self.home, &self.scope(cancel), &id, &selected)?;
             self.selected = None;
@@ -760,6 +880,14 @@ impl Session {
         })
     }
 
+    fn assignments(&self, domains: &Value) -> Result<Value> {
+        let mut models = model_route::assignments(&self.home, &self.model, domains)?;
+        if let Some(id) = self.primary.as_ref().or(self.resolved_alias.as_ref()) {
+            models["coordinator"] = json!(id);
+        }
+        Ok(models)
+    }
+
     fn inference_context(&self, job: &Value) -> Result<InferenceContext> {
         let mut scope = domains::context(&self.home, job, &json!({}))?;
         let access = self.catalog(job, &self.disabled)?;
@@ -773,8 +901,7 @@ impl Session {
             }
         }
         scope["skills"] = skills;
-        scope["models"] =
-            crate::model_route::assignments(&self.home, &self.model, &job["domains"])?;
+        scope["models"] = self.assignments(&job["domains"])?;
         Ok(InferenceContext { scope, access })
     }
 
@@ -1435,7 +1562,7 @@ fn printable(text: &str) -> String {
 fn terminal_session(args: &[String]) -> Result<Session> {
     ensure!(
         args.len() <= 1,
-        "Usa fh tui [--opencode] [codex|claude] o fh chat [codex|claude]"
+        "Usa fh tui [--opencode] [cliente[:modelo]] o fh chat [cliente[:modelo]]"
     );
     let mut session = Session::new(std::env::current_dir()?.canonicalize()?)?;
     session.channel = "terminal";
@@ -1456,6 +1583,11 @@ pub fn tui(args: &[String]) -> Result<()> {
         !session.model.is_empty(),
         "Activa un cliente con fh setup --edit"
     );
+    let initial = if let Some(model) = &session.primary {
+        format!("{}:{model}", session.model)
+    } else {
+        session.model.clone()
+    };
     if opencode {
         let installed = std::env::var_os("HOME")
             .map(|h| PathBuf::from(h).join(".local/share/foreman-opencode"));
@@ -1481,18 +1613,15 @@ pub fn tui(args: &[String]) -> Result<()> {
         let err = command
             .args(["--standalone", "--"])
             .arg(std::env::current_exe()?)
-            .args(["acp", "--terminal", &session.model, "--models-only"])
+            .args(["acp", "--terminal", &initial, "--models-only"])
             .exec();
         return Err(err)
             .context("Ejecuta ./install-desktop.sh --opencode para usar fh tui --opencode");
     }
     // Toad inicia el agente con sh. Las rutas viajan por el entorno y nunca
     // se interpretan como parte de la orden ni provienen del repositorio.
-    let backend = match session.model.as_str() {
-        "codex" => r#"exec "$FOREMAN_EXECUTABLE" acp --terminal codex"#,
-        "claude" => r#"exec "$FOREMAN_EXECUTABLE" acp --terminal claude"#,
-        _ => bail!("Cliente no habilitado"),
-    };
+    // Solo se interpola la selección validada por el catálogo con ID alfanumérico.
+    let backend = format!(r#"exec "$FOREMAN_EXECUTABLE" acp --terminal {initial}"#);
     let installed = std::env::var_os("HOME")
         .map(|h| PathBuf::from(h).join(".local/share/foreman-toad/bin/toad"));
     let toad = installed
@@ -1564,6 +1693,7 @@ pub fn chat(args: &[String]) -> Result<()> {
         };
         match result {
             Ok(response) => println!("{}", printable(&response)),
+            Err(err) if err.is::<ModelUnavailable>() => eprintln!("{err}"),
             Err(_) => {
                 if let Some(note) = session.change_notice() {
                     eprintln!("{note}");

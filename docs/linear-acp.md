@@ -9,16 +9,20 @@ Tras `fh setup`, ejecuta `./install-native.sh` desde el clon. Requiere Linux con
 - El cliente elegido recibe los bloques de texto e imagen del mensaje original, conserva el hilo y decide cómo responder o delegar. Los comandos propios de Foreman como `/permisos` y `/new software` se resuelven localmente. El límite de texto es de 64 KiB y el de una línea ACP, incluidas las imágenes, de 16 MiB.
 - Foreman monta las guías del encargo como `AGENTS.md` o `CLAUDE.md` en la carpeta aislada. Publica las herramientas permitidas por MCP y revalida cada operación sobre el proyecto real. El cliente recibe la credencial de su propia cuenta y dispone de red para la inferencia. La interfaz local se ejecuta con tu usuario, fuera de ese aislamiento.
 - Foreman transmite el texto a medida que llega y reenvía planes, estado y título de las herramientas y uso del contexto si el cliente los comunica. La interfaz decide cómo mostrarlos. Omite los eventos de razonamiento privado y los argumentos y resultados internos de las herramientas. El texto de la respuesta puede incluir datos leídos con permiso.
-- Una cancelación confirmada por el cliente conserva la sesión. Si el cliente no responde en dos segundos, Foreman cierra el proceso. Cambiar de cliente cierra el proceso anterior y mantiene el encargo. Cambiar de encargo o de permisos puede iniciar una sesión nueva. Al reiniciar, `/work` recupera el estado local del encargo, sin el historial del proveedor.
+- Una cancelación confirmada por el cliente conserva la sesión. Si el cliente no responde en dos segundos, Foreman cierra el proceso. Cambiar de modelo cierra el proceso anterior y mantiene el encargo. Cambiar de encargo o de permisos puede iniciar una sesión nueva. Al reiniciar, `/work` recupera el estado local del encargo, sin el historial del proveedor.
 - Si usas directamente `codex` o `claude` con el hook `UserPromptSubmit` registrado, Foreman aporta la guía cuando identifica un único dominio. No añade notas al hook. Cada CLI conserva sus propios permisos.
 
 Sin la carpeta `native`, Foreman usa la coordinación clásica. Si la carpeta existe pero el adaptador falla, el turno se detiene. Para volver al modo clásico, cierra los chats, mueve esa carpeta fuera del perfil y abre una sesión nueva.
 
-## Cambiar de cliente en el mismo chat
+## Cambiar el modelo principal en el mismo chat
 
-En **Foreman OpenCode** abre el selector nativo con `/models`. En **Linear** usa el selector junto a la entrada y en **Toad** pulsa Ctrl+O. Elige **Foreman Claude** o **Foreman Codex** entre turnos. Consulta `/status` para comprobar el cliente activo y el modelo configurado por Foreman.
+En **Foreman OpenCode** abre el selector nativo con `/models`. En **Linear** usa el selector junto a la entrada y en **Toad** pulsa Ctrl+O. Elige un modelo entre turnos, por ejemplo **GPT-6.2-Sol** o **Claude Sonnet 5.5**. En Linear están dentro de **Foreman**. El motor dirige el mensaje al CLI correspondiente y aplica tu elección solo al modelo principal de esa sesión. `/status` muestra el cliente y el modelo configurado.
 
-En una sesión nativa, Foreman avisa del cambio. Con tu próximo mensaje entrega al nuevo cliente un extracto de las preguntas y respuestas visibles del mismo chat. Es un adjunto separado que se envía una sola vez. Elegir de nuevo el cliente activo conserva su sesión. El selector de cada interfaz llega al mismo motor por ACP. Si tu interfaz ofrece tanto modos como modelos, `fh acp --models-only` publica un solo selector.
+Foreman lee los modelos visibles de `~/.codex/models_cache.json` y el catálogo de Claude Code más reciente en `~/.claude/cache/model-catalog/*-cc.json` de los clientes habilitados. Omite modelos ocultos o retirados. Si falta una caché legible, ofrece las rutas base de ese cliente. El refresco depende de cuándo los CLI actualicen sus archivos. Foreman publica las opciones al abrir el chat y comunica los cambios entre turnos. Si la interfaz guarda una copia del menú, vuelve a abrir la sesión.
+
+El modelo inicial sigue la configuración del dominio si está disponible. Si el modelo activo desaparece, el siguiente mensaje queda bloqueado hasta que elijas otro. Cuando el adaptador informa del modelo al abrir su sesión, Foreman comprueba que coincide antes de enviar el mensaje.
+
+En una sesión nativa, Foreman avisa del cambio. Con tu próximo mensaje entrega al nuevo cliente un extracto de las preguntas y respuestas visibles del mismo chat. Es un adjunto separado que se envía una sola vez. Elegir de nuevo el modelo activo conserva su sesión. El selector de cada interfaz llega al mismo motor por ACP. Si tu interfaz ofrece tanto modos como modelos, `fh acp --models-only` publica un solo selector.
 
 - El extracto vive en memoria y conserva hasta ocho intercambios terminados, con un máximo de 16 KiB en total y los primeros 2 KiB de cada pregunta y respuesta. El texto puede contener información privada que hayas escrito o que aparezca en una respuesta.
 - Se excluyen imágenes, razonamiento privado, llamadas y resultados internos. Los permisos puntuales y las lecturas previas no se transfieren. Foreman comprueba que los clientes sigan habilitados y con el mismo acceso al encargo.
@@ -33,13 +37,13 @@ Desde un clon con `fh setup` completado, ejecuta `./install-desktop.sh`. Requier
 | Acción en Toad | Tecla o comando |
 | --- | --- |
 | Enviar o insertar otra línea | Enter o Mayús+Enter |
-| Elegir Foreman Codex o Foreman Claude | Ctrl+O |
+| Elegir el modelo principal | Ctrl+O |
 | Alternar la barra lateral | Ctrl+B |
 | Consultar carpeta, accesos y modelos | `/status`, `/permisos`, `/models` |
 | Retomar un encargo de esta carpeta | `/work ID` |
 | Cancelar el turno y vaciar la cola | Esc dos veces en menos de tres segundos |
 
-Toad abre `fh acp --terminal` en el mismo directorio. Puedes escribir durante la respuesta y enviar hasta 16 mensajes adicionales en una tanda. El motor los procesa por orden. Espera a que termine para cambiar de cliente o enviar comandos de sesión. Los comandos y mensajes que exceden la cola se rechazan al cerrar el turno para mantener Esc disponible. Si se acumulan más de 16 rechazos en una tanda, Foreman cancela esa tanda. Para ver un diagnóstico semanal usa `fh eval` en la terminal. Linear sigue con `fh acp` y una petición simultánea por sesión.
+Toad abre `fh acp --terminal` en el mismo directorio. Puedes escribir durante la respuesta y enviar hasta 16 mensajes adicionales en una tanda. El motor los procesa por orden. Espera a que termine para cambiar de modelo o enviar comandos de sesión. Los comandos y mensajes que exceden la cola se rechazan al cerrar el turno para mantener Esc disponible. Si se acumulan más de 16 rechazos en una tanda, Foreman cancela esa tanda. Para ver un diagnóstico semanal usa `fh eval` en la terminal. Linear sigue con `fh acp` y una petición simultánea por sesión.
 
 En el modo clásico el hilo muestra la coordinación una vez por turno, los subagentes, el tipo de operación, la duración y el resultado. La terminal recibe fragmentos de la respuesta del coordinador. Cuando el proveedor informa del modelo resuelto, Foreman actualiza el título. Los argumentos, los resultados internos y el razonamiento privado se omiten. Si el contexto supera 256 KiB, el motor retira contenidos de resultados antiguos, conserva su estado y avisa de la compactación. Conserva el último resultado completo. Al cancelar, revisa cualquier aviso de cambios ya aplicados.
 
@@ -49,7 +53,7 @@ En el modo clásico el hilo muestra la coordinación una vez por turno, los suba
 
 1. Configura [Foreman](../README.md#instalación) en la misma cuenta Linux que ejecuta el trabajador local. Comprueba `fh doctor` y prueba `fh chat` con `/status`. Deja el PC conectado. El servidor `fh acp` se inicia bajo demanda por entrada y salida estándar. No necesita un puerto público.
 2. Ejecuta `fh linear agent` para imprimir el fragmento. En `~/.linear/local-coding-worker/config.json` añade **solo la propiedad `Foreman` dentro de `targets`**. Si no hay `targets`, añade ese objeto. Conserva el resto del archivo y los demás agentes. El trabajador reserva la elección de ejecutables al usuario. Foreman no abre ni modifica ese archivo.
-3. Si ya usabas `targets.foreman`, renombra esa clave a `Foreman` sin duplicar el agente. Los clientes aparecen como **Foreman Codex** y **Foreman Claude**. Sus identificadores internos siguen siendo `codex` y `claude`. El trabajador recarga los cambios válidos. En una sesión **nueva** de Workbench elige Code → Local → tu máquina → repositorio → **Foreman**. Empieza por la rama predeterminada o una referencia en la que confíes. Puedes continuar desde el teléfono en Workbench.
+3. Si ya usabas `targets.foreman`, renombra esa clave a `Foreman` sin duplicar el agente. El trabajador recarga los cambios válidos. En una sesión **nueva** de Workbench elige Code → Local → tu máquina → repositorio → **Foreman**. Empieza por la rama predeterminada o una referencia en la que confíes. Puedes continuar desde el teléfono en Workbench.
 
 ```json
 {
@@ -69,7 +73,7 @@ Si seleccionas directamente Codex o Claude en Linear, el agente puede invocar el
 
 El equipo puede figurar como conectado aunque Linear haya omitido un agente. Al iniciar ACP, Linear comprueba que el agente declare soporte para MCP por HTTP (`agentCapabilities.mcpCapabilities.http`). Asegúrate de que el ejecutable registrado sea la versión actual de Foreman y de que el perfil tenga al menos un cliente habilitado. Vuelve a abrir el selector en una sesión nueva tras actualizar el catálogo del trabajador.
 
-Para descubrir modelos, Foreman lee solo los clientes del perfil. En una conversación ACP, `/mcp` muestra los servidores locales compatibles que Linear adjuntó a esa sesión. Con `/mcp linear` o `/mcp linear_workbench` puedes comprobar la conexión. Previa autorización por única vez, Foreman inicia MCP y cuenta las herramientas de la primera página de `tools/list`. Rechazar o cancelar la autorización evita la conexión.
+Para descubrir modelos, Foreman consulta los catálogos locales sin iniciar inferencias. En una conversación ACP, `/mcp` muestra los servidores locales compatibles que Linear adjuntó a esa sesión. Con `/mcp linear` o `/mcp linear_workbench` puedes comprobar la conexión. Previa autorización por única vez, Foreman inicia MCP y cuenta las herramientas de la primera página de `tools/list`. Rechazar o cancelar la autorización evita la conexión.
 
 Solo se admiten los dos nombres reservados, por HTTP en `127.0.0.1` con autenticación Bearer, sin proxy ni redirecciones. El motor conserva los datos de conexión en memoria durante la sesión. No entrega el catálogo ni las credenciales al modelo, no ejecuta herramientas MCP y descarta los servidores externos y las órdenes de inicio que pueda adjuntar el cliente.
 
@@ -87,7 +91,7 @@ Escribe cada línea en un mensaje aparte. Las dos primeras consultas se resuelve
 
 - `/route` permite previsualizar los dominios. `/new` inicia otro encargo al recibir el siguiente mensaje. Si omites los dominios, el motor los elige a partir de ese mensaje. Si no hay coincidencias y la raíz Git tiene autonomía, se usa Software. En otro caso se trabaja sin herramientas de dominio. El alcance se mantiene hasta cambiar de trabajo. Al cambiarlo se descartan la conversación y las lecturas anteriores.
 - `/status` muestra ID, cliente, etapa y dominios. `/work ID` recupera un trabajo activo de la misma carpeta. Si registró un worktree, hay que abrirlo allí. El ID recupera el estado del trabajo. El contenido del chat anterior no se reconstruye.
-- En `fh chat`, usa `/model codex` o `/model claude` para cambiar de cliente y `/models` para consultar la configuración local. En interfaces gráficas usa su selector.
+- En `fh chat`, usa `/models` para listar las opciones y copia el identificador en `/model codex:gpt-6.2-sol`. También puedes arrancar con `fh chat codex:gpt-6.2-sol` o `fh tui --opencode codex:gpt-6.2-sol`. Los atajos `codex` y `claude` siguen el predeterminado de cada cliente. En interfaces gráficas usa su selector.
 - `/complete evidencia` avanza un paso manual de un encargo creado desde el chat. La evidencia se guarda en el historial local. Un trabajo registrado por otro flujo mantiene sus comprobaciones originales. El modelo no puede confirmar pasos. `/help` muestra los comandos y `/exit` cierra `fh chat`.
 
 ## Qué puede ejecutar
@@ -195,7 +199,7 @@ Para habilitar la lectura del índice general, añade `"readGeneral": true` al o
 
 ## Modelos por tarea
 
-En el menú de Linear elige **Foreman → Foreman Codex** o **Foreman → Foreman Claude**. En la terminal usa `fh chat codex` o `fh chat claude`. Escribe el pedido normalmente. Por ejemplo, «Propón una función para sumar dos enteros sin desbordamiento y pide una revisión independiente de los casos límite».
+En el menú de Linear abre **Foreman** y elige el modelo principal. En la terminal usa `fh chat codex` o `fh chat claude`. Escribe el pedido normalmente. Por ejemplo, «Propón una función para sumar dos enteros sin desbordamiento y pide una revisión independiente de los casos límite».
 
 En una sesión nativa, `/status` muestra el modelo principal configurado y cada cliente gestiona sus subagentes. Las asignaciones de subtareas de la tabla siguiente corresponden a la coordinación clásica.
 

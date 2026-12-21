@@ -1,6 +1,6 @@
 # Un encargo con uno o varios dominios
 
-En Linear elige **Foreman → Foreman Codex** o **Foreman → Foreman Claude**. En la terminal abre `fh chat codex` o `fh chat claude`. Prueba con «Revisa el presupuesto de la clínica. Abro con 1000 CLP, entran 400 y salen 100. En una misma sala tengo citas de 09:00 a 09:30 y de 09:15 a 09:45. Calcula el cierre y revisa la agenda con las herramientas del dominio».
+En Linear abre **Foreman** y elige el modelo principal. En la terminal abre `fh chat codex` o `fh chat claude`. Prueba con «Revisa el presupuesto de la clínica. Abro con 1000 CLP, entran 400 y salen 100. En una misma sala tengo citas de 09:00 a 09:30 y de 09:15 a 09:45. Calcula el cierre y revisa la agenda con las herramientas del dominio».
 
 En el primer mensaje Foreman detecta Finanzas y Operaciones clínicas. Con las dos herramientas habilitadas el coordinador puede solicitar dos permisos separados. Si activaste [los cálculos autónomos](linear-acp.md#autonomía-de-proyecto) en ambos dominios se ejecutan directamente. El resultado esperado es un cierre de **1300 CLP** y **un par de citas solapadas**. Usa `/models` para consultar los modelos elegidos, `/status` para ver el encargo y `/new` para empezar otro. Estos comandos son opcionales.
 
@@ -41,7 +41,7 @@ printf '%s\n' '{"work":"CAJA-1","domain":"finance","tool":"cash-flow","input":{"
 
 ## Cómo se elige un modelo
 
-La [tabla general](linear-acp.md#modelos-por-tarea) define los valores base. En cada carpeta privada, `models.json` puede seleccionar otros modelos del mismo cliente para `coordinator`, `research`, `implement`, `tests` o `review`. Solo admite identificadores del [catálogo del cliente](../src/model_route.rs). Las plantillas incluyen estos ajustes iniciales.
+La [tabla general](linear-acp.md#modelos-por-tarea) define los valores base. En cada carpeta privada, `models.json` puede seleccionar otros modelos del mismo cliente para `coordinator`, `research`, `implement`, `tests` o `review`. El archivo admite las [rutas base](../src/model_route.rs). La elección del [selector de la sesión](linear-acp.md#cambiar-el-modelo-principal-en-el-mismo-chat) sustituye solo `coordinator` y deja intacto el archivo. Las plantillas incluyen estos ajustes iniciales.
 
 | Dominio | Tarea ajustada | Codex | Claude |
 | --- | --- | --- | --- |

@@ -482,7 +482,10 @@ fn models_muestra_la_tabla_del_cliente_activo_sin_inferencia() {
         for model in expected {
             assert!(text.contains(model), "Falta {model}: {text}");
         }
-        assert!(!text.contains(foreign), "Tabla de otro cliente: {text}");
+        assert!(
+            !text.contains(&format!("research: {foreign}")),
+            "Tabla de otro cliente: {text}"
+        );
         assert!(acp.prompt(&id, "/status").contains(client));
     }
     casa.no_provider();
@@ -1358,14 +1361,17 @@ fn linear_descubre_las_altas_y_bajas_de_ambos_cli_sin_invocar_modelos() {
     let second = acp.session(&casa);
     assert_eq!(second["models"]["currentModelId"], "codex:gpt-siguiente");
     assert!(!ids(&second).contains(&json!("codex:gpt-nuevo")));
-    assert!(acp
-        .request(
-            "session/set_model",
-            json!({"sessionId":first["sessionId"],"modelId":"codex:gpt-nuevo"})
-        )
-        .0
-        .get("error")
-        .is_some());
+    let (rejected, updated) = acp.request(
+        "session/set_model",
+        json!({"sessionId":first["sessionId"],"modelId":"codex:gpt-nuevo"}),
+    );
+    assert!(rejected.get("error").is_some());
+    assert!(updated
+        .iter()
+        .any(
+            |u| u["params"]["update"]["sessionUpdate"] == "config_option_update"
+                && u.to_string().contains("gpt-siguiente")
+        ));
     assert!(acp
         .prompt(&first["sessionId"], "hola")
         .contains("disponible"));

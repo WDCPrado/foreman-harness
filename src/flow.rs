@@ -670,7 +670,10 @@ pub fn audit_model(
     // Solo identificadores elegidos por el motor, nunca la petición del coordinador.
     // Conservar la elección ya ejecutada incluso si la política cambió durante la llamada.
     crate::model_route::model(client, kind)?;
-    crate::model_route::validate(client, model)?;
+    anyhow::ensure!(
+        crate::model_route::valid_id(model),
+        "Identificador de modelo inválido"
+    );
     let mut event = chat_event(job, client, "acp_model", None, started, result);
     event["model"] = json!(model);
     event["kind"] = json!(kind);

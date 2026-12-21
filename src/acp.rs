@@ -285,6 +285,7 @@ struct QueuedPrompt {
 }
 
 struct ChatState {
+    published: Value,
     idle: Option<Session>,
     turn: Arc<Turn>,
     queue: VecDeque<QueuedPrompt>,
@@ -293,6 +294,16 @@ struct ChatState {
 }
 
 impl ChatState {
+    fn publish(&mut self, sid: &str, options: &Value, models_only: bool) -> Result<()> {
+        let config = &options["configOptions"];
+        if &self.published != config {
+            let same = self.published[0]["currentValue"] == config[0]["currentValue"];
+            selection_changed(sid, options, models_only || same)?;
+            self.published = config.clone();
+        }
+        Ok(())
+    }
+
     fn finish(&mut self, id: Value, reason: &'static str, terminal: bool) -> Option<QueuedPrompt> {
         self.completed.push_back((id, reason));
         if matches!(reason, "cancelled" | "failed") {
@@ -417,10 +428,10 @@ impl Chat {
                     &params["value"]
                 }
             };
-            let change = session.select(value.as_str().context("Cliente ausente")?)?;
+            let change = session.select(value.as_str().context("Modelo ausente")?);
             let options = session.options()?;
-            if let Some(notice) = change {
-                selection_changed(&sid, &options, self.models_only)?;
+            state.publish(&sid, &options, self.models_only)?;
+            if let Some(notice) = change? {
                 message(&sid, &format!("\n\n{notice}\n\n"))?;
             }
             return reply(
@@ -506,7 +517,6 @@ impl Chat {
             for (mut session, mut turn, mut queued) in rx {
                 loop {
                     let text = queued.text.trim();
-                    let before = session.options().ok();
                     let streamed = Arc::new(Mutex::new(StreamedAnswer::default()));
                     let mut stop = None;
                     let native = queued.blocks.is_array();
@@ -524,6 +534,10 @@ impl Chat {
                             Ok(reason) => {
                                 stop = Some(reason);
                                 String::new()
+                            }
+                            Err(err) if err.is::<crate::orchestrator::ModelUnavailable>() => {
+                                stop = Some("failed");
+                                err.to_string()
                             }
                             Err(_) => {
                                 stop = Some("failed");
@@ -581,14 +595,11 @@ impl Chat {
                         session.on_call = None;
                         (answer, session.change_notice())
                     };
-                    if let Ok(options) = session.options() {
-                        if before.as_ref().map(|o| &o["models"]["currentModelId"])
-                            != Some(&options["models"]["currentModelId"])
-                        {
-                            let _ = selection_changed(&sid, &options, models_only);
-                        }
-                    }
+                    let options = session.options();
                     let mut state = shared.lock().unwrap();
+                    if let Ok(options) = options {
+                        let _ = state.publish(&sid, &options, models_only);
+                    }
                     let (text, reason) =
                         turn_response(answer, changes, turn.cancel.load(Ordering::Acquire));
                     let reason = if reason == "cancelled" {
@@ -648,7 +659,8 @@ pub(crate) fn turn_response(
     if cancelled {
         return (changes, "cancelled");
     }
-    let text=answer.unwrap_or_else(|_|{
+    let text=answer.unwrap_or_else(|error|{
+        if error.is::<crate::orchestrator::ModelUnavailable>() {return error.to_string();}
         let notice=changes.map_or(String::new(),|note|format!("{note} "));
         format!("{notice}Foreman detuvo el turno. Revisa /status, los permisos y la configuración local.")
     });
@@ -736,6 +748,7 @@ impl Server {
                         native: session.native_enabled(),
                         mcp: Arc::new(crate::mcp_http::Servers::from_acp(&params["mcpServers"])),
                         state: Arc::new(Mutex::new(ChatState {
+                            published: options["configOptions"].clone(),
                             idle: Some(session),
                             turn: Turn::new(self.terminal),
                             queue: VecDeque::new(),
@@ -785,10 +798,14 @@ pub fn serve(args: &[String]) -> Result<()> {
         args.is_empty()
             || (args[0] == "--terminal"
                 && args.len() <= 2
-                && args
-                    .get(1)
-                    .is_none_or(|s| matches!(s.as_str(), "codex" | "claude"))),
-        "Uso: fh acp [--terminal [codex|claude]] [--models-only]"
+                && args.get(1).is_none_or(|s| {
+                    let (client, model) = s
+                        .split_once(':')
+                        .map_or((s.as_str(), None), |(c, m)| (c, Some(m)));
+                    matches!(client, "codex" | "claude")
+                        && model.is_none_or(crate::model_route::valid_id)
+                })),
+        "Uso: fh acp [--terminal [cliente[:modelo]]] [--models-only]"
     );
     let mut server = Server {
         models_only,
@@ -1023,6 +1040,7 @@ mod tests {
     #[test]
     fn a_espera_a_b_y_cancelar_b_resuelve_el_lote_sin_afectar_otra_sesion() {
         let state = || ChatState {
+            published: Value::Null,
             idle: None,
             turn: Turn::new(true),
             queue: VecDeque::new(),
@@ -1075,6 +1093,7 @@ mod tests {
             thread: None,
             sender: None,
             state: Arc::new(Mutex::new(ChatState {
+                published: Value::Null,
                 idle: None,
                 turn: Turn::new(true),
                 queue: VecDeque::new(),
