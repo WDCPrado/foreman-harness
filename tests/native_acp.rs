@@ -138,6 +138,12 @@ for linea in sys.stdin:
     elif metodo == 'session/prompt':
         sid = p['sessionId']
         turnos[sid] += 1
+        if p['prompt'][0].get('text') == 'FH039 proceso auxiliar':
+            import fcntl, subprocess
+            with (host/'ocupado').open('w') as ocupado:
+                fcntl.flock(ocupado, fcntl.LOCK_EX)
+                subprocess.Popen(['/usr/bin/sleep', '5'], pass_fds=(ocupado.fileno(),),
+                    start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
         if p['prompt'][0].get('text') == 'FH039 configuración':
             aviso(sid, 'usage_update', used=0, size=128,
                 fh039=configuraciones_fh035[sid])
@@ -2271,4 +2277,23 @@ fn fh039_una_audiencia_desconocida_no_se_convierte_en_texto_publico() {
     );
     assert!(res["error"].is_object());
     assert!(!acp.leyo_adaptador());
+}
+
+#[test]
+fn fh039_un_cierre_abrupto_no_deja_auxiliares_del_adaptador() {
+    let mut acp = Acp::iniciar(&[], &[CODEX]);
+    let sid = acp.sesion("codex");
+    acp.turno(&sid, "codex", 1, texto("FH039 proceso auxiliar"));
+    let file = fs::File::open(acp.casa.path().join("ocupado")).unwrap();
+    assert!(file.try_lock().is_err(), "El auxiliar debe estar activo");
+    acp.child.kill().unwrap();
+    acp.child.wait().unwrap();
+    let end = Instant::now() + Duration::from_secs(2);
+    while file.try_lock().is_err() {
+        assert!(
+            Instant::now() < end,
+            "El auxiliar sobrevivió al cierre de Foreman"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
 }
