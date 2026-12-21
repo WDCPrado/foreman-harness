@@ -18,7 +18,7 @@ Puedes usar ChatGPT, Codex, Claude u otro cliente por su cuenta. Cuando el clien
 ```text
 Persona
   ├── Cliente directo ───────────► Modelo y herramientas del cliente
-  └── fh (Ratatui), fh chat o agente Foreman en Linear (fh acp)
+  └── fh (Toad), fh chat o agente Foreman en Linear (fh acp)
         │
         ▼
       Foreman · motor en Rust
@@ -35,7 +35,7 @@ Persona
 
 | Dónde empiezas | Qué sucede |
 | --- | --- |
-| Terminal local | `fh` abre la interfaz de Ratatui. `fh chat` conserva el chat de texto y `fh query` devuelve JSON. |
+| Terminal local | `fh` abre la interfaz de Toad. `fh chat` conserva el chat de texto y `fh query` devuelve JSON. |
 | Codex o Claude Code en la máquina | Los hooks y la skill de entrada orientan al cliente. El motor registra las operaciones que le pide el cliente. |
 | Linear | Selecciona el [agente local Foreman](docs/linear-acp.md) para entrar por el motor o elige un cliente directo. |
 | Chat web, otro equipo o Railway | No adquieren acceso a la memoria local. Haría falta un canal autenticado hacia esta máquina. La instalación no abre una API pública. |
@@ -45,6 +45,7 @@ Persona
 Abre una terminal con el mismo usuario y el mismo directorio de datos. Puedes consultar cualquier trabajo por ID, incluso si empezó en Linear.
 
 ```sh
+fh permisos            # Ver el modo compartido entre terminal y Linear
 fh                     # Interfaz interactiva con tu cliente predeterminado
 fh tui codex           # Elegir Codex al abrir la interfaz
 fh tui claude          # Elegir Claude al abrir la interfaz
@@ -58,11 +59,11 @@ fh query '{"work":"P-2"}'
 fh context '{"work":"P-2"}'
 ```
 
-Sustituye `P-2` por un ID de la lista. Para que los recordatorios y las comprobaciones de archivos usen el proyecto correcto, trabaja desde su carpeta. En el chat de Foreman usa `/status`, `/route Revisar el presupuesto de la clínica`, `/work P-2` y `/help`. Con un perfil y una terminal interactiva, `fh` abre [Ratatui](docs/linear-acp.md#interfaz-de-terminal). Sin perfil mantiene la entrevista inicial. Con el perfil configurado y la entrada o salida redirigida mantiene el listado JSON.
+Sustituye `P-2` por un ID de la lista. Para que los recordatorios y las comprobaciones de archivos usen el proyecto correcto, trabaja desde su carpeta. En el chat de Foreman usa `/status`, `/route Revisar el presupuesto de la clínica`, `/work P-2` y `/help`. Con un perfil y una terminal interactiva, `fh` abre [Toad](docs/linear-acp.md#interfaz-de-terminal). Sin perfil mantiene la entrevista inicial. Con el perfil configurado y la entrada o salida redirigida mantiene el listado JSON.
 
-La conversación ocupa el ancho de la terminal. La cabecera muestra el cliente, el modelo y el proyecto. Al trabajar, puedes seguir la respuesta en directo y ver qué subagentes y herramientas se usaron, con su duración y resultado.
+Abre `foreman` en la raíz del repo. La bienvenida muestra el cliente, el modelo, el modo de permisos y la carpeta. Puedes enviar mensajes mientras se procesa el anterior. Al trabajar, puedes seguir la respuesta en directo y ver qué subagentes y herramientas se usaron, con su duración y resultado.
 
-En la interfaz, **Ctrl+K** elige cliente, **Ctrl+R** retoma un encargo de la carpeta y **Esc** cancela el turno o rechaza la solicitud visible. Escribe `/permisos` para ver qué puede hacer el cliente sin preguntarte. Con [autonomía de proyecto](docs/linear-acp.md#autonomía-de-proyecto), Software puede explorar, editar y probar el repositorio activo en cualquier etapa. Para dejar el chat en modo de lectura sobre el proyecto, usa `/permisos quitar write-file`. Para recuperar los permisos iniciales, usa `/permisos inicial` y confirma.
+En Toad, **Ctrl+O** elige cliente, **Ctrl+B** muestra u oculta la barra lateral y **Esc** cancela el turno y su cola. Usa `/work ID` para retomar un encargo. Con `fh permisos auto` en la terminal eliges un [modo para el motor](docs/linear-acp.md#quién-concede-acceso). Escribe `/permisos` para ver qué puede hacer el cliente sin preguntarte. Con [autonomía de proyecto](docs/linear-acp.md#autonomía-de-proyecto), Software puede explorar, editar y probar el repositorio activo en cualquier etapa. Para dejar el chat en modo de lectura sobre el proyecto, usa `/permisos quitar write-file`. Para recuperar los permisos iniciales, usa `/permisos inicial` y confirma.
 
 ### Desde el teléfono con Linear
 
@@ -93,6 +94,7 @@ Cuando ready sea true, pasa solo el objeto profile por stdin a
 ./target/release/fh setup --plan --json. Muéstrame el resumen y el plan.
 Tras mi confirmación, aplica ese mismo objeto con ./target/release/fh setup --json.
 Mantén mi perfil y mi memoria fuera de Git. No incluyas credenciales.
+Para la terminal interactiva, comprueba que tengo uv y ejecuta ./install-desktop.sh.
 
 Verifica con ./target/release/fh doctor. Explica las advertencias y cualquier
 paso pendiente. Consulta fh domain list y pregúntame qué dominios quiero usar.
@@ -104,16 +106,19 @@ Muéstrame cómo arrancar mi primer encargo desde el chat.
 
 ### Instalación manual
 
-En Linux, compila desde la raíz del clon con Rust estable, Cargo un compilador de C y CMake para las dependencias nativas de SQLite y TLS.
+En Linux, compila desde la raíz del clon con Rust estable, Cargo, un compilador de C y CMake para las dependencias nativas de SQLite y TLS.
 
 ```sh
 cargo build --release --locked --target-dir target
 ./target/release/fh setup
+./install-desktop.sh   # Para Toad y el lanzador, requiere uv
 fh --version
 fh doctor
 ```
 
 `setup` enlaza `~/.local/bin/fh` con el binario. Incluye esa carpeta en tu PATH y conserva el ejecutable. Las plantillas vienen integradas. Puedes usar `fh` desde cualquier directorio. Ejecuta `cargo test --locked` para probar el proyecto.
+
+Para instalar o actualizar la interfaz, ejecuta `./install-desktop.sh` desde el clon. Usa `uv` para instalar Toad 0.6.20 en un entorno privado de Python 3.14. Añade el comando `foreman` y un lanzador de escritorio. En Omarchy pulsa **Super+Espacio** y busca **Foreman**. Para trabajar en un repositorio concreto, ejecuta `foreman` desde su raíz. Sin Toad puedes usar `fh chat` o `fh acp`.
 
 Si ya usabas el CLI de Node en ese clon, compila y ejecuta `./target/release/fh install`. Solo sustituye el enlace anterior del mismo clon. Conserva el perfil, las notas, los enlaces de los clientes y los trabajos SQLite. Comprueba la instalación con `fh doctor`. Al actualizar el código vuelve a compilar.
 

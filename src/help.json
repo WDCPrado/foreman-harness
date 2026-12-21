@@ -1,5 +1,6 @@
 {
-  "tui": "Interfaz Ratatui. fh tui [codex|claude] o fh en una terminal con perfil. Ctrl+K cliente, Ctrl+R encargos, /permisos muestra accesos, quitar los restringe, permitir o inicial los restauran tras confirmar",
+  "permisos": "fh permisos [preguntar|auto|full|politica]. Preferencia de este perfil para Toad, chat y Linear. /permisos muestra las acciones activas en el chat.",
+  "tui": "Toad con el motor local de Foreman. fh tui [codex|claude] o fh en una terminal con perfil. Instala con ./install-desktop.sh. /model cambia el cliente y /permisos muestra los accesos",
   "chat": "Conversación en terminal con el mismo motor de ACP. fh chat [codex|claude], /help y /exit",
   "acp": "Agente opcional de Foreman por stdio para Linear. Usa fh linear agent para ver la configuración. Comandos del chat en /help",
   "install": "Enlaza el ejecutable en ~/.local/bin/fh",

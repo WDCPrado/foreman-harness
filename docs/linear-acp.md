@@ -4,26 +4,22 @@ Elige la entrada por encargo. Para conversar con el motor en la terminal ejecuta
 
 ## Interfaz de terminal
 
-Abre `fh` en la raíz del repositorio. La interfaz de [Ratatui](https://ratatui.rs/) viene integrada en el binario. También puedes usar `fh tui codex` o `fh tui claude`. El chat de texto `fh chat` y Linear usan la misma sesión de motor, las mismas políticas y el mismo registro local de encargos. Cada conversación se inicia por separado.
+Desde un clon con `fh setup` completado, ejecuta `./install-desktop.sh`. Requiere `uv`, prepara [Toad](https://github.com/batrachianai/toad) 0.6.20 en `~/.local/share/foreman-toad` y registra **Foreman** en Aplicaciones. En Omarchy pulsa **Super+Espacio** y busca **Foreman**. Para fijar la carpeta, ejecuta `foreman` o `fh` en la raíz del repo. También puedes elegir `fh tui codex` o `fh tui claude`. La bienvenida muestra la carpeta, el modelo configurado y el modo de permisos. Si hay un `linear.json` con equipo y proyecto, la bienvenida y `/status` muestran el nombre declarado. El campo **Project** del compositor de Linear se elige en Workbench. Esa etiqueta local no cambia el proyecto de Linear ni autoriza una nota.
 
-| Acción | Tecla o comando |
+| Acción en Toad | Tecla o comando |
 | --- | --- |
-| Enviar, insertar otra línea o borrar el borrador | Enter, Alt+Enter o Ctrl+U |
-| Cambiar de cliente | Ctrl+K, flechas y Enter |
-| Retomar un encargo de esta carpeta | Ctrl+R o `/work ID` |
-| Consultar accesos y modelos | `/permisos` y `/models` |
-| Leer el último diagnóstico semanal guardado | `/eval` en la interfaz |
-| Revisar el historial o una solicitud larga | PgUp y PgDn |
-| Rechazar un permiso, cerrar un menú o cancelar el turno | Esc |
-| Salir en reposo | Ctrl+D, Ctrl+C o `/exit` |
+| Enviar o insertar otra línea | Enter o Mayús+Enter |
+| Elegir Foreman Codex o Foreman Claude | Ctrl+O |
+| Alternar la barra lateral | Ctrl+B |
+| Consultar carpeta, accesos y modelos | `/status`, `/permisos`, `/models` |
+| Retomar un encargo de esta carpeta | `/work ID` |
+| Cancelar el turno y vaciar la cola | Esc |
 
-El texto se ajusta al ancho de la ventana. La cabecera muestra el cliente y el modelo del coordinador. Si elegiste Claude, al inicio verás el alias y durante la llamada verás el identificador que devuelve Claude. Las filas de actividad indican la herramienta o la tarea delegada, el modelo del subagente, el resultado y la duración. PgUp mantiene la lectura en su sitio mientras llega texto. PgDn vuelve hacia el final.
+Toad abre `fh acp --terminal` en el mismo directorio. Puedes escribir durante la respuesta y enviar hasta 16 mensajes adicionales en una tanda. El motor los procesa por orden. Espera a que termine para cambiar de modelo o enviar comandos de sesión. Para ver un diagnóstico semanal usa `fh eval` en la terminal. Linear sigue con `fh acp` y una petición simultánea por sesión.
 
-«Pensando…» indica que el coordinador está trabajando. Foreman omite el razonamiento privado, los argumentos y el resultado interno de cada subagente. En la TUI usa Codex app-server por entrada y salida estándar o los eventos parciales de Claude. «Escribiendo…» muestra una vista provisional del texto de la respuesta. Si el formato impide reconocerlo con seguridad, espera la respuesta completa. Al finalizar, valida la acción y reemplaza la vista provisional. En Linear, Foreman envía los estados de las llamadas por ACP y entrega la respuesta final en un solo mensaje. El aspecto del indicador de inicio depende de Linear.
+El hilo muestra la coordinación una vez por turno, los subagentes, el tipo de operación, la duración y el resultado. La terminal recibe fragmentos de la respuesta del coordinador. Cuando el proveedor informa del modelo resuelto, Foreman actualiza el título. Los argumentos, los resultados internos y el razonamiento privado se omiten. Si el contexto supera 256 KiB, el motor retira contenidos de resultados antiguos, conserva su estado y avisa de la compactación. Conserva el último resultado completo. Al cancelar, revisa cualquier aviso de cambios ya aplicados.
 
-El tiempo incluye la espera de permisos. Para autorizar una operación, revisa el detalle, escribe el código que aparece al final y pulsa Enter. La interfaz ignora los pegados durante la confirmación. Un código incorrecto, Esc o 120 segundos de espera cancelan el permiso. Ctrl+C durante un turno solicita cancelación. Ctrl+D cancela y cierra. Al salir o recibir SIGTERM, SIGHUP o SIGINT, Foreman restaura la terminal. Si una escritura ya se publicó, verás el aviso correspondiente.
-
-Para probar el recorrido sin enviar datos al proveedor, abre `fh`, escribe `/new software`, luego `/permisos` y `/models`. Cambia de cliente con Ctrl+K y repite la consulta. Sal con Ctrl+D. Desde un script, usa `fh query '{}'` para consultar los trabajos.
+**Alcance del cliente.** Toad es un programa local. Su función manual `!` ejecuta órdenes con tu usuario fuera del sandbox de Foreman. Las menciones `@archivo` pueden hacer que Toad lea un archivo. El motor ignora esos adjuntos y usa solo el texto y los accesos del proyecto. Una solicitud de terminal mayor de 1 MiB cierra la conexión. Evita adjuntar archivos grandes. Los límites del motor se aplican a las acciones que pide el modelo.
 
 ## Registrar el agente local una vez
 
@@ -70,13 +66,13 @@ Escribe cada línea en un mensaje aparte. Las dos primeras consultas se resuelve
 - `/route` permite previsualizar los dominios. `/new` inicia otro encargo al recibir el siguiente mensaje. Si omites los dominios, el motor los elige a partir de ese mensaje. Si no hay coincidencias y la raíz Git tiene autonomía, se usa Software. En otro caso se trabaja sin herramientas de dominio. El alcance se mantiene hasta cambiar de trabajo. Al cambiarlo se descartan la conversación y las lecturas anteriores.
 - `/status` muestra ID, cliente, etapa y dominios. `/work ID` recupera un trabajo activo de la misma carpeta. Si registró un worktree, hay que abrirlo allí. El ID recupera el estado del trabajo. El contenido del chat anterior no se reconstruye.
 - `/model codex` y `/model claude` seleccionan uno de los clientes habilitados en el perfil. Cambiar de cliente descarta el intercambio previo y las lecturas de la sesión. En ACP también se ofrece el selector `model`. Con `/models` puedes ver la tabla del cliente activo sin iniciar una inferencia.
-- `/complete evidencia` avanza un paso manual de un encargo creado desde el chat. La evidencia se guarda en el historial local. Un trabajo registrado por otro flujo mantiene sus comprobaciones originales. El modelo no puede confirmar pasos. `/help` muestra los comandos y `/exit` cierra la terminal.
+- `/complete evidencia` avanza un paso manual de un encargo creado desde el chat. La evidencia se guarda en el historial local. Un trabajo registrado por otro flujo mantiene sus comprobaciones originales. El modelo no puede confirmar pasos. `/help` muestra los comandos y `/exit` cierra `fh chat`.
 
 ## Qué puede ejecutar
 
 1. Foreman abre un trabajo privado con un ID generado, lee solo las guías asignadas y construye un catálogo según la etapa, el perfil y cada `policy.json`. Por turno comparte con el cliente elegido el pedido, esas guías, las instrucciones de las herramientas de dominio autorizadas, hasta ocho turnos recientes que quepan en 16 KiB y los resultados autorizados del turno. Un pedido admite hasta 64 KiB y un turno hasta seis llamadas, o 24 con autonomía de proyecto. Un rechazo detiene la operación.
 2. El modelo devuelve texto o solicita una operación estructurada. Los procesos de inferencia en Linux usan Bubblewrap, un directorio de trabajo vacío, un entorno limpio y el archivo de sesión del cliente seleccionado montado en solo lectura. No reciben el repositorio, el cerebro ni la configuración de los asistentes. Se conserva la red del host para poder contactar al proveedor. El aislamiento de archivos no limita la red a destinos concretos.
-3. Solo el motor ejecuta las operaciones del catálogo. Para las operaciones que requieren confirmación usa [ACP v1](https://agentclientprotocol.com/protocol/v1/tool-calls) o mediante un código de confirmación en la terminal. El cliente ACP decide cómo resuelve la solicitud. Un permiso del host no acredita presencia humana. Ante rechazo, falta de respuesta durante 120 segundos o entrada de terminal redirigida, la operación queda denegada. Se revalidan cliente, trabajo y política al volver. Si cancelas durante la preparación de una escritura, Foreman descarta el temporal. Si la publicación ya empezó, puede completarse. En ese caso el chat avisa qué se guardó antes de cerrar el turno.
+3. Solo el motor ejecuta las operaciones del catálogo. Para las operaciones que requieren confirmación usa [ACP v1](https://agentclientprotocol.com/protocol/v1/tool-calls) en Toad y Linear o un código de confirmación en `fh chat`. El cliente ACP decide cómo resuelve la solicitud. Un permiso del host no acredita presencia humana. Linear tiene un plazo de 120 segundos. En Toad el permiso espera hasta que respondas o canceles. Si queda visible después de cancelar, una respuesta tardía se descarta. En `fh chat` una entrada redirigida deniega la operación. Se revalidan cliente, trabajo y política al volver. Si cancelas durante la preparación de una escritura, Foreman descarta el temporal. Si la publicación ya empezó, puede completarse. En ese caso el chat avisa qué se guardó antes de cerrar el turno.
 4. `memory-read` envía el índice de un dominio al proveedor elegido. `memory-propose` deja una propuesta local, pendiente de aprobación por separado. `count-bytes` requiere estar autorizado en `tools` y se ejecuta con [NVIDIA OpenShell](openshell.md). Las operaciones de archivos se ejecutan en Rust sobre la carpeta del proyecto. Los comandos de proyecto se aíslan con Bubblewrap. El modelo no recibe una terminal del host ni sus servidores MCP.
 5. Los eventos de inferencia y herramientas registran canal, cliente, trabajo, etapa, dominios, resultado y duración. No contienen preguntas, respuestas, contenido de archivos o notas. `fh query` consulta el historial y `fh eval` agrega los resultados. Una respuesta entregada indica éxito de ejecución. La calidad de la respuesta requiere una comprobación independiente.
 
@@ -88,18 +84,29 @@ La integración inicial usa las rutas de Arch Linux `/usr/bin/bwrap`, `/usr/lib/
 
 ### Quién concede acceso
 
-En Linear, la TUI y `fh chat`, escribe el comando como un mensaje propio. Lo interpreta el motor sin enviar el texto al modelo. La conversación puede limitar la política de tu máquina. Los permisos vuelven a su estado inicial al abrir otra sesión.
+Ejecuta `fh permisos` en tu terminal para consultar el modo. Se guarda en el archivo privado `permissions.json` del perfil. Toad, `fh chat` y Linear consultan la misma preferencia si comparten `FH_HOME`. El motor vuelve a comprobarla antes de actuar. Un cambio durante una inferencia invalida esa operación.
+
+| Selección en tu terminal | Acciones sin confirmación |
+| --- | --- |
+| `fh permisos preguntar` · Solicitar aprobación | Proyecto con autonomía, cálculos locales, índice del dominio y notas del proyecto. Confirma las propuestas de memoria, el índice general y las consultas externas. |
+| `fh permisos auto` · Aprobar por mí | También propuestas pendientes del dominio y lectura autorizada del índice general. Las consultas externas siguen pidiendo aprobación. |
+| `fh permisos full` · Acceso completo al proyecto | También búsquedas públicas de Crossref si están habilitadas en Investigación. |
+| `fh permisos politica` | Vuelve a las reglas por dominio de la instalación original. Es el valor predeterminado si no existe el archivo. |
+
+La decisión es determinista según la operación y los permisos locales. El modo nunca añade una herramienta ausente, habilita otro repositorio, escribe el cerebro general ni da red a Bash. El modelo carece de una herramienta para cambiar la preferencia del equipo. Cualquier proceso del mismo usuario que tenga acceso directo a la carpeta privada puede modificarla.
+
+En Linear, Toad y `fh chat`, envía las siguientes órdenes como mensajes independientes. Se procesan localmente. Las restricciones de conversación se reinician al abrir otra sesión.
 
 | Comando | Resultado |
 | --- | --- |
 | `/permisos` | Lista las herramientas disponibles y cuáles pueden ejecutarse sin confirmación. |
 | `/permisos quitar write-file` | Desactiva la edición y los comandos con escritura en el proyecto. |
 | `/permisos quitar read-file` | Retira la lectura y ambos tipos de comandos. |
-| `/permisos quitar todo` | Retira las herramientas de los dominios activos y los accesos al proyecto en este chat. |
+| `/permisos quitar todo` | Retira las herramientas del chat incluso si luego cambias de dominio. |
 | `/permisos permitir read-file` | Solicita recuperar una capacidad de la política inicial. |
 | `/permisos inicial` | Solicita levantar las restricciones que tú añadiste al chat. |
 
-Quitar acceso es inmediato. Para recuperar permisos, revisa las capacidades que se habilitarán y confirma en el diálogo de Linear o con el código de la terminal. Una respuesta del modelo no puede confirmar el cambio. Rechazar, cancelar o retirar la política mientras se espera conserva la restricción. Las restricciones por nombre sobreviven a `/new`, `/work` y los cambios de cliente. Al modificarlas se descarta el intercambio previo. El motor vuelve a comprobar los permisos y la revisión del encargo antes de aplicar cambios.
+Quitar acceso es inmediato. Para recuperar permisos, revisa las capacidades que se habilitarán y confirma en el diálogo de Linear o Toad, o con el código de `fh chat`. Una respuesta del modelo no puede confirmar el cambio. Rechazar, cancelar o retirar la política mientras se espera conserva la restricción. Las restricciones por nombre sobreviven a `/new`, `/work` y los cambios de cliente. Al modificarlas se descarta el intercambio previo. El motor vuelve a comprobar los permisos y la revisión del encargo antes de aplicar cambios.
 
 Cambiar una política requiere acceso al archivo privado en la máquina. El chat gestionado carece de una operación para ello. Un proceso externo con los permisos de tu usuario podría editarlo. Un comando especial o comprobar que hay una terminal no ofrece autenticación exclusiva del propietario. Una administración reservada a una persona requeriría proteger las políticas fuera de esa cuenta y verificar la identidad y el cambio exacto desde un componente independiente.
 
@@ -117,12 +124,12 @@ Los dos ajustes son opcionales y están desactivados en una instalación nueva. 
 
 - `autonomousProject` habilita los accesos autorizados en cualquier etapa de la raíz Git abierta. Usa proyectos de confianza. El código y los resultados que solicite el modelo pueden llegar al proveedor elegido. No guardes datos personales en el árbol de trabajo.
 - `autonomousTools` se configura en cada dominio. Omite la confirmación de `cash-flow`, `check-schedule`, `diff-stat` y `count-bytes` cuando ya están en `tools`. Siguen vigentes los límites del dominio. Los tres cálculos se ejecutan en Rust. Solo `count-bytes` usa NVIDIA OpenShell.
-- Las notas privadas, las propuestas de memoria y las consultas externas a Crossref conservan su confirmación individual. Autorizar una nota permite compartir ese contenido con el cliente elegido. Software carece de una herramienta para explorar otras carpetas personales.
+- Con `fh permisos politica`, las notas privadas, las propuestas de memoria y las consultas externas a Crossref conservan su confirmación individual. Autorizar una nota permite compartir ese contenido con el cliente elegido. Software carece de una herramienta para explorar otras carpetas personales.
 
 | Operación | Qué recibe | Qué vuelve al proyecto |
 | --- | --- | --- |
 | `run-command` | Copias de hasta 64 archivos de texto indicados, de solo lectura. Hasta 15 segundos. | Solo se devuelve el resultado al coordinador. |
-| `project-shell` | Copia temporal editable del proyecto. Hasta 90 segundos. Requiere autonomía y los otros cuatro accesos de proyecto. | Al terminar correctamente, el motor comprueba y aplica hasta 2048 cambios, incluidos movimientos y borrados. |
+| `project-shell` | Copia temporal editable del proyecto. Hasta 90 segundos y 64 KiB de comando. El motor devuelve un error corregible si el comando es inválido o demasiado largo. Requiere autonomía y los otros cuatro accesos de proyecto. | Al terminar correctamente, el motor comprueba y aplica hasta 2048 cambios, incluidos movimientos y borrados. |
 
 Los dos comandos usan `/usr/bin/prlimit` de util-linux para limitar a 64 las tareas dentro del sandbox. Los procesos del escritorio quedan fuera de ese cupo. Ambos comandos usan Bash con Bubblewrap sin red, con los programas y bibliotecas del sistema en solo lectura, un directorio temporal y hasta 32 KiB de salida. Si falla el aislamiento, el motor no ejecuta el comando en la máquina. La copia de trabajo admite hasta 100 000 entradas y 2 GiB. Se omiten metadatos Git, enlaces, repositorios anidados, rutas de credenciales conocidas y directorios como `node_modules`, `.venv` y `target`. El filtro no reconoce todos los secretos. Usa `/tmp` dentro del comando para productos de compilación y cachés.
 
@@ -146,7 +153,7 @@ En Linux, el reemplazo usa intercambio atómico y conserva la versión desplazad
 
 ### Índice técnico del proyecto
 
-`memory-read` consulta la memoria propia del dominio. Para reutilizar un índice técnico de la memoria general sin copiarlo, la política de Software permite asociar cada clon de confianza a un identificador. Ejemplo de campos de la política privada, conservando el resto.
+`memory-read` consulta la memoria propia del dominio. Guarda las notas técnicas en `FH_HOME/domains/software/brain/proyectos/demo/`. Si usabas el índice de la memoria general, copia las notas autorizadas a esa carpeta privada antes de actualizar. La política de Software asocia cada clon de confianza a un identificador. Ejemplo de campos de la política privada, conservando el resto.
 
 ```json
 {
@@ -160,7 +167,9 @@ En Linux, el reemplazo usa intercambio atómico y conserva la versión desplazad
 
 Las claves son rutas absolutas canónicas. Registra por separado los clones que uses en la terminal y en Linear. Los worktrees se reconocen por los enlaces de Git en ambos sentidos. Un nombre de carpeta o un remoto coincidente por sí solos no habilitan la nota. `projectNotes` limita la consulta de notas. Los permisos de archivos se aplican a cualquier repositorio abierto con el dominio Software, solo dentro de su raíz activa.
 
-El modelo solicita `project-note` con `{}`. Solo está disponible si figura en `projectTools`, el cliente puede leer la memoria del dominio y la raíz tiene una asociación. Tras el consentimiento, se lee `proyectos/demo/demo.md` de la memoria configurada. Se omite la cabecera delimitada por `---` y no se siguen enlaces. Se aplican los límites y filtros de contenido de los archivos de texto. Revisa las notas antes de habilitarlas. El contenido autorizado llega al proveedor y puede aparecer en la respuesta.
+El coordinador solicita `project-note` con `{}` para leer `demo.md` o con `{"note":"demo-reglas"}` para leer `demo-reglas.md` en la misma carpeta. El cliente debe estar en `memory.readers` y la herramienta en `projectTools`. Si falta la nota, no se busca en el cerebro general. No hay sincronización automática de copias.
+
+Para habilitar la lectura del índice general, añade `"readGeneral": true` al objeto `memory` de cada política elegida. `general-read {}` permite al coordinador consultar exclusivamente `MEMORY.md` de la memoria general. Los delegados solo reciben la tarea enviada por el coordinador. La escritura general sigue en la capa inicial. `memory-propose` deja una propuesta en su propio dominio. Los índices y notas de proyecto omiten la cabecera delimitada por `---`, sin seguir enlaces. Se aplican los filtros y el límite de 64 KiB de los archivos de texto. El contenido autorizado puede llegar al proveedor y aparecer en la respuesta.
 
 ## Modelos por tarea
 

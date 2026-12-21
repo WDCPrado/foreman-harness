@@ -160,8 +160,10 @@ pub fn policy(home: &Path, id: &str) -> Result<Value> {
             "Lista de permisos de memoria inválida"
         );
     }
-    if let Some(flag) = memory.get("confirmCli") {
-        ensure!(flag.is_boolean(), "confirmCli debe ser booleano");
+    for key in ["confirmCli", "readGeneral"] {
+        if let Some(flag) = memory.get(key) {
+            ensure!(flag.is_boolean(), "{key} debe ser booleano");
+        }
     }
     let tools = policy["tools"].as_array().context("Falta la lista tools")?;
     let mut seen = BTreeSet::new();

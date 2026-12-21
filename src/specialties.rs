@@ -60,6 +60,10 @@ const CATALOG: [Specialty; 4] = [
     specialty!("ai-research", "search-papers", "run_search_papers", 160),
 ];
 
+pub fn tool_names() -> impl Iterator<Item = &'static str> {
+    CATALOG.iter().map(|spec| spec.tool)
+}
+
 pub fn for_domain(id: &str) -> Option<&'static Specialty> {
     CATALOG.iter().find(|s| s.domain == id)
 }

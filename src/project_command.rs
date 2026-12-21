@@ -130,13 +130,37 @@ fn run_with_timeout(
     launch(command, request.command, false, cancel, timeout)
 }
 
+#[derive(Debug)]
+pub enum ScriptIssue {
+    Invalid,
+    TooLarge,
+}
+impl ScriptIssue {
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Self::Invalid => "invalid_command",
+            Self::TooLarge => "command_too_large",
+        }
+    }
+}
+impl std::fmt::Display for ScriptIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Invalid => "El comando tiene un formato inválido",
+            Self::TooLarge => "El comando supera 64 KiB",
+        })
+    }
+}
+impl std::error::Error for ScriptIssue {}
 pub fn script(input: &Value) -> Result<&str> {
-    ensure!(input.as_object().is_some_and(|o| o.len() == 1), DENIED);
-    let script = input["command"].as_str().context(DENIED)?;
+    let script = input["command"].as_str().context(ScriptIssue::Invalid)?;
     ensure!(
-        !script.trim().is_empty() && script.len() <= MAX_COMMAND && !script.contains('\0'),
-        DENIED
+        input.as_object().is_some_and(|o| o.len() == 1)
+            && !script.trim().is_empty()
+            && !script.contains('\0'),
+        ScriptIssue::Invalid
     );
+    ensure!(script.len() <= 64 * 1024, ScriptIssue::TooLarge);
     Ok(script)
 }
 

@@ -1598,21 +1598,31 @@ fn linked_clone(project: &Project, root: &Path) -> Option<std::path::PathBuf> {
     (Path::new(back.trim_end()) == root.join(".git")).then(|| clone.to_owned())
 }
 
-pub fn read_index(vault: &Path, id: &str) -> Result<Value> {
+// El índice general tiene una sola ruta fija. En Software, los nombres
+// se resuelven dentro del directorio privado del proyecto seleccionado.
+pub fn read_note(vault: &Path, project: Option<(&str, &str)>) -> Result<Value> {
     guarded(|| {
-        ensure!(crate::domains::valid_note_id(id), DENIED);
         crate::domains::memory_dir(vault)?;
         let mut dir = File::open(vault)?;
-        for name in ["proyectos", id] {
-            dir = open_at(&dir, name, libc::O_RDONLY | libc::O_DIRECTORY)?;
-            no_nested_git(&dir)?;
-            let m = dir.metadata()?;
+        let file = if let Some((id, stem)) = project {
             ensure!(
-                m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o022 == 0,
+                crate::domains::valid_note_id(id) && crate::domains::valid_note_id(stem),
                 DENIED
             );
-        }
-        let (raw, m) = read_text(&dir, &format!("{id}.md"))?;
+            for name in ["proyectos", id] {
+                dir = open_at(&dir, name, libc::O_RDONLY | libc::O_DIRECTORY)?;
+                no_nested_git(&dir)?;
+                let m = dir.metadata()?;
+                ensure!(
+                    m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o022 == 0,
+                    DENIED
+                );
+            }
+            format!("{stem}.md")
+        } else {
+            "MEMORY.md".to_owned()
+        };
+        let (raw, m) = read_text(&dir, &file)?;
         ensure!(
             m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o022 == 0,
             DENIED
@@ -1664,4 +1674,25 @@ fn una_consulta_de_identidad_no_pierde_el_repo_si_otro_turno_tiene_el_bloqueo() 
     let _busy = Project::open(root).unwrap();
     assert!(Project::open(root).is_err());
     assert_eq!(repository_id(root), Some(expected));
+}
+
+/// Etiqueta local. No otorga acceso ni elige la memoria o el proveedor.
+pub fn declared_project(root: &Path, id: (u64, u64)) -> Option<String> {
+    let project = Project::inspect(root).ok()?;
+    let meta = project.root.metadata().ok()?;
+    if (meta.dev(), meta.ino()) != id {
+        return None;
+    }
+    let raw = read_text(&project.root, "linear.json").ok()?.0;
+    let info: Value = serde_json::from_str(&raw).ok()?;
+    if info["team"].as_str()?.trim().is_empty() {
+        return None;
+    }
+    let name = info["project"].as_str()?.trim();
+    (!name.is_empty()
+        && name.len() <= 128
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || " ._()-".contains(c)))
+    .then(|| name.to_string())
 }

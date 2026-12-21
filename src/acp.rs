@@ -3,7 +3,7 @@ use crate::orchestrator::{role, Activity, Session};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fs::File,
     io::{self, BufRead, Read, Write},
     path::Path,
@@ -42,12 +42,14 @@ type Pending = Mutex<Option<(String, mpsc::Sender<bool>)>>;
 struct Turn {
     cancel: AtomicBool,
     pending: Pending,
-    activity: Mutex<Option<String>>,
+    activity: Mutex<Option<Progress>>,
+    coordinator: AtomicBool,
+    terminal: bool,
 }
 
 fn tool_kind(tool: &str) -> &'static str {
     match tool {
-        "read-file" | "memory-read" | "project-note" => "read",
+        "read-file" | "memory-read" | "general-read" | "project-note" => "read",
         "list-files" | "search-papers" => "search",
         "write-file" | "memory-propose" => "edit",
         "run-command" | "project-shell" => "execute",
@@ -55,49 +57,151 @@ fn tool_kind(tool: &str) -> &'static str {
     }
 }
 
+struct Progress {
+    id: String,
+    title: String,
+    model_context: Option<(&'static str, String)>,
+}
+
+// IDs de configuración, nunca texto libre ni campos del trabajo.
+fn safe_label(value: &str) -> String {
+    if value.is_empty()
+        || value.len() > 64
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return String::new();
+    }
+    match value {
+        "entry" => "Inicio".into(),
+        "workspace" => "Entorno local".into(),
+        "contract" => "Contrato".into(),
+        "red" => "Prueba inicial".into(),
+        "implement" => "Implementación".into(),
+        "tests" => "Pruebas".into(),
+        "review" => "Revisión".into(),
+        "research" => "Investigación".into(),
+        "pr" => "Seguimiento".into(),
+        _ => {
+            let mut label = value.replace(['-', '_'], " ");
+            label[..1].make_ascii_uppercase();
+            label
+        }
+    }
+}
+
+fn model_title(role: &str, model: &str, step: &str) -> String {
+    let model = if model.len() <= 96
+        && !model.is_empty()
+        && model
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.:/".contains(&b))
+    {
+        model
+    } else {
+        "Modelo"
+    };
+    let title = if role == "Coordinación" {
+        format!("{role} · {model}")
+    } else {
+        format!("Subagente · {role} · {model}")
+    };
+    if step.is_empty() {
+        title
+    } else {
+        format!("{title} · {step}")
+    }
+}
+
 impl Turn {
-    // Una llamada a la vez en esta sesión. El identificador de la actividad
-    // nunca sirve como respuesta al permiso JSON-RPC, que lleva su propio ID.
+    fn new(terminal: bool) -> Arc<Self> {
+        Arc::new(Self {
+            terminal,
+            ..Self::default()
+        })
+    }
+
+    // Una llamada a la vez; el permiso siempre lleva su propio ID JSON-RPC.
     fn progress(&self, event: Activity<'_>) -> Result<Option<Value>> {
         let mut active = self.activity.lock().unwrap();
-        let (title, kind) = match event {
-            Activity::Model {
-                kind: "coordinator",
-                model,
-                ..
-            } => (format!("Coordinación · {model}"), "other"),
-            Activity::Model { kind, model, .. } => {
-                (format!("Subagente · {} · {model}", role(kind)), "other")
+        let (title, kind, context, status) = match event {
+            Activity::Model { job, kind, model } => {
+                if kind == "coordinator" && self.coordinator.swap(true, Ordering::AcqRel) {
+                    return Ok(None);
+                }
+                let step = safe_label(job["step"].as_str().unwrap_or_default());
+                (
+                    model_title(role(kind), model, &step),
+                    "other",
+                    Some((role(kind), step)),
+                    "in_progress",
+                )
             }
-            Activity::Tool { name, domain } => (
-                if domain.is_empty() {
-                    name.to_owned()
+            Activity::Tool {
+                name,
+                domain,
+                label,
+            } => {
+                let domain = safe_label(domain);
+                let title = if domain.is_empty() {
+                    label.to_owned()
                 } else {
-                    format!("{name} · {domain}")
-                },
-                tool_kind(name),
-            ),
-            Activity::Finished { status, .. } => {
-                return Ok(active.take().map(|id| {
-                    json!({"sessionUpdate":"tool_call_update","toolCallId":id,
-                    "status":if status=="ok" {"completed"}else{"failed"}})
+                    format!("{label} · {domain}")
+                };
+                (title, tool_kind(name), None, "pending")
+            }
+            Activity::Compacted(count) => {
+                return Ok(Some(
+                    json!({"sessionUpdate":"tool_call","toolCallId":token()?,
+                    "title":format!("Contexto compactado · {count} resultados"),"kind":"other","status":"completed"}),
+                ));
+            }
+            Activity::Finished {
+                status,
+                elapsed,
+                detail,
+            } => {
+                return Ok(active.take().map(|call| {
+                    let duration = if elapsed.as_secs() == 0 {
+                        format!("{} ms", elapsed.as_millis())
+                    } else {
+                        format!("{:.1} s", elapsed.as_secs_f32())
+                    };
+                    let summary = detail.as_deref().unwrap_or(match status {
+                        "ok" => "Listo",
+                        "blocked" => "Bloqueado",
+                        "cancelled" => "Cancelado",
+                        "applied_unverified" => "Aplicado sin verificar",
+                        _ => "Falló",
+                    });
+                    let title = format!("{} · {summary} · {duration}", call.title);
+                    json!({"sessionUpdate":"tool_call_update","toolCallId":call.id,"title":title,
+                        "status":if status=="ok" {"completed"}else{"failed"}})
                 }));
             }
             Activity::Executing => {
-                return Ok(active.as_ref().map(|id| {
-                    json!({"sessionUpdate":"tool_call_update","toolCallId":id,"status":"in_progress"})
+                return Ok(active.as_ref().map(|call| {
+                    json!({"sessionUpdate":"tool_call_update",
+                    "toolCallId":call.id,"status":"in_progress"})
                 }));
             }
-            Activity::ModelInfo(_) | Activity::AnswerDelta(_) => return Ok(None),
+            Activity::ModelInfo(model) => {
+                return Ok(active.as_mut().and_then(|call| {
+                    let (role, step) = call.model_context.as_ref()?;
+                    call.title = model_title(role, model, step);
+                    Some(json!({"sessionUpdate":"tool_call_update","toolCallId":call.id,"title":call.title}))
+                }));
+            }
+            Activity::AnswerDelta(_) => return Ok(None),
         };
         let id = token()?;
-        let status = if matches!(event, Activity::Tool { .. }) {
-            "pending"
-        } else {
-            "in_progress"
-        };
         let update = json!({"sessionUpdate":"tool_call","toolCallId":id,"title":title,"kind":kind,"status":status});
-        *active = Some(id);
+        *active = Some(Progress {
+            id,
+            title,
+            model_context: context,
+        });
         Ok(Some(update))
     }
 
@@ -122,7 +226,8 @@ impl Turn {
             .activity
             .lock()
             .unwrap()
-            .clone()
+            .as_ref()
+            .map(|call| call.id.clone())
             .unwrap_or_else(|| id.clone());
         let allow = if tool == "permission-restore" {
             "Restaurar en este chat"
@@ -144,7 +249,13 @@ impl Turn {
                 {"optionId":"reject","kind":"reject_once","name":"Rechazar"}
             ]}}),
         )?;
-        let permitted = rx.recv_timeout(Duration::from_secs(120)).unwrap_or(false);
+        // Toad no tiene una notificación ACP para retirar su pregunta. En terminal
+        // no caduca a espaldas del usuario; cancelar siempre desbloquea recv.
+        let permitted = if self.terminal {
+            rx.recv().unwrap_or(false)
+        } else {
+            rx.recv_timeout(Duration::from_secs(120)).unwrap_or(false)
+        };
         self.resolve(None, false);
         Ok(permitted && !self.cancel.load(Ordering::Acquire))
     }
@@ -157,32 +268,130 @@ fn message(session: &str, text: &str) -> Result<()> {
     )
 }
 
-struct Chat {
-    // Conexiones del canal. Ni la sesión de inferencia ni sus procesos las reciben.
-    mcp: Arc<crate::mcp_http::Servers>,
-    idle: Arc<Mutex<Option<Session>>>,
+const QUEUE_LIMIT: usize = 16;
+
+struct QueuedPrompt {
+    id: Value,
+    text: String,
+}
+
+struct ChatState {
+    idle: Option<Session>,
     turn: Arc<Turn>,
+    queue: VecDeque<QueuedPrompt>,
+    completed: VecDeque<(Value, &'static str)>,
+}
+
+impl ChatState {
+    fn finish(&mut self, id: Value, reason: &'static str, terminal: bool) -> Option<QueuedPrompt> {
+        self.completed.push_back((id, reason));
+        if reason == "cancelled" {
+            while let Some(pending) = self.queue.pop_front() {
+                self.completed.push_back((pending.id, "cancelled"));
+            }
+        }
+        let next = self.queue.pop_front()?;
+        self.turn = Turn::new(terminal);
+        Some(next)
+    }
+}
+
+struct Chat {
+    mcp: Arc<crate::mcp_http::Servers>,
+    state: Arc<Mutex<ChatState>>,
+    terminal: bool,
     thread: Option<thread::JoinHandle<()>>,
 }
 
+fn update(sid: &str, update: Value) -> Result<()> {
+    send(
+        json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":update}}),
+    )
+}
+
+fn modes(options: &mut Value) {
+    options["modes"] = json!({
+        "currentModeId":options["models"]["currentModelId"],
+        "availableModes":options["models"]["availableModels"].as_array().into_iter().flatten()
+            .map(|m| json!({"id":m["modelId"],"name":m["name"]})).collect::<Vec<_>>()
+    });
+}
+
+fn mode_changed(sid: &str, options: &Value) -> Result<()> {
+    update(
+        sid,
+        json!({"sessionUpdate":"current_mode_update","currentModeId":options["models"]["currentModelId"]}),
+    )
+}
+
+fn commands() -> Value {
+    let commands = [
+        ("status", "Estado de la sesión"),
+        ("model", "Elegir cliente de Foreman"),
+        ("models", "Ver modelos y delegados"),
+        ("new", "Iniciar otro trabajo"),
+        ("work", "Elegir trabajo"),
+        ("route", "Ver dominios del mensaje"),
+        ("permisos", "Revisar permisos del chat"),
+        ("complete", "Completar el trabajo"),
+        ("help", "Ayuda de Foreman"),
+    ];
+    json!({"sessionUpdate":"available_commands_update","availableCommands":commands.into_iter()
+        .map(|(name, description)|json!({"name":name,"description":description})).collect::<Vec<_>>()})
+}
+
+#[derive(Default)]
+struct StreamedAnswer(String);
+impl StreamedAnswer {
+    fn push(&mut self, text: &str) {
+        self.0.push_str(text);
+    }
+    fn remainder<'a>(&self, final_text: &'a str) -> &'a str {
+        final_text.strip_prefix(&self.0).unwrap_or(final_text)
+    }
+}
+
 impl Chat {
+    fn cancel(&self) {
+        let state = self.state.lock().unwrap();
+        state.turn.cancel();
+        // El trabajador resuelve todo al cerrar el turno activo. Responder aquí
+        // haría que Toad deshabilitase Esc antes de terminar la cancelación.
+    }
+
     fn request(&mut self, id: &Value, method: &str, params: &Value) -> Result<()> {
-        let mut slot = self.idle.lock().unwrap();
-        let session = slot.as_mut().context("Turno en curso")?;
-        let sid = params["sessionId"].as_str().unwrap().to_owned();
+        let mut state = self.state.lock().unwrap();
+        let sid = params["sessionId"]
+            .as_str()
+            .context("Sesión ausente")?
+            .to_owned();
         if method != "session/prompt" {
-            let value = if method == "session/set_model" {
-                &params["modelId"]
-            } else {
-                ensure!(params["configId"] == "model", "Configuración desconocida");
-                &params["value"]
+            let session = state.idle.as_mut().context("Turno en curso")?;
+            let value = match method {
+                "session/set_model" => &params["modelId"],
+                "session/set_mode" => &params["modeId"],
+                _ => {
+                    ensure!(params["configId"] == "model", "Configuración desconocida");
+                    &params["value"]
+                }
             };
             session.select(value.as_str().context("Modelo ausente")?)?;
             let options = session.options()?;
-            return reply(id, json!({"configOptions":options["configOptions"]}));
+            mode_changed(&sid, &options)?;
+            return reply(
+                id,
+                if method == "session/set_mode" {
+                    json!({})
+                } else {
+                    json!({"configOptions":options["configOptions"]})
+                },
+            );
         }
         let mut prompt = String::new();
         for block in params["prompt"].as_array().context("Falta el mensaje")? {
+            if self.terminal && block["type"] == "resource" {
+                continue; // @ruta adjunta datos/URI del host: solo usar herramientas del repo.
+            }
             ensure!(block["type"] == "text", "Solo se admite texto");
             prompt.push_str(block["text"].as_str().context("Se requiere texto")?);
         }
@@ -190,51 +399,117 @@ impl Chat {
             !prompt.trim().is_empty() && prompt.len() <= 65536,
             "Mensaje vacío o demasiado largo"
         );
-        let mut session = slot.take().unwrap();
-        let idle = self.idle.clone();
-        let id = id.clone();
-        self.turn = Arc::default();
-        let turn = self.turn.clone();
+        let queued = QueuedPrompt {
+            id: id.clone(),
+            text: prompt,
+        };
+        if state.idle.is_none() {
+            ensure!(
+                self.terminal && !queued.text.trim_start().starts_with('/'),
+                "Turno en curso"
+            );
+            ensure!(
+                state.queue.len() + state.completed.len() < QUEUE_LIMIT,
+                "Cola llena"
+            );
+            state.queue.push_back(queued);
+            return Ok(());
+        }
+        let mut session = state.idle.take().unwrap();
+        state.turn = Turn::new(self.terminal);
+        let mut turn = state.turn.clone();
+        let shared = self.state.clone();
+        let terminal = self.terminal;
         let mcp = self.mcp.clone();
         self.thread = Some(thread::spawn(move || {
-            let text = prompt.trim();
-            let (answer, changes) = if text == "/mcp" || text.starts_with("/mcp ") {
-                let answer = mcp.inspect(text[4..].trim(), &turn.cancel, |name| {
-                    turn.permission(
-                        &sid,
-                        "mcp-list",
-                        &format!("Consultar catálogo local de {name}"),
-                        "Contar las herramientas de la primera página. No se ejecutará ninguna.",
-                    )
-                });
-                (answer, None)
-            } else {
-                let observer = turn.clone();
-                let session_id = sid.clone();
-                session.on_call = Some(Box::new(move |event| {
-                    if let Ok(Some(update)) = observer.progress(event) {
-                        if send(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":session_id,"update":update}})).is_err() {
-                            observer.cancel();
+            let mut queued = queued;
+            loop {
+                let text = queued.text.trim();
+                let before = session.options().ok();
+                let streamed = Arc::new(Mutex::new(StreamedAnswer::default()));
+                let (answer, changes) = if text == "/mcp" || text.starts_with("/mcp ") {
+                    let answer = mcp.inspect(text[4..].trim(), &turn.cancel, |name| {
+                        turn.permission(&sid, "mcp-list", &format!("Consultar catálogo local de {name}"),
+                            "Contar las herramientas de la primera página. No se ejecutará ninguna.")
+                    });
+                    (answer, None)
+                } else {
+                    let observer = turn.clone();
+                    let session_id = sid.clone();
+                    let partial = streamed.clone();
+                    session.on_call = Some(Box::new(move |event| {
+                        if terminal {
+                            if let Activity::AnswerDelta(text) = event {
+                                if !observer.cancel.load(Ordering::Acquire) {
+                                    if message(&session_id, text).is_err() {
+                                        observer.cancel();
+                                    } else {
+                                        partial.lock().unwrap().push(text);
+                                    }
+                                }
+                                return;
+                            }
                         }
+                        if let Ok(Some(value)) = observer.progress(event) {
+                            if update(&session_id, value).is_err() {
+                                observer.cancel();
+                            }
+                        }
+                    }));
+                    let answer = if terminal {
+                        session.prompt_stream(
+                            text,
+                            &turn.cancel,
+                            |tool, title, detail| turn.permission(&sid, tool, title, detail),
+                            &mut crate::inference::generate_stream,
+                        )
+                    } else {
+                        session.prompt(
+                            text,
+                            &turn.cancel,
+                            |tool, title, detail| turn.permission(&sid, tool, title, detail),
+                            crate::inference::generate,
+                        )
+                    };
+                    session.on_call = None;
+                    (answer, session.change_notice())
+                };
+                if let Ok(options) = session.options() {
+                    if before.as_ref().map(|o| &o["models"]["currentModelId"])
+                        != Some(&options["models"]["currentModelId"])
+                    {
+                        let _ = mode_changed(&sid, &options);
                     }
-                }));
-                let answer = session.prompt(
-                    text,
-                    &turn.cancel,
-                    |tool, title, detail| turn.permission(&sid, tool, title, detail),
-                    crate::inference::generate,
-                );
-                session.on_call = None;
-                (answer, session.change_notice())
-            };
-            let mut ready = idle.lock().unwrap();
-            *ready = Some(session);
-            let (text, reason) =
-                turn_response(answer, changes, turn.cancel.load(Ordering::Acquire));
-            if let Some(text) = text {
-                let _ = message(&sid, &text);
+                }
+                let mut state = shared.lock().unwrap();
+                let (text, reason) =
+                    turn_response(answer, changes, turn.cancel.load(Ordering::Acquire));
+                if let Some(text) = text {
+                    let stream = streamed.lock().unwrap();
+                    let suffix = stream.remainder(&text);
+                    if !suffix.is_empty() {
+                        if !stream.0.is_empty() && !text.starts_with(&stream.0) {
+                            let _ = message(&sid, "\n\n");
+                        }
+                        let _ = message(&sid, suffix);
+                    }
+                }
+                // Toad termina visualmente TODO el turno ante cualquier respuesta.
+                // Retener solo IDs y motivos (también cuentan contra QUEUE_LIMIT).
+                if let Some(next) = state.finish(queued.id, reason, terminal) {
+                    if terminal {
+                        let _ = message(&sid, "\n\n");
+                    }
+                    queued = next;
+                    turn = state.turn.clone();
+                } else {
+                    for (id, reason) in state.completed.drain(..) {
+                        let _ = reply(&id, json!({"stopReason":reason}));
+                    }
+                    state.idle = Some(session);
+                    break;
+                }
             }
-            let _ = reply(&id, json!({"stopReason":reason}));
         }));
         Ok(())
     }
@@ -259,6 +534,8 @@ pub(crate) fn turn_response(
 #[derive(Default)]
 struct Server {
     initialized: bool,
+    terminal: bool,
+    initial_client: Option<String>,
     chats: HashMap<String, Chat>,
 }
 
@@ -276,7 +553,7 @@ impl Server {
                 && outcome["outcome"] == "selected"
                 && outcome["optionId"] == "allow-once";
             for chat in self.chats.values() {
-                chat.turn.resolve(id.as_str(), allow);
+                chat.state.lock().unwrap().turn.resolve(id.as_str(), allow);
             }
             return Ok(());
         }
@@ -284,7 +561,7 @@ impl Server {
         if request.get("id").is_none() {
             if method == Some("session/cancel") {
                 if let Some(chat) = self.chats.get(sid) {
-                    chat.turn.cancel();
+                    chat.cancel();
                 }
             }
             return Ok(());
@@ -308,23 +585,48 @@ impl Server {
                 ensure!(self.chats.len() < 32, "Límite de sesiones");
                 let cwd = Path::new(params["cwd"].as_str().context("Carpeta ausente")?);
                 ensure!(cwd.is_absolute() && cwd.is_dir(), "Carpeta inválida");
-                let session = Session::new(cwd.canonicalize()?)?;
+                let mut session = Session::new(cwd.canonicalize()?)?;
+                if self.terminal {
+                    session.channel = "terminal";
+                    if let Some(client) = &self.initial_client {
+                        session.select(client)?;
+                    }
+                }
                 let mut options = session.options()?;
+                modes(&mut options);
+                let welcome = if self.terminal {
+                    Some(session.welcome())
+                } else {
+                    None
+                };
                 let sid = token()?;
                 options["sessionId"] = json!(sid);
                 self.chats.insert(
-                    sid,
+                    sid.clone(),
                     Chat {
                         mcp: Arc::new(crate::mcp_http::Servers::from_acp(&params["mcpServers"])),
-                        idle: Arc::new(Mutex::new(Some(session))),
-                        turn: Arc::default(),
+                        state: Arc::new(Mutex::new(ChatState {
+                            idle: Some(session),
+                            turn: Turn::new(self.terminal),
+                            queue: VecDeque::new(),
+                            completed: VecDeque::new(),
+                        })),
+                        terminal: self.terminal,
                         thread: None,
                     },
                 );
-                reply(id, options)
+                reply(id, options)?;
+                if let Some(welcome) = welcome {
+                    update(&sid, commands())?;
+                    message(&sid, &welcome)?;
+                }
+                Ok(())
             }
             Some(
-                method @ ("session/prompt" | "session/set_model" | "session/set_config_option"),
+                method @ ("session/prompt"
+                | "session/set_model"
+                | "session/set_config_option"
+                | "session/set_mode"),
             ) => self
                 .chats
                 .get_mut(sid)
@@ -335,8 +637,21 @@ impl Server {
     }
 }
 
-pub fn serve() -> Result<()> {
-    let mut server = Server::default();
+pub fn serve(args: &[String]) -> Result<()> {
+    ensure!(
+        args.is_empty()
+            || (args[0] == "--terminal"
+                && args.len() <= 2
+                && args
+                    .get(1)
+                    .is_none_or(|s| matches!(s.as_str(), "codex" | "claude"))),
+        "Uso: fh acp [--terminal [codex|claude]]"
+    );
+    let mut server = Server {
+        terminal: !args.is_empty(),
+        initial_client: args.get(1).cloned(),
+        ..Server::default()
+    };
     let mut reader = io::stdin().lock();
     const LIMIT: u64 = 1024 * 1024;
     loop {
@@ -350,6 +665,11 @@ pub fn serve() -> Result<()> {
             break;
         }
         if buffer.len() as u64 > LIMIT {
+            if server.terminal {
+                // Ya no podemos recuperar un ID de manera fiable. No esperar el
+                // resto de una línea abierta ni dejar una petición de Toad huérfana.
+                break;
+            }
             if buffer.last() != Some(&b'\n') {
                 reader.skip_until(b'\n')?;
             }
@@ -370,7 +690,7 @@ pub fn serve() -> Result<()> {
         }
     }
     for chat in server.chats.values() {
-        chat.turn.cancel();
+        chat.cancel();
     }
     for chat in server.chats.into_values() {
         if let Some(handle) = chat.thread {
@@ -391,10 +711,12 @@ mod tests {
         let finished = |status| Activity::Finished {
             status,
             elapsed: Duration::ZERO,
+            detail: None,
         };
         let ask = update(Activity::Tool {
             name: "memory-read",
             domain: "software",
+            label: "Consultar memoria",
         });
         assert_eq!(ask["status"], "pending");
         let denied = update(finished("blocked"));
@@ -403,6 +725,7 @@ mod tests {
         let tool = update(Activity::Tool {
             name: "project-shell",
             domain: "software",
+            label: "Consultar memoria",
         });
         let start = update(Activity::Executing);
         assert_eq!(start["status"], "in_progress");
@@ -444,5 +767,176 @@ mod tests {
         turn.resolve(Some("turno"), true);
         assert_eq!(rx.try_recv(), Ok(false));
         assert!(turn.cancel.load(Ordering::Acquire));
+    }
+    #[test]
+    fn titulos_seguros_resultados_y_compactacion_son_hitos_independientes() {
+        let turn = Turn::default();
+        let tool = turn
+            .progress(Activity::Tool {
+                name: "project-shell",
+                domain: "argumento privado",
+                label: "Ejecutar pruebas",
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(tool["title"], "Ejecutar pruebas");
+        assert!(!tool.to_string().contains("project-shell"));
+        assert!(!tool.to_string().contains("privado"));
+        let compacted = turn.progress(Activity::Compacted(12)).unwrap().unwrap();
+        assert_eq!(compacted["title"], "Contexto compactado · 12 resultados");
+        assert_eq!(compacted["status"], "completed");
+        assert_ne!(compacted["toolCallId"], tool["toolCallId"]);
+        let done = turn
+            .progress(Activity::Finished {
+                status: "ok",
+                elapsed: Duration::ZERO,
+                detail: Some("Pruebas completadas".into()),
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(done["toolCallId"], tool["toolCallId"]);
+        assert_eq!(
+            done["title"],
+            "Ejecutar pruebas · Pruebas completadas · 0 ms"
+        );
+    }
+
+    #[test]
+    fn coordinacion_se_anuncia_una_vez_y_los_delegados_conservan_modelo_y_rol() {
+        let turn = Turn::default();
+        let coordinator = || Activity::Model {
+            job: &Value::Null,
+            kind: "coordinator",
+            model: "gpt-5",
+        };
+        assert_eq!(
+            turn.progress(coordinator()).unwrap().unwrap()["title"],
+            "Coordinación · gpt-5"
+        );
+        turn.progress(Activity::Finished {
+            status: "ok",
+            elapsed: Duration::ZERO,
+            detail: None,
+        })
+        .unwrap();
+        assert!(turn.progress(coordinator()).unwrap().is_none());
+        let delegate = turn
+            .progress(Activity::Model {
+                job: &Value::Null,
+                kind: "review",
+                model: "sonnet",
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(delegate["title"], "Subagente · Revisión · sonnet");
+        let actual = turn
+            .progress(Activity::ModelInfo("sonnet-4.6"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(actual["toolCallId"], delegate["toolCallId"]);
+        assert_eq!(actual["title"], "Subagente · Revisión · sonnet-4.6");
+        let final_update = turn
+            .progress(Activity::Finished {
+                status: "ok",
+                elapsed: Duration::from_millis(1200),
+                detail: None,
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            final_update["title"],
+            "Subagente · Revisión · sonnet-4.6 · Listo · 1.2 s"
+        );
+        let step = Turn::default()
+            .progress(Activity::Model {
+                job: &json!({"step":"implement"}),
+                kind: "coordinator",
+                model: "gpt-5",
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(step["title"], "Coordinación · gpt-5 · Implementación");
+        assert!(safe_label("script privado; rm -rf").is_empty());
+    }
+
+    #[test]
+    fn respuesta_final_completa_el_prefijo_sin_duplicar_deltas_incluso_unicode() {
+        let mut stream = StreamedAnswer::default();
+        assert_eq!(stream.remainder("Respuesta"), "Respuesta");
+        stream.push("Sí, ");
+        stream.push("está ");
+        assert_eq!(stream.remainder("Sí, está listo"), "listo");
+        stream.push("listo");
+        assert_eq!(stream.remainder("Sí, está listo"), "");
+        assert_eq!(
+            stream.remainder("Foreman detuvo el turno."),
+            "Foreman detuvo el turno."
+        );
+    }
+    #[test]
+    fn a_espera_a_b_y_cancelar_b_resuelve_el_lote_sin_afectar_otra_sesion() {
+        let state = || ChatState {
+            idle: None,
+            turn: Turn::new(true),
+            queue: VecDeque::new(),
+            completed: VecDeque::new(),
+        };
+        let mut first = state();
+        let second = state();
+        first.queue.push_back(QueuedPrompt {
+            id: json!(2),
+            text: "B".into(),
+        });
+        first.queue.push_back(QueuedPrompt {
+            id: json!(3),
+            text: "C".into(),
+        });
+        let old = first.turn.clone();
+        let b = first.finish(json!(1), "end_turn", true).unwrap();
+        assert_eq!(b.text, "B");
+        assert_eq!(
+            first.completed.iter().cloned().collect::<Vec<_>>(),
+            vec![(json!(1), "end_turn")]
+        );
+        assert!(!Arc::ptr_eq(&old, &first.turn));
+        assert!(first.queue.len() + first.completed.len() <= QUEUE_LIMIT);
+        first.turn.cancel();
+        assert!(!old.cancel.load(Ordering::Acquire));
+        assert!(!second.turn.cancel.load(Ordering::Acquire));
+        assert!(first.finish(b.id, "cancelled", true).is_none());
+        assert_eq!(
+            first.completed.into_iter().collect::<Vec<_>>(),
+            vec![
+                (json!(1), "end_turn"),
+                (json!(2), "cancelled"),
+                (json!(3), "cancelled")
+            ]
+        );
+        assert!(first.queue.is_empty());
+        assert!(second.completed.is_empty());
+    }
+    #[test]
+    fn respuestas_diferidas_cuentan_contra_el_limite_de_admision() {
+        let mut chat = Chat {
+            mcp: Arc::new(crate::mcp_http::Servers::from_acp(&json!([]))),
+            terminal: true,
+            thread: None,
+            state: Arc::new(Mutex::new(ChatState {
+                idle: None,
+                turn: Turn::new(true),
+                queue: VecDeque::new(),
+                completed: (0..QUEUE_LIMIT - 1)
+                    .map(|id| (json!(id), "end_turn"))
+                    .collect(),
+            })),
+        };
+        let params = json!({"sessionId":"prueba","prompt":[{"type":"text","text":"B"}]});
+        assert!(chat.request(&json!(100), "session/prompt", &params).is_ok());
+        assert!(chat
+            .request(&json!(101), "session/prompt", &params)
+            .is_err());
+        let state = chat.state.lock().unwrap();
+        assert_eq!(state.queue.len(), 1);
+        assert_eq!(state.queue.len() + state.completed.len(), QUEUE_LIMIT);
     }
 }

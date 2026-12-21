@@ -13,6 +13,7 @@ mod model_route;
 mod obsidian;
 mod orchestrator;
 mod papers;
+mod permission_mode;
 mod private;
 mod profile;
 mod project_command;
@@ -67,7 +68,7 @@ fn main() -> ExitCode {
             && private::storage(false).is_ok_and(|h| h.join("profile.json").is_file()));
     if cmd == "chat" || graphical {
         let result = if graphical {
-            orchestrator::tui::run(&args)
+            orchestrator::tui(&args)
         } else {
             orchestrator::chat(&args)
         };
@@ -80,7 +81,7 @@ fn main() -> ExitCode {
         };
     }
     if cmd == "acp" {
-        return if args.is_empty() && acp::serve().is_ok() {
+        return if acp::serve(&args).is_ok() {
             ExitCode::SUCCESS
         } else {
             ExitCode::FAILURE
@@ -144,6 +145,9 @@ fn run(cmd: &str, mut args: Vec<String>) -> Result<Value> {
         return setup::doctor(&home);
     }
     let profile = private::load_profile(&home)?;
+    if cmd == "permisos" {
+        return permission_mode::command(&home, &args);
+    }
     if cmd == "run" || (cmd == "memory" && args.iter().any(|s| s == "propose")) {
         ensure!(
             !args.iter().any(|s| s.trim_start().starts_with('{')),

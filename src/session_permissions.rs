@@ -16,22 +16,26 @@ impl Session {
 
     pub(super) fn permissions(&self) -> Result<String> {
         let job = self.permission_job()?;
-        if self.work.is_none() && self.selected.is_none() && job["domains"] == json!([]) {
-            return Ok("Sin encargo. Usa /new software y luego /permisos para consultar la política antes de empezar.".into());
-        }
         let access = self.catalog(&job, &self.disabled)?;
-        let mut lines = vec![format!(
-            "{} · {} · {}",
-            client_label(&self.model),
-            job["step"].as_str().unwrap_or("vista previa sin etapa"),
-            if access.automatic.is_empty() {
-                "permiso por operación"
-            } else if access.autonomous {
-                "autonomía en el repo activo"
-            } else {
-                "autonomía local"
-            }
-        )];
+        let mode = format!("Permisos · {}", access.mode.label());
+        if self.work.is_none() && self.selected.is_none() && job["domains"] == json!([]) {
+            return Ok(format!("{mode}\nSin encargo. Usa /new software y luego /permisos para consultar la política antes de empezar."));
+        }
+        let mut lines = vec![
+            mode,
+            format!(
+                "{} · {} · {}",
+                client_label(&self.model),
+                job["step"].as_str().unwrap_or("vista previa sin etapa"),
+                if access.automatic.is_empty() {
+                    "permiso por operación"
+                } else if access.autonomous {
+                    "autonomía en el repo activo"
+                } else {
+                    "autonomía local"
+                }
+            ),
+        ];
         let entries = access.tools.as_object().context("Catálogo inválido")?;
         if entries.is_empty() {
             lines.push(
@@ -81,10 +85,20 @@ impl Session {
                 state("read-file"),
                 state("write-file")
             ));
-            lines.push("La memoria y el índice externo requieren permiso por operación.".into());
+            if access.note.is_some() {
+                lines.push(
+                    "Notas técnicas del repositorio activo en la memoria de Software.".into(),
+                );
+            }
             if tools.iter().any(|name| name == "project-shell") {
                 lines.push("Los comandos de proyecto pueden modificar y borrar archivos de esta raíz, sin red. Solo se aplican si terminan con éxito.".into());
             }
+        }
+        if access.general.is_some() {
+            lines.push(
+                "Memoria general · solo lectura del índice. Las propuestas quedan en su dominio."
+                    .into(),
+            );
         }
         if !entries.is_empty() {
             lines.push("En esta conversación usa /permisos quitar <nombre|todo>, /permisos permitir <nombre> o /permisos inicial. Recuperar accesos requiere confirmación.".into());
@@ -121,8 +135,21 @@ impl Session {
         let args = arg.split_whitespace().collect::<Vec<_>>();
         let restoring = match args.as_slice() {
             ["quitar", "todo"] => {
-                // Incluye las capacidades que solo se habilitan en etapas posteriores.
-                next.extend(PROJECT_ACTIONS.iter().map(|s| s.to_string()));
+                // También las que puedan aparecer al cambiar de etapa, cliente o dominio.
+                next.extend(
+                    PROJECT_ACTIONS
+                        .iter()
+                        .copied()
+                        .chain(crate::specialties::tool_names())
+                        .chain([
+                            "project-note",
+                            "general-read",
+                            "memory-read",
+                            "memory-propose",
+                            "count-bytes",
+                        ])
+                        .map(str::to_owned),
+                );
                 next.extend(names.iter().cloned());
                 false
             }
@@ -183,7 +210,13 @@ impl Session {
                 },
                 None,
                 start,
-                if accepted { "ok" } else { "blocked" },
+                if cancel.load(Ordering::Acquire) {
+                    "cancelled"
+                } else if accepted {
+                    "ok"
+                } else {
+                    "blocked"
+                },
             )?;
         }
         if !accepted || cancel.load(Ordering::Acquire) {

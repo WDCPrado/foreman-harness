@@ -224,29 +224,6 @@ impl Terminal {
             );
         }
     }
-    // La actualización diferencial puede saltar celdas que ya estaban
-    // en blanco. Reconstruye la pantalla y cuenta solo las filas visibles.
-    fn screen_command(&mut self, line: &str, expected: &str, count: usize) {
-        self.send(line.as_bytes());
-        self.send(b"\r");
-        self.screen_contains(expected, count);
-    }
-    fn screen_contains(&mut self, expected: &str, count: usize) {
-        let deadline = Instant::now() + LIMIT;
-        loop {
-            self.pump();
-            let mut terminal = vt100::Parser::new(48, 140, 0);
-            terminal.process(&self.history);
-            let contents = terminal.screen().contents();
-            if contents.matches(expected).count() == count {
-                return;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "Falta {expected:?} {count} veces: {contents}"
-            );
-        }
-    }
     fn send(&mut self, keys: &[u8]) {
         self.master.write_all(keys).unwrap();
     }
@@ -255,23 +232,6 @@ impl Terminal {
         self.send(line.as_bytes());
         self.send(b"\r");
         self.expect(expected);
-    }
-    fn ready(&mut self, client: &str) {
-        self.expect("Foreman");
-        self.expect(if client == "codex" {
-            "Foreman Codex"
-        } else {
-            "Foreman Claude"
-        });
-        let deadline = Instant::now() + LIMIT;
-        while attributes(&self.slave).c_lflag & (libc::ICANON | libc::ECHO) != 0 {
-            self.pump();
-            assert!(
-                Instant::now() < deadline,
-                "La TUI no activó raw mode: {}",
-                self.text()
-            );
-        }
     }
     fn finish(&mut self, keys: &[u8]) {
         self.send(keys);
@@ -323,23 +283,6 @@ impl Terminal {
         if raw.contains("\x1b[?25l") {
             assert!(raw.contains("\x1b[?25h"), "No restauró el cursor");
         }
-    }
-    fn resize(&mut self, rows: u16, cols: u16) {
-        let size = libc::winsize {
-            ws_row: rows,
-            ws_col: cols,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        // SAFETY: descriptor y winsize válidos; el PID corresponde a nuestro hijo.
-        assert_eq!(
-            unsafe { libc::ioctl(self.slave.as_raw_fd(), libc::TIOCSWINSZ, &size) },
-            0
-        );
-        assert_eq!(
-            unsafe { libc::kill(self.child.id() as i32, libc::SIGWINCH) },
-            0
-        );
     }
 }
 impl Drop for Terminal {
@@ -441,17 +384,20 @@ fn con_perfil_y_tty_el_arranque_por_defecto_y_explicito_es_tui() {
         (vec!["tui", "claude"], "claude"),
     ] {
         let casa = Casa::new(&["codex", "claude"]);
+        let toad = casa.root.path().join("bin/toad");
+        fs::write(
+            &toad,
+            r#"#!/bin/sh
+test "$1" = acp && test "$2" = --title && test "$3" = Foreman || exit 1
+test "$4" = --project-dir && test "$5" = "$PWD" && test -x "$FOREMAN_EXECUTABLE" || exit 2
+printf "%s\n" "$6"
+read -r _"#,
+        )
+        .unwrap();
+        fs::set_permissions(&toad, fs::Permissions::from_mode(0o700)).unwrap();
         let mut tui = Terminal::start(&casa, &args);
-        tui.ready(client);
-        tui.command(
-            "/models",
-            if client == "codex" {
-                "gpt-6.3-astra"
-            } else {
-                "opus"
-            },
-        );
-        tui.finish(b"/exit\r");
+        tui.expect(&format!("acp --terminal {client}"));
+        tui.finish(b"\r");
         casa.no_provider();
     }
 }
@@ -467,101 +413,6 @@ fn chat_explicito_en_tty_conserva_terminal_canonico() {
     terminal.command("/models", "opus");
     terminal.finish(b"/exit\r");
     casa.no_provider();
-}
-
-#[test]
-fn ctrl_k_abre_selector_y_flecha_abajo_enter_elige_claude() {
-    let casa = Casa::new(&["codex", "claude"]);
-    let mut tui = Terminal::start(&casa, &["tui", "codex"]);
-    tui.ready("codex");
-    tui.bytes.clear();
-    tui.send(b"\x0b");
-    tui.screen_contains("Foreman Claude", 1);
-    tui.send(b"\x1b[B\r");
-    tui.command("/models", "opus");
-    tui.command("/status", "claude");
-    tui.finish(b"\x04");
-    casa.no_provider();
-}
-
-#[test]
-fn selector_solo_habilita_clientes_del_perfil() {
-    for (client, foreign, model) in [
-        ("codex", "claude", "gpt-6.3-astra"),
-        ("claude", "codex", "opus"),
-    ] {
-        let casa = Casa::new(&[client]);
-        let mut tui = Terminal::start(&casa, &["tui", client]);
-        tui.ready(client);
-        tui.send(b"\x0b\x1b[B\r");
-        tui.command("/models", model);
-        assert!(
-            !tui.text().to_lowercase().contains(foreign),
-            "Cliente ajeno al perfil: {}",
-            tui.text()
-        );
-        tui.finish(b"/exit\r");
-        casa.no_provider();
-    }
-}
-
-#[test]
-fn escape_cierra_selector_sin_cambiar_cliente_ni_salir() {
-    let casa = Casa::new(&["codex", "claude"]);
-    let mut tui = Terminal::start(&casa, &["tui", "codex"]);
-    tui.ready("codex");
-    tui.send(b"\x0b");
-    tui.screen_contains("Foreman Claude", 1);
-    tui.send(b"\x1b");
-    // Esc es una tecla completa, no el prefijo ANSI de la siguiente entrada.
-    for _ in 0..6 {
-        tui.pump();
-    }
-    tui.command("/models", "gpt-6.3-astra");
-    tui.finish(b"/exit\r");
-    casa.no_provider();
-}
-
-#[test]
-fn enter_ejecuta_status_models_new_y_work_sin_inferencia() {
-    let casa = Casa::new(&["codex", "claude"]);
-    let mut tui = Terminal::start(&casa, &["tui", "codex"]);
-    tui.ready("codex");
-    tui.screen_command("/status", "sin encargo activo", 1);
-    tui.command("/models", "coordinator");
-    for text in ["research", "implement", "tests", "review"] {
-        tui.expect(text);
-    }
-    tui.screen_command("/new", "Nueva conversación", 1);
-    // ID inexistente: el error local no inicia un trabajo ni un proveedor.
-    tui.screen_command("/work INEXISTENTE-TUI", "Foreman no pudo completar", 1);
-    tui.screen_command("/status", "sin encargo activo", 2);
-    tui.finish(b"/exit\r");
-    casa.no_provider();
-}
-
-#[test]
-fn resize_conserva_la_sesion_y_los_comandos_locales() {
-    let casa = Casa::new(&["claude"]);
-    let mut tui = Terminal::start(&casa, &["tui", "claude"]);
-    tui.ready("claude");
-    for (rows, cols) in [(24, 80), (50, 160)] {
-        tui.resize(rows, cols);
-        tui.command("/models", "opus");
-    }
-    tui.finish(b"/exit\r");
-    casa.no_provider();
-}
-
-#[test]
-fn exit_ctrl_d_y_ctrl_c_restauran_terminal_y_salen_sin_turno_activo() {
-    for keys in [b"/exit\r".as_slice(), b"\x04", b"\x03"] {
-        let casa = Casa::new(&["codex"]);
-        let mut tui = Terminal::start(&casa, &["tui", "codex"]);
-        tui.ready("codex");
-        tui.finish(keys);
-        casa.no_provider();
-    }
 }
 
 #[test]
@@ -586,87 +437,4 @@ fn tui_rechaza_cliente_ajeno_al_perfil_y_restaura_terminal() {
     assert_eq!(after.c_lflag, tui.before.c_lflag);
     assert_eq!(after.c_iflag, tui.before.c_iflag);
     casa.no_provider();
-}
-
-// FH-027: SIGTERM debe cerrar la UI y devolver la terminal a su estado previo.
-// Tabla: TUI en raw mode -> SIGTERM -> proceso terminado + termios restaurado.
-#[test]
-fn fh027_sigterm_restaura_termios_cursor_y_pantalla_alternativa() {
-    let casa = Casa::new(&["codex"]);
-    let mut tui = Terminal::start(&casa, &["tui", "codex"]);
-    tui.ready("codex");
-    assert_ne!(attributes(&tui.slave).c_lflag, tui.before.c_lflag);
-    // SAFETY: el PID pertenece al proceso hijo vivo que acaba de entrar en raw mode.
-    assert_eq!(
-        unsafe { libc::kill(tui.child.id() as i32, libc::SIGTERM) },
-        0
-    );
-    let deadline = Instant::now() + LIMIT;
-    loop {
-        tui.pump();
-        if tui.child.try_wait().unwrap().is_some() {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "SIGTERM dejó la terminal abierta: {}",
-            tui.text()
-        );
-    }
-    for _ in 0..4 {
-        tui.pump();
-    }
-    let after = attributes(&tui.slave);
-    assert_eq!(
-        (
-            after.c_iflag,
-            after.c_oflag,
-            after.c_cflag,
-            after.c_lflag,
-            after.c_cc
-        ),
-        (
-            tui.before.c_iflag,
-            tui.before.c_oflag,
-            tui.before.c_cflag,
-            tui.before.c_lflag,
-            tui.before.c_cc
-        ),
-        "SIGTERM debe restaurar termios antes de terminar"
-    );
-    let raw = String::from_utf8_lossy(&tui.history);
-    assert!(
-        raw.contains("\x1b[?1049h"),
-        "La prueba debe alcanzar la pantalla alternativa"
-    );
-    assert!(
-        raw.contains("\x1b[?1049l"),
-        "SIGTERM debe salir de la pantalla alternativa"
-    );
-    if raw.contains("\x1b[?25l") {
-        assert!(
-            raw.contains("\x1b[?25h"),
-            "SIGTERM debe restaurar el cursor"
-        );
-    }
-    casa.no_provider();
-}
-
-// FH-028: antes de /models o de cualquier inferencia, el modelo ya es visible.
-#[test]
-fn fh028_modelo_del_coordinador_visible_al_arrancar_y_cambiar_cliente() {
-    for (client, model, other, other_model) in [
-        ("codex", "gpt-6.3-astra", "claude", "opus"),
-        ("claude", "opus", "codex", "gpt-6.3-astra"),
-    ] {
-        let casa = Casa::new(&["codex", "claude"]);
-        let mut tui = Terminal::start(&casa, &["tui", client]);
-        tui.ready(client);
-        tui.screen_contains(model, 1);
-        tui.command(&format!("/model {other}"), other_model);
-        tui.screen_contains(other_model, 1);
-        tui.screen_contains(model, 0);
-        tui.finish(b"/exit\r");
-        casa.no_provider();
-    }
 }

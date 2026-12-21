@@ -169,7 +169,16 @@ fn la_escritura_exige_dominio_politica_permiso_y_trabajo_vigentes_en_ambos_canal
             let history = events(&s);
             let last = history.as_array().unwrap().last().unwrap();
             assert_eq!(last["source"], channel);
-            assert_eq!(last["result"], if permitted { "ok" } else { "blocked" });
+            assert_eq!(
+                last["result"],
+                if case == "cancelado" {
+                    "cancelled"
+                } else if permitted {
+                    "ok"
+                } else {
+                    "blocked"
+                }
+            );
         }
     }
 }
@@ -1136,6 +1145,13 @@ fn error_cancelacion_y_revocacion_detienen_antes_de_delegar_o_sintetizar_sin_cam
                 if reason == "error" {
                     assert_eq!(audits.last().unwrap()["result"], "failed");
                 }
+                if reason == "cancel" {
+                    assert_eq!(audits.last().unwrap()["result"], "cancelled");
+                    assert_eq!(
+                        events(&s).as_array().unwrap().last().unwrap()["result"],
+                        "cancelled"
+                    );
+                }
                 let history = events(&s).to_string();
                 for secret in [
                     "PETICION_NO_AUDITAR",
@@ -1422,7 +1438,7 @@ fn consultar_permisos_usa_la_politica_actual_y_nunca_la_modifica() {
 }
 
 fn con_nota(s: &mut Session) -> PathBuf {
-    let dir = s.home.join("brain/proyectos/demo");
+    let dir = s.home.join("domains/software/brain/proyectos/demo");
     crate::safe::dir(&dir, true).unwrap();
     let note = dir.join("demo.md");
     fs::write(
@@ -1895,7 +1911,7 @@ fn un_enlace_duro_o_socket_del_host_impide_abrir_la_raiz_al_comando() {
                 },
             )
             .unwrap();
-        assert!(out.contains("bloqueó"));
+        assert!(out.contains("No se pudo aplicar el lote completo"), "{out}");
         assert_eq!(fs::read_to_string(file).unwrap(), "privado");
     }
 }
@@ -1921,7 +1937,7 @@ fn no_se_publica_el_borrado_si_el_destino_es_privado_ni_si_falla_el_comando() {
                 Ok("fallo esperado".into())
             })
             .unwrap();
-        assert!(answer.contains("bloqueó") || answer == "fallo esperado");
+        assert!(answer.contains("No se aplicó este lote") || answer == "fallo esperado");
         assert_eq!(
             fs::read_to_string(s.root.join("demo.txt")).unwrap(),
             "reservado"
@@ -2166,4 +2182,548 @@ fn el_contexto_descarta_los_turnos_mas_antiguos_por_cantidad_y_tamano_y_se_borra
     assert_eq!(turns[0]["question"], "texto largo 1");
     s.prompt("/new", &cancel, no_consent, no_model).unwrap();
     assert!(s.previous.is_none());
+}
+
+// Tabla de decisión: project-shell autorizado acepta 4097..=65536 bytes;
+// >65536 => failed/command_too_large; forma inválida => failed/invalid_command.
+// Solo el coordinador decide corregirlo: nunca se ejecuta ni se registra el script rechazado.
+fn comprobar_edicion_larga_sin_confirmacion(channel: &'static str) {
+    for bytes in [4097, 65536] {
+        let (_tmp, mut s) = fixture();
+        s.channel = channel;
+        autonomy(&s, true);
+        let prefix = "cat > demo.txt <<'FIN'\n";
+        let suffix = "\nFIN\n";
+        let text = "x".repeat(bytes - prefix.len() - suffix.len());
+        let script = format!("{prefix}{text}{suffix}");
+        assert_eq!(script.len(), bytes);
+        let mut calls = 0;
+        let answer = s
+            .prompt(
+                "software",
+                &AtomicBool::new(false),
+                no_consent,
+                |_, _, prompt, _| {
+                    calls += 1;
+                    match calls {
+                        1 => Ok(request("project-shell", json!({"command":script}))),
+                        2 => {
+                            let args: Value =
+                                serde_json::from_str(prompt.lines().last().unwrap()).unwrap();
+                            assert_eq!(args["results"][0]["data"]["status"], "success");
+                            Ok("editado".into())
+                        }
+                        _ => panic!("No debe repetir el comando"),
+                    }
+                },
+            )
+            .unwrap();
+        assert_eq!(answer, "editado", "{channel}, {bytes} bytes");
+        assert_eq!(calls, 2);
+        assert_eq!(
+            fs::read_to_string(s.root.join("demo.txt")).unwrap(),
+            format!("{text}\n")
+        );
+    }
+}
+
+#[test]
+fn project_shell_largo_terminal_edita_hasta_64_kib_sin_confirmacion() {
+    comprobar_edicion_larga_sin_confirmacion("terminal");
+}
+
+#[test]
+fn project_shell_largo_acp_edita_hasta_64_kib_sin_confirmacion() {
+    comprobar_edicion_larga_sin_confirmacion("acp");
+}
+
+fn comprobar_comando_rechazado_corregible(channel: &'static str, corregir: bool) {
+    let private = "SCRIPT-PRIVADO-NO-FILTRAR";
+    let executable = format!("printf '{private}' > no-ejecutar.txt; echo '{private}'; #");
+    // Incluye Unicode: el límite se mide en bytes, no en caracteres.
+    let too_large = format!(
+        "{executable}{}{}",
+        "ñ".repeat((65537 - executable.len()) / 2),
+        "x".repeat((65537 - executable.len()) % 2),
+    );
+    assert_eq!(too_large.len(), 65537);
+    let mut cases = vec![
+        (json!({"command":too_large}), "command_too_large"),
+        (json!(null), "invalid_command"),
+        (json!([executable]), "invalid_command"),
+        (json!({}), "invalid_command"),
+        (json!({"command":null}), "invalid_command"),
+        (json!({"command":42}), "invalid_command"),
+        (json!({"command":""}), "invalid_command"),
+        (json!({"command":" \n\t"}), "invalid_command"),
+        (
+            json!({"command":format!("{executable}\0")}),
+            "invalid_command",
+        ),
+        (
+            json!({"command":executable,"extra":true}),
+            "invalid_command",
+        ),
+    ];
+    if corregir {
+        cases.reverse();
+    }
+    for (input, reason) in cases {
+        let (_tmp, mut s) = fixture();
+        s.channel = channel;
+        autonomy(&s, true);
+        let root = s.root.clone();
+        let mut calls = 0;
+        let answer = s
+            .prompt(
+                "software",
+                &AtomicBool::new(false),
+                no_consent,
+                |_, _, prompt, _| {
+                    calls += 1;
+                    match calls {
+                        1 => Ok(request("project-shell", input.clone())),
+                        2 => {
+                            assert!(!root.join("no-ejecutar.txt").exists());
+                            assert_eq!(
+                                fs::read_to_string(root.join("demo.txt")).unwrap(),
+                                "reservado"
+                            );
+                            assert!(!prompt.contains(private));
+                            let args: Value =
+                                serde_json::from_str(prompt.lines().last().unwrap()).unwrap();
+                            assert_eq!(args["results"].as_array().unwrap().len(), 1);
+                            assert_eq!(args["results"][0]["tool"], "project-shell");
+                            assert_eq!(
+                                args["results"][0]["data"],
+                                json!({"status":"failed","reason":reason})
+                            );
+                            if corregir {
+                                Ok(request(
+                                    "project-shell",
+                                    json!({"command":"printf corregido > demo.txt"}),
+                                ))
+                            } else {
+                                Ok("detenido".into())
+                            }
+                        }
+                        3 if corregir => {
+                            assert!(!prompt.contains(private));
+                            let args: Value =
+                                serde_json::from_str(prompt.lines().last().unwrap()).unwrap();
+                            assert_eq!(args["results"][1]["data"]["status"], "success");
+                            Ok("corregido".into())
+                        }
+                        _ => panic!("El motor no debe reintentar por su cuenta"),
+                    }
+                },
+            )
+            .unwrap();
+        let expected = if corregir { "corregido" } else { "detenido" };
+        assert_eq!(answer, expected, "{channel}, {reason}");
+        assert_eq!(calls, if corregir { 3 } else { 2 });
+        assert_eq!(
+            fs::read_to_string(root.join("demo.txt")).unwrap(),
+            if corregir { "corregido" } else { "reservado" }
+        );
+        assert!(!root.join("no-ejecutar.txt").exists());
+        assert!(!events(&s).to_string().contains(private));
+        s.prompt(
+            "seguir",
+            &AtomicBool::new(false),
+            no_consent,
+            |_, _, prompt, _| {
+                assert!(!prompt.contains(private));
+                Ok("fin".into())
+            },
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn project_shell_largo_terminal_devuelve_error_y_permite_correccion() {
+    comprobar_comando_rechazado_corregible("terminal", true);
+}
+
+#[test]
+fn project_shell_largo_acp_devuelve_error_y_permite_correccion() {
+    comprobar_comando_rechazado_corregible("acp", true);
+}
+
+#[test]
+fn project_shell_largo_terminal_no_reintenta_el_rechazado() {
+    comprobar_comando_rechazado_corregible("terminal", false);
+}
+
+#[test]
+fn project_shell_largo_acp_no_reintenta_el_rechazado() {
+    comprobar_comando_rechazado_corregible("acp", false);
+}
+
+#[test]
+fn project_shell_largo_solo_devuelve_error_corregible_si_esta_autorizado() {
+    for channel in ["terminal", "acp"] {
+        for tool in ["project-shell", "run-command"] {
+            let (_tmp, mut s) = fixture();
+            s.channel = channel;
+            autonomy(&s, true);
+            if tool == "project-shell" {
+                set_tools(
+                    &s.home,
+                    json!(["list-files", "read-file", "write-file", "run-command"]),
+                );
+            }
+            let mut calls = 0;
+            let answer = s
+                .prompt(
+                    "software",
+                    &AtomicBool::new(false),
+                    no_consent,
+                    |_, _, _, _| {
+                        calls += 1;
+                        assert_eq!(
+                            calls, 1,
+                            "No devolver errores corregibles fuera de project-shell autorizado"
+                        );
+                        let mut input = json!({"command":"x".repeat(65537)});
+                        if tool == "run-command" {
+                            input["files"] = json!([]);
+                        }
+                        Ok(request(tool, input))
+                    },
+                )
+                .unwrap();
+            assert!(answer.contains("bloqueó"));
+            assert_eq!(calls, 1);
+            assert_eq!(
+                fs::read_to_string(s.root.join("demo.txt")).unwrap(),
+                "reservado"
+            );
+        }
+    }
+}
+
+#[test]
+fn el_ultimo_fragmento_llega_antes_del_cierre_para_no_partir_la_respuesta_en_toad() {
+    use std::sync::{Arc, Mutex};
+    for client in ["codex", "claude"] {
+        let (_tmp, mut s) = fixture();
+        s.select(client).unwrap();
+        let trace = Arc::new(Mutex::new(String::new()));
+        let copy = trace.clone();
+        s.on_call = Some(Box::new(move |event| match event {
+            Activity::AnswerDelta(text) => copy.lock().unwrap().push_str(text),
+            Activity::Finished { .. } => copy.lock().unwrap().push('!'),
+            _ => (),
+        }));
+        let reply = s
+            .prompt_stream(
+                "hola",
+                &AtomicBool::new(false),
+                no_consent,
+                &mut |_, _, _, _, emit, _| {
+                    let raw = r#"{"action":"answer","text":"PRUEBA1"}"#;
+                    let (a, b) = raw.split_at(raw.find("UEBA").unwrap());
+                    emit(a);
+                    emit(b);
+                    Ok(raw.into())
+                },
+            )
+            .unwrap();
+        assert_eq!(reply, "PRUEBA1");
+        assert_eq!(*trace.lock().unwrap(), "PRUEBA1!");
+    }
+}
+
+fn notas_de_dominio(s: &mut Session) -> PathBuf {
+    con_nota(s);
+    autonomy(s, true);
+    let policy = s.home.join("domains/software/policy.json");
+    let mut p = domains::policy(&s.home, "software").unwrap();
+    crate::safe::dir(&s.home.join("brain/proyectos/demo"), true).unwrap();
+    fs::write(
+        s.home.join("brain/proyectos/demo/demo.md"),
+        "contenido-reservado",
+    )
+    .unwrap();
+    p["memory"]["readGeneral"] = json!(true);
+    crate::permission_mode::command(&s.home, &["auto".into()]).unwrap();
+    fs::write(policy, p.to_string()).unwrap();
+    let dir = s.home.join("domains/software/brain/proyectos/demo");
+    crate::safe::dir(&dir, true).unwrap();
+    fs::write(
+        dir.join("demo.md"),
+        "---\nprivado: omitido\n---\nINDICE-LOCAL",
+    )
+    .unwrap();
+    fs::write(dir.join("demo-reglas.md"), "SOLO-REGLAS").unwrap();
+    fs::write(
+        s.home.join("brain/MEMORY.md"),
+        "---\nprivado: omitido\n---\nMAPA-GENERAL",
+    )
+    .unwrap();
+    dir
+}
+
+#[test]
+fn el_coordinador_lee_el_indice_general_y_el_proyecto_local_sin_acceder_al_resto() {
+    for client in ["codex", "claude"] {
+        let (_tmp, mut s) = fixture();
+        s.select(client).unwrap();
+        notas_de_dominio(&mut s);
+        let flag = AtomicBool::new(false);
+        let mut n = 0;
+        s.prompt("consulta", &flag, no_consent, |_, _, prompt, _| {
+            n += 1;
+            assert!(
+                !prompt.contains("contenido-reservado") && !prompt.contains("privado: omitido")
+            );
+            match n {
+                1 => Ok(request("project-note", json!({}))),
+                2 => {
+                    assert!(prompt.contains("INDICE-LOCAL"));
+                    Ok(request("project-note", json!({"note":"demo-reglas"})))
+                }
+                3 => {
+                    assert!(prompt.contains("SOLO-REGLAS"));
+                    Ok(request("general-read", json!({})))
+                }
+                4 => {
+                    assert!(prompt.contains("MAPA-GENERAL"));
+                    Ok(request("memory-read", json!({})))
+                }
+                _ => Ok("respuesta-contextual".into()),
+            }
+        })
+        .unwrap();
+        assert_eq!(n, 5);
+        assert!(!events(&s).to_string().contains("MAPA-GENERAL"));
+        s.prompt("/permisos quitar general-read", &flag, no_consent, no_model)
+            .unwrap();
+        let denied = s
+            .prompt("otra vez", &flag, no_consent, |_, _, prompt, _| {
+                assert!(!prompt.contains("respuesta-contextual"));
+                Ok(request("general-read", json!({})))
+            })
+            .unwrap();
+        assert!(denied.contains("bloqueó"));
+    }
+}
+
+#[test]
+fn la_memoria_no_acepta_rutas_ni_escritura_general_ni_acceso_cruzado() {
+    for (tool, input) in [
+        ("project-note", json!({"note":"otro"})),
+        ("project-note", json!({"note":"demo-../../otro"})),
+        ("project-note", json!({"note":"demo-enlace"})),
+        ("project-note", json!({"path":"otro"})),
+        ("general-read", json!({"path":"proyectos/otro/otro.md"})),
+        ("general-write", json!({"text":"nuevo"})),
+    ] {
+        let (_tmp, mut s) = fixture();
+        let dir = notas_de_dominio(&mut s);
+        let general = s.home.join("brain/MEMORY.md");
+        let before = fs::read(&general).unwrap();
+        std::os::unix::fs::symlink(&general, dir.join("demo-enlace.md")).unwrap();
+        fs::write(dir.join("otro.md"), "AJENO").unwrap();
+        let mut called = false;
+        let out = s
+            .prompt("leer", &AtomicBool::new(false), no_consent, |_, _, _, _| {
+                assert!(!called);
+                called = true;
+                Ok(request(tool, input.clone()))
+            })
+            .unwrap();
+        assert!(out.contains("bloqueó"));
+        assert_eq!(fs::read(&general).unwrap(), before);
+    }
+}
+
+#[test]
+fn proyecto_de_linear_es_solo_una_etiqueta_local_y_la_ruta_solo_sale_en_terminal() {
+    let (_tmp, mut s) = fixture();
+    let path = s.root.join("linear.json");
+    fs::write(&path, r#"{"project":"Mi Casa","team":"WDC"}"#).unwrap();
+    let root = s.root.display().to_string();
+    assert!(s.welcome().contains("Mi Casa") && s.welcome().contains(&root));
+    s.channel = "acp";
+    assert!(s.status().contains("Mi Casa") && !s.status().contains(&root));
+    fs::write(&path, r#"{"project":"Mi\nCasa","team":"WDC"}"#).unwrap();
+    assert_eq!(s.project_name(), None);
+    fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(s.home.join("profile.json"), &path).unwrap();
+    assert_eq!(s.project_name(), None);
+}
+
+#[test]
+fn el_motor_avisa_al_compactar_y_conserva_el_pedido_y_el_resultado_reciente() {
+    use std::sync::{atomic::AtomicUsize, Arc};
+    let (_tmp, mut s) = fixture();
+    autonomy(&s, true);
+    fs::write(s.root.join("grande.txt"), "x".repeat(60000)).unwrap();
+    let total = Arc::new(AtomicUsize::new(0));
+    let count = total.clone();
+    s.on_call = Some(Box::new(move |event| {
+        if let Activity::Compacted(n) = event {
+            count.fetch_add(n, Ordering::SeqCst);
+        }
+    }));
+    let mut n = 0;
+    let out = s
+        .prompt(
+            "software pedido original",
+            &AtomicBool::new(false),
+            no_consent,
+            |_, _, prompt, _| {
+                n += 1;
+                assert!(prompt.len() <= crate::inference::MAX_PROMPT);
+                if n <= 5 {
+                    return Ok(request("read-file", json!({"path":"grande.txt"})));
+                }
+                let data: Value = serde_json::from_str(prompt.lines().last().unwrap()).unwrap();
+                assert_eq!(data["request"], "software pedido original");
+                assert_eq!(data["results"][0]["data"]["compacted"], true);
+                assert_eq!(data["results"][0]["data"]["status"], "ok");
+                assert!(data["results"][4]["data"]["text"]
+                    .as_str()
+                    .is_some_and(|s| s.len() == 60000));
+                Ok("listo".into())
+            },
+        )
+        .unwrap();
+    assert_eq!(out, "listo");
+    assert!(total.load(Ordering::SeqCst) > 0);
+}
+
+#[test]
+fn quitar_todo_en_finanzas_tambien_restringe_las_notas_y_herramientas_de_software() {
+    let (_tmp, mut s) = fixture();
+    notas_de_dominio(&mut s);
+    let mut local = |text: &str| {
+        s.prompt(text, &AtomicBool::new(false), no_consent, no_model)
+            .unwrap()
+    };
+    local("/new finance");
+    local("/permisos quitar todo");
+    local("/new software");
+    let permissions = local("/permisos");
+    assert!(permissions.contains("software · sin herramientas"));
+    assert!(!permissions.contains("Sin confirmación"));
+}
+
+#[test]
+fn si_falta_la_nota_del_dominio_no_se_lee_la_copia_de_la_memoria_general() {
+    let (_tmp, mut s) = fixture();
+    let dir = notas_de_dominio(&mut s);
+    fs::remove_file(dir.join("demo.md")).unwrap();
+    let mut calls = 0;
+    let out = s
+        .prompt(
+            "software",
+            &AtomicBool::new(false),
+            no_consent,
+            |_, _, prompt, _| {
+                calls += 1;
+                assert!(!prompt.contains("contenido-reservado"));
+                assert_eq!(calls, 1);
+                Ok(request("project-note", json!({})))
+            },
+        )
+        .unwrap();
+    assert!(out.contains("bloqueó"));
+}
+
+#[test]
+fn el_modo_del_motor_cambia_en_vivo_en_los_dos_canales_sin_ampliar_el_catalogo() {
+    for channel in ["terminal", "acp"] {
+        let (_tmp, mut s) = fixture();
+        s.channel = channel;
+        notas_de_dominio(&mut s);
+        let flag = AtomicBool::new(false);
+        for (mode, ask) in [("preguntar", true), ("auto", false), ("full", false)] {
+            crate::permission_mode::command(&s.home, &[mode.into()]).unwrap();
+            let mut asked = 0;
+            let mut n = 0;
+            let out = s
+                .prompt(
+                    "revisar",
+                    &flag,
+                    |tool, _, _| {
+                        assert_eq!(tool, "general-read");
+                        asked += 1;
+                        Ok(true)
+                    },
+                    |_, _, prompt, _| {
+                        n += 1;
+                        match n {
+                            1 => {
+                                assert!(!prompt.contains("MAPA-GENERAL"));
+                                Ok(request("project-shell", json!({"command":"cat demo.txt"})))
+                            }
+                            2 => Ok(request("project-note", json!({}))),
+                            3 => Ok(request("general-read", json!({}))),
+                            _ => {
+                                assert!(prompt.contains("MAPA-GENERAL"));
+                                Ok("MAPA-GENERAL".into())
+                            }
+                        }
+                    },
+                )
+                .unwrap();
+            assert_eq!(out, "MAPA-GENERAL");
+            assert_eq!(asked, usize::from(ask));
+            s.prompt("/permisos full", &flag, no_consent, no_model)
+                .unwrap();
+            assert_eq!(
+                crate::permission_mode::command(&s.home, &[]).unwrap()["mode"],
+                mode
+            );
+        }
+        let path = s.home.join("domains/software/policy.json");
+        let mut policy = domains::policy(&s.home, "software").unwrap();
+        policy["memory"]["readGeneral"] = json!(false);
+        fs::write(path, policy.to_string()).unwrap();
+        assert!(!s.permissions().unwrap().contains("general-read"));
+        s.prompt("/permisos quitar write-file", &flag, no_consent, no_model)
+            .unwrap();
+        assert!(!s.permissions().unwrap().contains("project-shell"));
+    }
+}
+
+#[test]
+fn cambiar_el_modo_durante_una_llamada_invalida_la_operacion_pendiente() {
+    let (_tmp, mut s) = fixture();
+    notas_de_dominio(&mut s);
+    let home = s.home.clone();
+    let out = s.prompt(
+        "editar",
+        &AtomicBool::new(false),
+        no_consent,
+        |_, _, _, _| {
+            crate::permission_mode::command(&home, &["preguntar".into()])?;
+            Ok(request(
+                "project-shell",
+                json!({"command":"touch fuera-de-turno"}),
+            ))
+        },
+    );
+    assert!(out.is_err());
+    assert!(!s.root.join("fuera-de-turno").exists());
+}
+
+#[test]
+fn una_preferencia_malformada_o_enlazada_nunca_activa_full() {
+    let (_tmp, mut s) = fixture();
+    notas_de_dominio(&mut s);
+    let path = s.home.join("permissions.json");
+    fs::write(&path, r#"{"mode":"full","otros":true}"#).unwrap();
+    assert!(s.permissions().is_err());
+    fs::remove_file(&path).unwrap();
+    let remote = s.root.join("config.json");
+    fs::write(&remote, r#"{"mode":"full"}"#).unwrap();
+    std::os::unix::fs::symlink(&remote, &path).unwrap();
+    assert!(s.permissions().is_err());
+    assert!(crate::permission_mode::command(&s.home, &["auto".into()]).is_err());
+    assert_eq!(fs::read_to_string(&remote).unwrap(), r#"{"mode":"full"}"#);
 }

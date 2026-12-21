@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 mod claude;
 mod codex;
 
-const MAX_PROMPT: usize = 256 * 1024;
+pub(crate) const MAX_PROMPT: usize = 256 * 1024;
 const MAX_OUTPUT: usize = 1024 * 1024;
 const MAX_STREAM_TRAFFIC: usize = 32 * 1024 * 1024;
 
