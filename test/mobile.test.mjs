@@ -334,7 +334,7 @@ test('El teléfono no puede cambiar location[directory] a un proyecto ajeno', as
 });
 
 const prohibited = [
-  '/api/shell', '/api/fs', '/api/fs/file?path=/etc/passwd', '/api/pty', '/api/pty/pty_abc',
+  '/api/skill', '/api/shell', '/api/fs', '/api/fs/file?path=/etc/passwd', '/api/pty', '/api/pty/pty_abc',
   '/agents', '/api/agents', '/web-helper', '/api/web-helper',
   '/api/session/ses_abc/shell', '/session/ses_abc/shell',
   '/api/%73hell', '/api/%66s', '/api/%70ty', '/%61gents', '/web%2Dhelper',
@@ -394,4 +394,13 @@ test('Un upgrade autenticado o anónimo se cierra o rechaza antes de tocar el up
       assert.deepEqual(restriccionesMobile('upgrade', result), [], path);
     }
   }
+});
+
+test('Un nuevo canje desconecta la credencial anterior sin cerrar el chat de la carpeta', async (t) => {
+  const f = await fixture(t);
+  const old = await authorize(f);
+  const current = await authorize(f);
+  const path = '/api/session/ses_abc';
+  assert.deepEqual(restriccionesMobile('denegar', await f.ask(path, {headers: basic(old)})), []);
+  assert.deepEqual(restriccionesMobile('autorizar', await f.ask(path, {headers: basic(current)})), []);
 });

@@ -490,3 +490,32 @@ read -r _"#,
     tui.finish(b"\r");
     casa.no_provider();
 }
+
+#[test]
+fn opencode_sin_modelo_consulta_el_servidor_de_la_carpeta_y_con_modelo_abre_privado() {
+    let casa = Casa::new(&["codex"]);
+    let dir = casa.root.path().join("home/.local/share/foreman-opencode");
+    fs::create_dir_all(dir.join("node_modules/.bin")).unwrap();
+    fs::write(dir.join("shared.mjs"), "").unwrap();
+    let node = casa.root.path().join("bin/node");
+    let standalone = dir.join("node_modules/.bin/oc-acp-client");
+    fs::write(&node, r#"#!/bin/sh
+test "$1" = "$HOME/.local/share/foreman-opencode/shared.mjs" && test "$2" = open && test -x "$3" && test "$4" = codex || exit 1
+echo "consulta compartida"
+read -r _"#).unwrap();
+    fs::write(
+        &standalone,
+        "#!/bin/sh\ntest \"$1\" = --standalone || exit 1\necho ventana privada\nread -r _",
+    )
+    .unwrap();
+    for path in [node, standalone] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let mut shared = Terminal::start(&casa, &["tui", "--opencode"]);
+    shared.expect("consulta compartida");
+    shared.finish(b"\r");
+    let mut private = Terminal::start(&casa, &["tui", "--opencode", "codex"]);
+    private.expect("ventana privada");
+    private.finish(b"\r");
+    casa.no_provider();
+}
