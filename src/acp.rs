@@ -526,6 +526,7 @@ impl Chat {
                             &queued.blocks,
                             &queued.text,
                             &turn.cancel,
+                            Some(&mcp),
                             |tool, title, detail| turn.permission(&sid, tool, title, detail),
                             |event| update(&sid, event),
                         );

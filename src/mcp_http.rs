@@ -1,5 +1,5 @@
 //! MCP HTTP de Linear. La sesión ACP conserva los destinos en memoria.
-//! Solo el usuario puede pedir el catálogo. No hay tools/call ni reenvío al modelo.
+//! El catálogo requiere consentimiento. El puente nativo solo permite abrir previews.
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
@@ -32,6 +32,30 @@ impl Servers {
         Self(servers)
     }
 
+    pub fn has_preview(&self) -> bool {
+        self.0.contains_key("linear_workbench")
+    }
+
+    pub fn preview(
+        &self,
+        url: &str,
+        cancel: &AtomicBool,
+        revalidate: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        ensure!(valid_preview_url(url), "URL inválida");
+        let server = self.0.get("linear_workbench").context("Sin Workbench")?;
+        let reply = server.request(cancel, json!({"jsonrpc":"2.0","method":"tools/call","id":2,
+            "params":{"name":"add_artifact","arguments":{"artifact":{"type":"preview","url":url}}}}), revalidate)?;
+        ensure!(
+            matches!(reply.get("isError"), None | Some(Value::Bool(false)))
+                && reply["content"].as_array().is_some_and(|items| items
+                    .iter()
+                    .all(|item| item["type"] == "text" && item["text"].is_string())),
+            "Workbench no confirmó la apertura"
+        );
+        Ok(())
+    }
+
     pub fn inspect(
         &self,
         name: &str,
@@ -57,6 +81,48 @@ impl Servers {
             Ok(n) => format!("{name} · {n} herramientas en la primera página. Ninguna ejecutada."),
             Err(_) => "No se pudo comprobar el catálogo MCP local.".into(),
         })
+    }
+}
+
+// El parser HTTP existente valida la estructura; la política solo permite HTTP local.
+pub(crate) fn valid_preview_url(url: &str) -> bool {
+    if url.is_empty()
+        || url.len() > 8192
+        || url.chars().any(|c| c.is_control())
+        || url.contains('\\')
+    {
+        return false;
+    }
+    let Ok(uri) = url.parse::<ureq::http::Uri>() else {
+        return false;
+    };
+    let Some(authority) = uri.authority() else {
+        return false;
+    };
+    if authority.as_str().contains('@') || uri.host().is_none_or(str::is_empty) {
+        return false;
+    }
+    // Un puerto explícito también debe ser válido para el transporte.
+    if authority
+        .as_str()
+        .rsplit_once(':')
+        .is_some_and(|(_, port)| !port.ends_with(']'))
+        && uri.port_u16().is_none()
+    {
+        return false;
+    }
+    match uri.scheme_str() {
+        Some("https") => true,
+        Some("http") => {
+            let host = uri.host().unwrap();
+            host.eq_ignore_ascii_case("localhost")
+                || host
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        }
+        _ => false,
     }
 }
 
@@ -105,6 +171,20 @@ impl Endpoint {
     }
 
     fn count(&self, cancel: &AtomicBool) -> Result<usize> {
+        let page = self.request(
+            cancel,
+            json!({"jsonrpc":"2.0","method":"tools/list","id":2,"params":{}}),
+            || Ok(()),
+        )?;
+        Ok(page["tools"].as_array().context("Catálogo inválido")?.len())
+    }
+
+    fn request(
+        &self,
+        cancel: &AtomicBool,
+        operation: Value,
+        revalidate: impl FnOnce() -> Result<()>,
+    ) -> Result<Value> {
         let agent = ureq::Agent::config_builder()
             .proxy(None)
             .max_redirects(0)
@@ -159,9 +239,9 @@ impl Endpoint {
         let send = |body| post(body, session.as_deref(), Some(protocol));
         let ack = send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))?;
         ensure!(ack.status().as_u16() == 202, "Inicio rechazado");
-        let list = send(json!({"jsonrpc":"2.0","method":"tools/list","id":2,"params":{}}))?;
-        let page = result(list, 2, |id| pong(id, Some(protocol)))?;
-        Ok(page["tools"].as_array().context("Catálogo inválido")?.len())
+        // La negociación pudo esperar aunque el consentimiento ya esté resuelto.
+        revalidate()?;
+        result(send(operation)?, 2, |id| pong(id, Some(protocol)))
     }
 }
 

@@ -121,7 +121,7 @@ function http(port, path, { method = 'GET', headers = {}, body, upgrade = false 
   });
 }
 
-async function fixture(t) {
+async function fixture(t, permissionSession) {
   let mobile;
   try {
     mobile = await import(moduleUrl.href);
@@ -156,7 +156,7 @@ async function fixture(t) {
   t.after(() => close(upstream));
   const upstreamPort = await listen(upstream);
   let time = 1_700_000_000_123;
-  const gateway = mobile.createMobile({ upstream: `http://127.0.0.1:${upstreamPort}`, directory, now: () => time });
+  const gateway = mobile.createMobile({ upstream: `http://127.0.0.1:${upstreamPort}`, directory, now: () => time, permissionSession });
   assert.ok(gateway.server instanceof Server, 'server debe ser un http.Server');
   assert.equal(gateway.server.listening, false, 'createMobile no debe abrir el puerto');
   assert.equal(typeof gateway.pair, 'function');
@@ -403,4 +403,18 @@ test('Un nuevo canje desconecta la credencial anterior sin cerrar el chat de la 
   const path = '/api/session/ses_abc';
   assert.deepEqual(restriccionesMobile('denegar', await f.ask(path, {headers: basic(old)})), []);
   assert.deepEqual(restriccionesMobile('autorizar', await f.ask(path, {headers: basic(current)})), []);
+});
+
+test('Una aprobación del teléfono solo responde al permiso del chat indicado', async (t) => {
+  const f = await fixture(t, id => id === 'perm_1' ? 'ses_abc' : undefined);
+  const token = await authorize(f);
+  for (const [session, id, decision] of [
+    ['ses_otro', 'perm_1', 'denegar'], ['ses_abc', 'perm_2', 'denegar'], ['ses_abc', 'perm_1', 'autorizar'],
+  ]) {
+    const result = await f.ask(`/api/session/${session}/permission/${id}/reply`, {
+      method: 'POST', headers: {...basic(token), 'content-type': 'application/json'},
+      body: JSON.stringify({decision: 'once'}),
+    });
+    assert.deepEqual(restriccionesMobile(decision, result), []);
+  }
 });

@@ -30,7 +30,7 @@ En una sesión nativa, Foreman avisa del cambio. Con tu próximo mensaje entrega
 
 ## Interfaz de terminal
 
-Para usar OpenCode en Linux x86_64 ejecuta `./install-desktop.sh --opencode` y abre **Foreman OpenCode** en Aplicaciones. Desde tu repositorio usa `fh tui --opencode codex` o `fh tui --opencode claude`. El instalador prepara OpenCode 2.6.6 y [opencode-acp-client](https://github.com/pi-is314/opencode-acp-client) 0.4.0-rc.0 en `~/.local/share/foreman-opencode`. La instalación usa una configuración propia para evitar que el panel muestre servicios del OpenCode independiente. Cada ventana usa un conector privado que termina al cerrarla. No modifica la selección de agente de Omarchy ni requiere Toad.
+Para usar OpenCode en Linux x86_64 ejecuta `./install-desktop.sh --opencode` y abre **Foreman OpenCode** en Aplicaciones. Desde tu repositorio usa `fh tui --opencode codex` o `fh tui --opencode claude`. El instalador prepara OpenCode 2.6.6 y [opencode-acp-client](https://github.com/pi-is314/opencode-acp-client) 0.4.0-rc.0 en `~/.local/share/foreman-opencode`. La instalación usa una configuración propia para evitar que el panel muestre servicios del OpenCode independiente. Las ventanas con cliente explícito usan un conector privado que termina al cerrarlas. No modifica la selección de agente de Omarchy ni requiere Toad.
 
 Desde un clon con `fh setup` completado, ejecuta `./install-desktop.sh`. Requiere `uv`, prepara [Toad](https://github.com/batrachianai/toad) 0.6.20 en `~/.local/share/foreman-toad` y registra **Foreman** en Aplicaciones. En Omarchy pulsa **Super+Espacio** y busca **Foreman**. Para fijar la carpeta, ejecuta `foreman` o `fh` en la raíz del repo. También puedes elegir `fh tui codex` o `fh tui claude`. La bienvenida muestra la carpeta, el modelo configurado y el modo de permisos. Si hay un `linear.json` con equipo y proyecto, la bienvenida y `/status` muestran el nombre declarado. El campo **Project** del compositor de Linear se elige en Workbench. Esa etiqueta local no cambia el proyecto de Linear ni autoriza una nota.
 
@@ -48,6 +48,17 @@ Toad abre `fh acp --terminal` en el mismo directorio. Puedes escribir durante la
 En el modo clásico el hilo muestra la coordinación una vez por turno, los subagentes, el tipo de operación, la duración y el resultado. La terminal recibe fragmentos de la respuesta del coordinador. Cuando el proveedor informa del modelo resuelto, Foreman actualiza el título. Los argumentos, los resultados internos y el razonamiento privado se omiten. Si el contexto supera 256 KiB, el motor retira contenidos de resultados antiguos, conserva su estado y avisa de la compactación. Conserva el último resultado completo. Al cancelar, revisa cualquier aviso de cambios ya aplicados.
 
 **Alcance del cliente.** Toad es un programa local. Su función manual `!` ejecuta órdenes con tu usuario fuera del sandbox de Foreman. Las menciones `@archivo` pueden hacer que Toad lea un archivo. El motor ignora esos adjuntos y usa solo el texto y los accesos del proyecto. Una solicitud mayor de 1 MiB en modo clásico o 16 MiB en modo nativo cierra la conexión de terminal. Evita adjuntar archivos grandes. Los límites del motor se aplican a las acciones que pide el modelo.
+
+## Usar Foreman OpenCode desde un iPhone
+
+Prepara OpenCode con `./install-desktop.sh --opencode`. Para compartir una carpeta necesitas Linux con systemd de usuario, Node con `process.execve`, `qrencode` y Tailscale activo en el PC y el teléfono.
+
+1. En una terminal del PC, entra en la carpeta del proyecto y ejecuta `fh pair`. Mantén privado el QR. Caduca en cinco minutos y sirve para un único canje.
+2. Abre **Scan code** en la app OpenCode del iPhone. El PC debe seguir encendido y accesible por Tailscale.
+3. En una terminal nueva de la misma carpeta abre `fh tui --opencode` sin indicar cliente. Selecciona el mismo chat en ambos dispositivos y comprueba la carpeta y el modelo con `/status`. Las ventanas privadas abiertas antes del emparejamiento siguen separadas.
+4. Para desconectar ambos dispositivos, ejecuta `fh pair --stop` desde esa carpeta. También finaliza los chats compartidos en memoria. Cerrar la ventana del PC deja el servicio activo. Puedes repetir `fh pair` para generar otro código. Al canjearlo se revoca el acceso del teléfono anterior.
+
+El teléfono vinculado puede leer y controlar **todos los chats de ese servidor en esa carpeta**, elegir modelos y responder solicitudes de permiso. Consulta `/permisos` antes de compartir. Las herramientas autorizadas de Foreman pueden modificar el proyecto. El acceso compartido admite mensajes de texto de hasta 64 KiB por solicitud y bloquea la terminal, los archivos y las skills directas del conector. El servicio escucha en la IP privada de Tailscale y la terminal local usa una credencial independiente en loopback.
 
 ## Registrar el agente local una vez
 
@@ -75,7 +86,9 @@ El equipo puede figurar como conectado aunque Linear haya omitido un agente. Al 
 
 Para descubrir modelos, Foreman consulta los catálogos locales sin iniciar inferencias. En una conversación ACP, `/mcp` muestra los servidores locales compatibles que Linear adjuntó a esa sesión. Con `/mcp linear` o `/mcp linear_workbench` puedes comprobar la conexión. Previa autorización por única vez, Foreman inicia MCP y cuenta las herramientas de la primera página de `tools/list`. Rechazar o cancelar la autorización evita la conexión.
 
-Solo se admiten los dos nombres reservados, por HTTP en `127.0.0.1` con autenticación Bearer, sin proxy ni redirecciones. El motor conserva los datos de conexión en memoria durante la sesión. No entrega el catálogo ni las credenciales al modelo, no ejecuta herramientas MCP y descarta los servidores externos y las órdenes de inicio que pueda adjuntar el cliente.
+Solo se admiten los dos nombres reservados, por HTTP en `127.0.0.1` con autenticación Bearer, sin proxy ni redirecciones. El motor conserva los datos de conexión en memoria durante la sesión. Descarta servidores externos y órdenes de inicio. Las credenciales y el catálogo completo quedan fuera del modelo.
+
+En una sesión nativa que recibe `linear_workbench` válido, Foreman ofrece `workbench_preview` para abrir una vista previa de una URL HTTPS o HTTP local. Muestra el destino y pide autorización en cada apertura, incluso con acceso completo al proyecto. Solo permite `add_artifact` de tipo `preview`. El modelo recibe el estado de la operación. Las demás interfaces necesitan que su cliente adjunte ese servidor para disponer de la misma función.
 
 ## Comprobar el recorrido
 
@@ -198,6 +211,8 @@ Las claves son rutas absolutas canónicas. Registra por separado los clones que 
 El coordinador solicita `project-note` con `{}` para leer `demo.md` o con `{"note":"demo-reglas"}` para leer `demo-reglas.md` en la misma carpeta. El cliente debe estar en `memory.readers` y la herramienta en `projectTools`. Si falta la nota, no se busca en el cerebro general. No hay sincronización automática de copias.
 
 Para habilitar la lectura del índice general, añade `"readGeneral": true` al objeto `memory` de cada política elegida. `general-read {}` permite al coordinador consultar exclusivamente `MEMORY.md` de la memoria general. Los delegados solo reciben la tarea enviada por el coordinador. La escritura general sigue en la capa inicial. `memory-propose` deja una propuesta en su propio dominio. Los índices y notas de proyecto omiten la cabecera delimitada por `---`, sin seguir enlaces. Se aplican los filtros y el límite de 64 KiB de los archivos de texto. El contenido autorizado puede llegar al proveedor y aparecer en la respuesta.
+
+En Software puedes autorizar skills personales por nombre. Guarda, por ejemplo, `["codigo","flujo"]` en `domains/software/personal-skills.json` de tu perfil privado. Con permiso de lectura general, `general-read {"skills":true}` lista los nombres y `general-read {"skill":"codigo"}` consulta `skills/codigo/SKILL.md` de la memoria general como texto. La lista vacía o ausente deja todas las skills personales deshabilitadas. Quitar `general-read` revoca también estas lecturas. Foreman no ejecuta los comandos incluidos en los archivos al leerlos.
 
 ## Modelos por tarea
 

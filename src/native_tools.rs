@@ -1,9 +1,19 @@
 //! Adaptador MCP del catálogo del turno. El orquestador conserva la ejecución.
 use super::*;
 
+#[cfg(test)]
 pub(super) fn respond(
     req: &Value,
     context: &InferenceContext,
+    call: impl FnOnce(&str, &str, Value) -> Result<Value>,
+) -> Option<Value> {
+    respond_with_preview(req, context, false, call)
+}
+
+pub(super) fn respond_with_preview(
+    req: &Value,
+    context: &InferenceContext,
+    preview: bool,
     call: impl FnOnce(&str, &str, Value) -> Result<Value>,
 ) -> Option<Value> {
     let error = |id: &Value, code: i32, message: &str| {
@@ -41,14 +51,14 @@ pub(super) fn respond(
         }
         "ping" => json!({}),
         "tools/list" => {
-            let tools: Vec<_> = catalog(context)
+            let tools: Vec<_> = catalog_with_preview(context, preview)
                 .into_iter()
                 .map(|(_, _, spec)| spec)
                 .collect();
             json!({"tools":tools})
         }
         "tools/call" => {
-            let Some((domain, tool, _)) = catalog(context)
+            let Some((domain, tool, _)) = catalog_with_preview(context, preview)
                 .into_iter()
                 .find(|(_, _, spec)| spec["name"] == params["name"])
             else {
@@ -59,6 +69,15 @@ pub(super) fn respond(
                 Some(v) if v.is_object() => v.clone(),
                 _ => return invalid(),
             };
+            if domain == "workbench"
+                && tool == "preview"
+                && (args.as_object().is_none_or(|args| args.len() != 1)
+                    || !args["url"]
+                        .as_str()
+                        .is_some_and(crate::mcp_http::valid_preview_url))
+            {
+                return invalid();
+            }
             let output = if tool == "guide" {
                 if args != json!({}) {
                     return invalid();
@@ -124,7 +143,7 @@ fn catalog(context: &InferenceContext) -> Vec<(&str, &str, Value)> {
         let extra = guide(context, domain).map(|_| "guide");
         let limit = context.scope["skills"][domain]["limit"].as_u64();
         for tool in enabled.iter().filter_map(Value::as_str).chain(extra) {
-            if let Some((description, schema)) = definition(tool, limit) {
+            if let Some((description, schema)) = definition(domain, tool, limit) {
                 let spec = json!({"name":format!("{domain}_{tool}"),"description":description,"inputSchema":schema});
                 tools.push((domain.as_str(), tool, spec));
             }
@@ -133,11 +152,21 @@ fn catalog(context: &InferenceContext) -> Vec<(&str, &str, Value)> {
     tools
 }
 
+fn catalog_with_preview(context: &InferenceContext, preview: bool) -> Vec<(&str, &str, Value)> {
+    let mut tools = catalog(context);
+    if preview {
+        tools.push(("workbench", "preview", json!({"name":"workbench_preview",
+            "description":"Abre una URL en el preview de esta sesión. Requiere permiso para cada apertura.",
+            "inputSchema":object(json!({"url":{"type":"string"}}), &["url"])})));
+    }
+    tools
+}
+
 fn object(properties: Value, required: &[&str]) -> Value {
     json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
 }
 
-fn definition(tool: &str, limit: Option<u64>) -> Option<(&'static str, Value)> {
+fn definition(domain: &str, tool: &str, limit: Option<u64>) -> Option<(&'static str, Value)> {
     let path = || json!({"type":"string","minLength":1,"maxLength":4096,"description":"Ruta relativa a la raíz del proyecto, hasta 4096 bytes."});
     let command = |bytes: u64| json!({"type":"string","minLength":1,"maxLength":bytes,"description":format!("Comando no vacío de hasta {bytes} bytes UTF-8.")});
     Some(match tool {
@@ -169,6 +198,15 @@ fn definition(tool: &str, limit: Option<u64>) -> Option<(&'static str, Value)> {
         "project-note" => (
             "Consulta el índice técnico del proyecto con {} o una nota citada por su identificador completo, sin ruta ni extensión.",
             object(json!({"note":{"type":"string","pattern":"^[a-zA-Z0-9_-]+$","maxLength":100}}), &[]),
+        ),
+        "general-read" if domain == "software" => (
+            "Consulta el índice general con {}. Para el contexto del proyecto usa software_project-note con {}. Lista las skills personales autorizadas con {\"skills\":true} o lee una sin ejecutarla con {\"skill\":\"codigo\"}.",
+            {
+                let mut schema = object(json!({"skills":{"type":"boolean","enum":[true]},
+                    "skill":{"type":"string","pattern":"^[a-zA-Z0-9_-]+$","maxLength":100}}), &[]);
+                schema["maxProperties"] = json!(1);
+                schema
+            },
         ),
         "general-read" => (
             "Consulta solo el índice general de Foreman, sin abrir las notas enlazadas.",
@@ -238,6 +276,7 @@ mod tests {
                 }),
                 note: None,
                 general: Some("/PRIVADO".into()),
+                personal_skills: vec!["PRIVADO".into()],
                 autonomous: false,
                 automatic: BTreeSet::new(),
             },
@@ -447,6 +486,15 @@ mod tests {
             }
         }
         assert!(!schemas.contains_key("finance_project-shell"));
+        assert_eq!(schemas["software_general-read"]["maxProperties"], 1);
+        assert_eq!(
+            schemas["software_general-read"]["properties"]["skills"]["enum"],
+            json!([true])
+        );
+        assert_eq!(
+            schemas["software_general-read"]["properties"]["skill"]["type"],
+            "string"
+        );
         assert!(!schemas.contains_key("otro_guide"));
         assert_eq!(
             schemas["software_project-shell"]["required"],

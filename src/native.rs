@@ -107,6 +107,7 @@ struct Turn<'a> {
     session: &'a mut Session,
     job: &'a Value,
     cancel: &'a AtomicBool,
+    mcp: Option<&'a crate::mcp_http::Servers>,
     permit: &'a mut Permission<'a>,
     event: &'a mut dyn FnMut(Value) -> Result<()>,
 }
@@ -169,19 +170,40 @@ impl Turn<'_> {
     fn mcp(&mut self, request: &Value, context: &InferenceContext) -> Result<Option<Value>> {
         self.current(context)?;
         let mut stop = false;
-        let response = native_tools::respond(request, context, |domain, tool, input| {
-            let decision = json!({"tool":tool,"domain":domain,"input":input});
-            match self
-                .session
-                .execute_tool(self.job, context, &decision, self.cancel, self.permit)
-            {
-                Operation::Data(mut data) => Ok(data["data"].take()),
-                Operation::Stop(status, _) => {
-                    stop = status != "blocked";
-                    bail!("Operación detenida")
+        let response = native_tools::respond_with_preview(
+            request,
+            context,
+            self.mcp.is_some_and(|mcp| mcp.has_preview()),
+            |domain, tool, input| {
+                if domain == "workbench" && tool == "preview" {
+                    let url = input["url"].as_str().context("Falta URL")?;
+                    let allowed =
+                        (self.permit)("workbench-preview", "Abrir preview en esta sesión", url)?;
+                    self.current(context)?;
+                    if !allowed {
+                        return Ok(json!({"status":"blocked"}));
+                    }
+                    self.mcp
+                        .context("Sin Workbench")?
+                        .preview(url, self.cancel, || self.current(context))?;
+                    return Ok(json!({"status":"ok"}));
                 }
-            }
-        });
+                let decision = json!({"tool":tool,"domain":domain,"input":input});
+                match self.session.execute_tool(
+                    self.job,
+                    context,
+                    &decision,
+                    self.cancel,
+                    self.permit,
+                ) {
+                    Operation::Data(mut data) => Ok(data["data"].take()),
+                    Operation::Stop(status, _) => {
+                        stop = status != "blocked";
+                        bail!("Operación detenida")
+                    }
+                }
+            },
+        );
         ensure!(!stop, "Falló una operación");
         self.current(context)?;
         Ok(response)
@@ -540,6 +562,7 @@ impl Session {
         blocks: &Value,
         text: &str,
         cancel: &AtomicBool,
+        mcp: Option<&crate::mcp_http::Servers>,
         mut permit: impl FnMut(&str, &str, &str) -> Result<bool>,
         mut event: impl FnMut(Value) -> Result<()>,
     ) -> Result<&'static str> {
@@ -588,6 +611,7 @@ impl Session {
                 session: self,
                 job: &job,
                 cancel,
+                mcp,
                 permit: &mut permit,
                 event: &mut forward,
             };

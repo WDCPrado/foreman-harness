@@ -1,4 +1,5 @@
 {
+  "pair": "Desde la carpeta del proyecto, fh pair muestra el QR para OpenCode por Tailscale. Abre el mismo proyecto con fh tui --opencode. fh pair --stop desconecta el teléfono y cierra las sesiones compartidas de esa carpeta.",
   "permisos": "fh permisos [preguntar|auto|full|politica]. Preferencia de este perfil para OpenCode, Toad, chat y Linear. /permisos muestra las acciones activas en el chat.",
   "tui": "fh tui [--opencode] [codex|claude]. Instala OpenCode con ./install-desktop.sh --opencode o Toad con ./install-desktop.sh. Cambia de cliente con el selector de la interfaz. /status muestra el cliente y /permisos los accesos",
   "chat": "Conversación en terminal con el mismo motor de ACP. fh chat [codex|claude], /help y /exit",

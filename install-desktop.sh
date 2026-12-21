@@ -47,6 +47,7 @@ if (( $# )); then
     [[ -x "$env_dir/node_modules/.bin/oc-acp-client" &&
        -x "$env_dir/node_modules/@opencode/cli-linux-x64/bin/opencode" ]] ||
     fail 'Mueve la instalación anterior de foreman-opencode antes de reinstalar.'
+  install -m 600 adapters/opencode/{mobile,shared}.mjs "$env_dir/"
 else
   command -v uv >/dev/null || fail 'Instala uv para preparar Toad.'
   if [[ -e "$bin/foreman" || -L "$bin/foreman" ]]; then

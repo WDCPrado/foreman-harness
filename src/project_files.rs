@@ -1636,6 +1636,62 @@ pub fn read_note(vault: &Path, project: Option<(&str, &str)>) -> Result<Value> {
     })
 }
 
+/// Solo nombres habilitados localmente; el contenido nunca se interpreta ni ejecuta.
+pub fn personal_skill_names(home: &Path) -> Result<Vec<String>> {
+    guarded(|| {
+        crate::domains::memory_dir(home)?;
+        let mut dir = File::open(home)?;
+        for name in ["domains", "software"] {
+            dir = skill_directory(&dir, name)?;
+        }
+        let names: Vec<String> = if stat_at(&dir, "personal-skills.json")?.is_none() {
+            Vec::new()
+        } else {
+            let (text, meta) = read_text(&dir, "personal-skills.json")?;
+            skill_metadata(&meta)?;
+            let names: Vec<String> = serde_json::from_str(&text)?;
+            ensure!(
+                names.iter().all(|name| crate::domains::valid_note_id(name)),
+                DENIED
+            );
+            names
+        };
+        Ok(names)
+    })
+}
+
+pub fn read_personal_skill(vault: &Path, names: &[String], name: &str) -> Result<Value> {
+    guarded(|| {
+        ensure!(
+            crate::domains::valid_note_id(name) && names.iter().any(|allowed| allowed == name),
+            DENIED
+        );
+        crate::domains::memory_dir(vault)?;
+        let mut dir = File::open(vault)?;
+        for part in ["skills", name] {
+            dir = skill_directory(&dir, part)?;
+        }
+        let (text, meta) = read_text(&dir, "SKILL.md")?;
+        skill_metadata(&meta)?;
+        Ok(json!({"text": text}))
+    })
+}
+
+fn skill_metadata(meta: &Metadata) -> Result<()> {
+    ensure!(
+        meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o022 == 0,
+        DENIED
+    );
+    Ok(())
+}
+
+fn skill_directory(parent: &File, name: &str) -> Result<File> {
+    let dir = open_at(parent, name, libc::O_RDONLY | libc::O_DIRECTORY)?;
+    skill_metadata(&dir.metadata()?)?;
+    no_nested_git(&dir)?;
+    Ok(dir)
+}
+
 #[cfg(test)]
 mod project_index_tests {
     use super::*;
