@@ -438,6 +438,31 @@ fn status_y_help_son_locales_y_emiten_texto_antes_de_end_turn() {
     casa.no_provider();
 }
 
+// FH-024: tabla literal del contrato, independiente del enrutador.
+#[test]
+fn models_muestra_la_tabla_del_cliente_activo_sin_inferencia() {
+    let casa = Casa::new(Some(&["codex", "claude"]));
+    let mut acp = Acp::start(&casa);
+    acp.initialize();
+    let id = acp.session(&casa)["sessionId"].clone();
+    for (client, expected, foreign) in [
+        ("codex", ["gpt-6.3-astra", "gpt-6-luna", "gpt-6.2-sol", "gpt-6.1-sol"], "haiku"),
+        ("claude", ["opus", "haiku", "sonnet", "sonnet"], "gpt-6"),
+    ] {
+        acp.ok("session/set_model", json!({"sessionId":id,"modelId":client}));
+        let text = acp.prompt(&id, "/models");
+        for label in ["coordinator", "research", "implement", "tests", "review"] {
+            assert!(text.contains(label), "Falta {label}: {text}");
+        }
+        for model in expected {
+            assert!(text.contains(model), "Falta {model}: {text}");
+        }
+        assert!(!text.contains(foreign), "Tabla de otro cliente: {text}");
+        assert!(acp.prompt(&id, "/status").contains(client));
+    }
+    casa.no_provider();
+}
+
 #[test]
 fn route_selecciona_por_keywords_y_muestra_ids_de_dominios() {
     let casa = Casa::new(Some(&["codex"]));
