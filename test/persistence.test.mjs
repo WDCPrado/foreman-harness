@@ -296,3 +296,39 @@ test('Abrir un directorio final symlink se rechaza sin escribir en su destino', 
   assert.deepEqual(await disk(target), before);
   assert.equal((await lstat(link)).isSymbolicLink(), true);
 });
+
+test('Al reiniciar en mitad del segundo turno se conserva el primero solo en su proyecto original', async t => {
+  const {historyStore} = await import('../adapters/opencode/history.mjs');
+  const {authorized, projectIdentity} = await import('../adapters/opencode/projects.mjs');
+  const {rename} = await import('node:fs/promises');
+  const root = await mkdtemp('/tmp/fh037-history-');
+  t.after(() => rm(root, {recursive:true, force:true}));
+  const directory = join(root, 'repo');
+  await mkdir(join(directory, '.git'), {recursive:true});
+  const projects = {root, directories:[directory], identities:new Map([[directory, projectIdentity(directory)]])};
+  const record = {
+    session:{id:'ses_original', location:{directory}, time:{updated:1}},
+    messages:['user','assistant','user','assistant'].map((role,id) => ({role,id})),
+    busy:true, model:{}, backendName:'foreman',
+  };
+  const restored = [];
+  const bridge = {state:{
+    all:() => [record], partsOf:() => [],
+    createSession() { const row = {}; restored.push(row); return row; },
+  }};
+  const open = () => historyStore(root, bridge, dir => authorized(projects, dir), projects.identities,
+    () => 'project', m => ({type:m.role, id:m.id}));
+  const save = open();
+  save();
+  open();
+  assert.deepEqual(restored[0].history.map(m => m.id), [0,1]);
+  await rename(directory, join(root, 'retirado'));
+  await mkdir(join(directory, '.git'), {recursive:true});
+  record.busy = false;
+  save();
+  projects.identities.set(directory, projectIdentity(directory));
+  open();
+  assert.equal(restored.length, 1);
+  const archive = JSON.parse(await readFile(join(root, 'chats.json'), 'utf8'));
+  assert.deepEqual(archive[0].messages.map(m => m.id), [0,1]);
+});

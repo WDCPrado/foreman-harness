@@ -451,3 +451,36 @@ test('Las consultas iniciales solo reciben listas vacías de shell y skills, sin
     assert.equal((await f.ask(path)).status,401);
   }
 });
+
+test('El texto con metadata de OpenCode se acepta sin enviar los metadatos ni habilitar adjuntos', async (t) => {
+  const f = await fixture(t);
+  const token = await authorize(f);
+  const send = data => f.ask('/api/session/ses_abc/prompt', {
+    method:'POST', headers:{...basic(token),'content-type':'application/json'}, body:JSON.stringify(data),
+  });
+  const result = await send({text:'hola',metadata:{origin:'mobile'}});
+  assert.deepEqual(restriccionesMobile('autorizar', result), []);
+  assert.deepEqual(JSON.parse(f.requests[0].body), {text:'hola'});
+  for (const extra of [{metadata:[]},{metadata:{},files:[{uri:'file:///etc/passwd'}]}]) {
+    assert.deepEqual(restriccionesMobile('denegar', await send({text:'hola',...extra})), []);
+  }
+});
+
+test('Canjear el QR en otro teléfono corta una consulta de historial todavía sin respuesta', async t => {
+  const { createMobile } = await import(moduleUrl.href);
+  const started = Promise.withResolvers();
+  const upstream = createServer((_req, res) => started.resolve(res));
+  const upstreamPort = await listen(upstream);
+  t.after(() => close(upstream));
+  const gateway = createMobile({upstream:'http://127.0.0.1:' + upstreamPort, directory});
+  const port = await listen(gateway.server);
+  t.after(() => close(gateway.server));
+  const pair = () => http(port, connectPath(gateway.pair()), {headers:jsonAccept});
+  const {body} = await pair();
+  const pending = http(port, '/api/session/ses_abc/message', {headers:basic(body.token)});
+  const rejected = assert.rejects(pending, {code:'ECONNRESET'});
+  const held = await started.promise;
+  assert.equal((await pair()).status, 200);
+  held.end('[]');
+  await rejected;
+});

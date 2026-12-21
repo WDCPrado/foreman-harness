@@ -1,9 +1,11 @@
 import { authorized, folders } from './projects.mjs';
 import { createServer, request } from 'node:http';
 import { resolve } from 'node:path';
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 
 const MAX_BODY = 64 * 1024;
+const digest = credential => createHash('sha256').update(credential).digest('hex');
+const fingerprint = token => digest(Buffer.from(`opencode:${token}`).toString('base64'));
 const secret = () => randomBytes(32).toString('base64url');
 const object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const keys = (value, allowed) => object(value) && Object.keys(value).every((key) => allowed.includes(key));
@@ -29,7 +31,7 @@ function route(method, path) {
     if (path === '/api/worktree') return 'read';
     if (/^\/api\/(command|config|plugin|experimental\/(migration\/v1|flag|job)|form|integration|reference|mcp(?:\/resource)?)$/.test(path)) return 'read';
     if (/^\/api\/(info|health|event|server|location|project(?:\/current)?|agent|model(?:\/default)?|provider|session(?:\/active)?|permission\/request)$/.test(path)) return 'read';
-    if (/^\/api\/session\/ses_[\w-]+(?:\/message(?:\/[\w-]+)?|\/permission(?:\/[\w-]+)?|\/form)?$/.test(path)) return 'read';
+    if (/^\/api\/session\/ses_[\w-]+(?:\/message(?:\/[\w-]+)?|\/permission(?:\/[\w-]+)?|\/(form|inbox|diff|todo|terminal))?$/.test(path)) return 'read';
   }
   if (method === 'POST') {
     if (path === '/api/rpc/opencode.goal/get') return 'goal';
@@ -122,7 +124,7 @@ function readBody(req) {
   });
 }
 
-export function createMobile({ upstream, directory, now = Date.now, desktopToken, permissionSession, projects, projectId, sessionDirectory, onStatus }) {
+export function createMobile({ upstream, directory, now = Date.now, device, desktopToken, permissionSession, projects, projectId, sessionDirectory, onStatus }) {
   if (!word(directory) || !directory.startsWith('/')) throw new Error('Se requiere una carpeta absoluta');
   let target;
   if (upstream && typeof upstream === 'object' && word(upstream.socketPath)) {
@@ -135,8 +137,9 @@ export function createMobile({ upstream, directory, now = Date.now, desktopToken
     target = { hostname: url.hostname, port: url.port || 80 };
   }
   let pairing;
-  let token = desktopToken;
-  const streams = new Set();
+  let temporary = desktopToken && fingerprint(desktopToken);
+  const current = () => device ? device.digest : temporary;
+  const pendingResponses = new Set();
 
   function answer(res, status, body) {
     res.writeHead(status, {
@@ -159,8 +162,8 @@ export function createMobile({ upstream, directory, now = Date.now, desktopToken
     let incoming;
     const outgoing = request({ ...target, path, method: req.method, headers, agent: false });
     const stop = () => { outgoing.destroy(); incoming?.destroy(); res.destroy(); };
-    if (path.startsWith('/api/event?')) streams.add(stop);
-    res.once('close', () => { streams.delete(stop); outgoing.destroy(); incoming?.destroy(); });
+    pendingResponses.add(stop);
+    res.once('close', () => { pendingResponses.delete(stop); outgoing.destroy(); incoming?.destroy(); });
     const failed = () => {
       if (res.destroyed) return;
       if (res.headersSent) res.destroy();
@@ -170,6 +173,7 @@ export function createMobile({ upstream, directory, now = Date.now, desktopToken
     outgoing.once('upgrade', (_response, socket) => { socket.destroy(); failed(); });
     outgoing.setTimeout(30_000, () => outgoing.destroy());
     outgoing.once('response', (response) => {
+      if (res.destroyed) return response.destroy();
       incoming = response;
       const sse = path.startsWith('/api/event?') && response.statusCode === 200;
       if (sse) outgoing.setTimeout(0);
@@ -210,17 +214,19 @@ export function createMobile({ upstream, directory, now = Date.now, desktopToken
         if (!json) { stage = 'link'; answer(res, 200, { message: 'Abre este enlace desde OpenCode para conectar el teléfono.' }); return; }
         if (!pairing || !equal(connect[1], pairing.code) || now() - pairing.time >= 300_000 || now() < pairing.time) throw error(403);
         pairing = undefined; // Se consume antes de cualquier operación asíncrona.
-        token = secret();
-        for (const stop of streams) stop();
-        streams.clear();
+        const token = secret();
+        if (device) device.save(server.address().port, fingerprint(token));
+        else temporary = fingerprint(token);
+        for (const stop of pendingResponses) stop();
+        pendingResponses.clear();
         answer(res, 200, { token });
         return;
       }
       stage = 'authentication';
       const credential = /^Basic ([A-Za-z\d+/]+={0,2})$/i.exec(req.headers.authorization ?? '')?.[1];
-      if (!token || !equal(credential, Buffer.from(`opencode:${token}`).toString('base64')) ||
+      const authorizedToken = current();
+      if (!authorizedToken || !credential || !equal(digest(credential), authorizedToken) ||
         req.rawHeaders.filter((_header, index) => index % 2 === 0 && req.rawHeaders[index].toLowerCase() === 'authorization').length !== 1) throw error(401);
-      const authorizedToken = token;
       const category = /^\/api\/(session|event|fs|project|model|location|skill|config|permission|experimental|auth)(?:\/|$)/.exec(path)?.[1] ?? 'other';
       stage = 'route-' + category;
       const action = route(req.method, path);
@@ -255,6 +261,7 @@ export function createMobile({ upstream, directory, now = Date.now, desktopToken
         if (action === 'create' && parsed?.location) locations.add(parsed.location.directory);
       }
       stage = 'project';
+      if (authorizedToken !== current()) throw error(401);
       if (action === 'folders') {
         if (locations.size > 1) throw error(403);
         if (!projects) {
@@ -287,7 +294,7 @@ export function createMobile({ upstream, directory, now = Date.now, desktopToken
         return answer(res, 200, {data: []});
       }
       if (action === 'goal') return answer(res, 200, {output: null});
-      if (action === 'empty') {
+      if (action === 'empty' || (action === 'read' && /^\/api\/session\/ses_[\w-]+\/(diff|todo|terminal)$/.test(path))) {
         return answer(res, 200, {location: {directory: selected}, data: path === '/api/vcs' ? {branch: {}} : []});
       }
       if (path === '/api/project/current' && projectId) {
@@ -297,6 +304,7 @@ export function createMobile({ upstream, directory, now = Date.now, desktopToken
       let body;
       if (parsed !== undefined) {
         stage = 'payload-' + action;
+        if (action === 'prompt' && object(parsed?.metadata)) delete parsed.metadata;
         if (!validBody(action, parsed, selected)) throw error(403);
         if (action === 'permission') {
           // El puente asocia permisos solo por ID. Comprobar también el chat.
@@ -306,7 +314,7 @@ export function createMobile({ upstream, directory, now = Date.now, desktopToken
         body = JSON.stringify(parsed);
       }
       stage = 'bridge';
-      if (authorizedToken !== token) throw error(401);
+      if (authorizedToken !== current()) throw error(401);
       proxy(req, res, `${path}?${params}`, body);
     } catch (failure) {
       req.resume();

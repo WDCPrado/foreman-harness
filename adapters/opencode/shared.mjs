@@ -8,8 +8,11 @@ import { homedir, networkInterfaces } from 'node:os';
 import { basename, join } from 'node:path';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
+import { openDevice } from './device.mjs';
+import { enableService, disableService } from './service.mjs';
+import { historyStore } from './history.mjs';
 import { createMobile } from './mobile.mjs';
-import { authorized, discoverProjects } from './projects.mjs';
+import { authorized, discoverProjects, projectIdentity } from './projects.mjs';
 
 const [action, fh, initial] = process.argv.slice(2);
 const directory = realpathSync('.');
@@ -19,6 +22,7 @@ const binary = join(modules, '@opencode/cli-linux-x64/bin/opencode');
 const projectsRoot = join(homedir(), 'Projects');
 const unit = path => 'fh-opencode-' + createHash('sha256').update(JSON.stringify([path, process.env.FH_HOME])).digest('hex').slice(0, 20);
 const name = unit(directory);
+const state = join(homedir(), '.local/state/foreman-opencode', name);
 const runtimeBase = process.env.XDG_RUNTIME_DIR || '/run/user/' + process.getuid();
 const runtime = join(runtimeBase, name);
 const control = join(runtime, 'control.sock');
@@ -60,10 +64,16 @@ async function serve() {
   process.env.OPENCODE_ACP_CLIENT_STATE = runtime;
   process.env.OPENCODE_ACP_CLIENT_SESSION_MAP = join(runtime, 'sessions.json');
   process.env.OPENCODE_ACP_CLIENT_TRACE = '0';
+  const device = openDevice(state);
+  const { projectMessage } = await import('./node_modules/opencode-acp-client/dist/project.js');
   const { BridgeServer, projectIdFor, sessionListQuery } = await import('./node_modules/opencode-acp-client/dist/server.js');
   const projects = directory === projectsRoot ? {root: directory, directories: discoverProjects(directory)} : undefined;
   const first = projects ? projects.directories[0] : directory;
   if (!first) throw Error('No se encontraron proyectos para compartir.');
+  const identities = new Map((projects?.directories ?? [first]).map(dir => [dir, projectIdentity(dir)]));
+  if (projects) projects.identities = identities;
+  const allowed = dir => projects ? authorized(projects, dir)
+    : dir === first && identities.get(dir) === projectIdentity(dir);
   // No usar listen() del puente: su HTTP normal permite shell, PTY y archivos.
   // El puente usa this.location en las respuestas y en los eventos de creación.
   // Aislar el valor por petición permite dos ventanas concurrentes en A y B.
@@ -79,11 +89,15 @@ async function serve() {
     // de que una consulta de otra carpeta elija el directorio de ejecución.
     bridge.ensureSession(first);
   }
+  const save = historyStore(state, bridge, allowed, identities, projectIdFor, projectMessage);
+  const checkpoint = setInterval(save, 2000);
+  checkpoint.unref();
   const upstream = {socketPath: join(runtime, 'chat.sock')};
   const chat = createServer((req, res) => {
     const url = new URL(req.url, 'http://localhost');
     const filter = url.searchParams.get('location[directory]');
     const dir = filter ?? first;
+    if ((!projects || filter) && !allowed(dir)) return res.writeHead(403).end();
     const location = {directory: dir, project: {id: projectIdFor(dir), directory: dir, canonical: dir}};
     if (projects && req.method === 'GET' && ['/api/session', '/api/project'].includes(url.pathname)) {
       // Nunca listar los borradores de arranque, alias del mapa de reanudación
@@ -123,7 +137,7 @@ async function serve() {
       return record?.directory ?? record?.session.location.directory;
     },
   };
-  const phone = createMobile({...access, onStatus(stage, status) {
+  const phone = createMobile({...access, device, onStatus(stage, status) {
     if (status >= 400 || stage === 'pair') console.error('mobile', stage, status);
   }});
   phone.server.prependListener('connection', socket => {
@@ -138,7 +152,7 @@ async function serve() {
     await listen(server, 0, '127.0.0.1');
     return {server, token};
   }
-  await listen(phone.server, 0, address());
+  await listen(phone.server, device.port, address());
   bridge.listenUrl = endpoint(phone.server);
   // Solo el propietario puede pedir otro código o reconectar la terminal local.
   const commands = createServer((req, res) => {
@@ -159,6 +173,8 @@ async function serve() {
   });
   await listen(commands, control);
   process.once('SIGTERM', async () => {
+    clearInterval(checkpoint);
+    save();
     const clients = await Promise.allSettled(desktops.values());
     const localServers = clients.filter(c => c.status === 'fulfilled').map(c => c.value.server);
     for (const server of [commands, phone.server, ...localServers, chat]) {
@@ -193,7 +209,9 @@ async function main() {
     return execute(binary, ['--server', client, directory]);
   }
   if (action === '--stop') {
-    execFileSync('systemctl', ['--user', 'stop', name + '.service']);
+    // La revocación se puede repetir aun si la unidad ya no existe.
+    try { disableService(state, name); }
+    finally { openDevice(state).revoke(); }
     return;
   }
   if (action !== 'pair' || !process.stdout.isTTY) throw Error('Usa fh pair o fh pair --stop en una terminal.');
@@ -202,10 +220,8 @@ async function main() {
   try { execFileSync('qrencode', ['--version'], {stdio: 'ignore'}); }
   catch { throw Error('Instala qrencode para mostrar el código.'); }
   if (!existsSync(control)) {
-    execFileSync('systemd-run', ['--user', '--collect', '--quiet', '--unit=' + name,
-      '--working-directory=' + directory, '--setenv=HOME', '--property=RuntimeDirectory=' + name, '--property=RuntimeDirectoryMode=0700',
-      ...(process.env.FH_HOME ? ['--setenv=FH_HOME'] : []),
-      process.execPath, import.meta.filename, 'serve', fh]);
+    openDevice(state);
+    enableService(state, name, directory, [process.execPath, import.meta.filename, 'serve', fh]);
     for (let i = 0; i < 100 && !existsSync(control); ++i) await delay(100);
   }
   const { url } = await local('/pair');

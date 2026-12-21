@@ -51,12 +51,14 @@ En el modo clásico el hilo muestra la coordinación una vez por turno, los suba
 
 ## Usar Foreman OpenCode desde un iPhone
 
-El PC ejecuta Foreman y mantiene los chats en memoria. Necesita Linux con systemd de usuario, Node con `process.execve`, `qrencode` y la instalación de `./install-desktop.sh --opencode`. Mantén el PC encendido y Tailscale conectado en ambos dispositivos.
+El PC ejecuta Foreman y guarda los chats compartidos en tu cuenta local. Necesita Linux con systemd de usuario, Node con `process.execve`, `qrencode` y la instalación de `./install-desktop.sh --opencode`. Mantén el PC encendido y Tailscale conectado en ambos dispositivos.
 
 1. En el PC ejecuta `cd ~/Projects && fh pair` para elegir entre proyectos desde el iPhone. Para compartir una sola carpeta, ejecuta `fh pair` dentro de ella.
-2. En OpenCode del iPhone elige **Scan code** y escanea el QR del PC. Es privado, caduca en cinco minutos y admite un único canje. Si vence o ya lo usaste, repite `fh pair` en la misma carpeta. El nuevo canje revoca el acceso del teléfono anterior a ese servidor.
-3. Elige un proyecto para crear un chat o abre un chat del servidor. En el PC, abre una terminal nueva en el proyecto y ejecuta `fh tui --opencode` sin indicar cliente. Elige el mismo chat y comprueba su carpeta con `/status`. Si también emparejaste esa carpeta por separado, su servidor individual tiene prioridad en el PC.
-4. Puedes cerrar la ventana y continuar en el iPhone. Para desconectar el teléfono y finalizar los chats en memoria, ejecuta `fh pair --stop` donde generaste el QR.
+2. En OpenCode del iPhone elige **Scan code** y escanea el QR del PC. Es privado, caduca en cinco minutos y admite un único canje. Solo necesitas escanearlo una vez. Si vence antes de usarlo, repite `fh pair` en la misma carpeta. El nuevo canje revoca el acceso del teléfono anterior a ese servidor.
+3. Elige un proyecto para crear un chat o abre un chat del servidor. En el PC, abre una terminal nueva en el proyecto y ejecuta `fh tui --opencode` sin indicar cliente. Elige el mismo chat en `/sessions` y comprueba su carpeta con `/status`. Si también emparejaste esa carpeta por separado, su servidor individual tiene prioridad en el PC.
+4. Puedes cerrar la ventana y continuar en el iPhone. El servicio vuelve a arrancar al iniciar sesión en Linux y conserva el puerto y la vinculación. Para revocar el acceso y desactivar el arranque automático, ejecuta `fh pair --stop` donde generaste el QR. El historial local se conserva.
+
+**Después de reiniciar.** Puedes leer los mensajes guardados en el PC. El modelo empieza una sesión nueva sin recibir automáticamente el historial anterior. Las tareas en curso y los permisos de sesión terminan con el proceso. Foreman guarda la vista del chat y un verificador de la credencial en archivos privados bajo `~/.local/state/foreman-opencode`. El QR y la contraseña del iPhone no se guardan en el PC.
 
 Al arrancar desde `~/Projects`, Foreman busca carpetas con `.git` o `package.json` y deja de descender en cuanto encuentra un proyecto. Omite enlaces simbólicos, carpetas ocultas y `node_modules`. El selector muestra solo nombres de carpetas. Los contenedores sirven para navegar. Para incluir proyectos nuevos, termina primero tus chats y reinicia el servidor. Las ventanas privadas y los chats de otros servidores se mantienen separados.
 

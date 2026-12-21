@@ -31,10 +31,16 @@ export function discoverProjects(root) {
   return projects.sort();
 }
 
+export function projectIdentity(path) {
+  const info = lstatSync(path, {bigint:true, throwIfNoEntry:false});
+  return info?.isDirectory() ? info.dev + '-' + info.ino : undefined;
+}
+
 export function authorized(projects, path) {
   if (!projects.directories.includes(path) || !path.startsWith(projects.root + sep)) return false;
   try {
-    return realpathSync(path) === path && !!marker(path);
+    return realpathSync(path) === path && !!marker(path) &&
+      (!projects.identities || projects.identities.get(path) === projectIdentity(path));
   } catch {
     return false;
   }
