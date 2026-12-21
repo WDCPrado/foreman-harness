@@ -148,6 +148,15 @@ impl App {
             "Debía rechazar {args:?}: {output:?}"
         );
         let error: Value = serde_json::from_slice(&output.stderr).expect("Rechazo JSON");
+        if args == ["eval", "--trial"] {
+            assert!(
+                !error["error"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("Usa fh eval o fh eval --weekly"),
+                "Debe validar el trial; rechazar la opción ausente no prueba el contrato"
+            );
+        }
         assert!(
             error["error"]
                 .as_str()
@@ -246,6 +255,19 @@ fn link_sin_evaluacion_rechaza_y_no_crea_enlaces() {
     app.candidate("ejemplo");
     app.deny(&["skill", "link"], json!({"name":"ejemplo"}));
     app.no_links("ejemplo");
+    app.no_provider();
+}
+
+#[test]
+fn improve_sigue_creando_propuestas_locales_sin_activar_skills() {
+    let app = App::new();
+    let draft = app.proposal();
+    let name = draft["name"].as_str().unwrap();
+    assert!(app
+        .path(&format!("data/skill-drafts/{name}.json"))
+        .is_file());
+    assert!(!app.path(&format!("data/skills/{name}/SKILL.md")).exists());
+    app.no_links(name);
     app.no_provider();
 }
 
