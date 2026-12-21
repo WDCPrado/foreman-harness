@@ -27,6 +27,7 @@ mod setup;
 mod skills;
 mod software;
 mod specialties;
+mod trials;
 mod workflows;
 
 use anyhow::{bail, ensure, Context, Result};
