@@ -1,8 +1,15 @@
-# Foreman Harness
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/foreman-dark.svg">
+    <img src="docs/brand/foreman.svg" alt="Foreman" width="320">
+  </picture>
+</h1>
 
 Foreman es un ejecutable en Rust que selecciona uno o varios dominios de trabajo para cada encargo y registra sus etapas. La entrevista, la memoria, las plantillas, los trabajos y las skills son locales. Dos asistentes que usan el mismo perfil pueden retomar un encargo por ID.
 
 Foreman está probado en Linux. [Buscamos contribuciones para Windows y macOS](#contribuir-al-soporte-de-windows-y-macos).
+
+[Guía de Linear y la terminal](docs/linear-acp.md) · [Logotipo e iconos](docs/brand/README.md) · [Licencia MIT](LICENSE)
 
 ## Qué pasa por Foreman
 
@@ -16,7 +23,7 @@ Persona
         ▼
       Foreman · motor en Rust
         ├── Clasificación → uno o varios dominios → guías a pedido
-        ├── Codex o Claude bajo Bubblewrap → respuesta o petición de herramienta
+        ├── Codex o Claude bajo Bubblewrap → coordinación y subtareas del mismo cliente
         ├── Estado y permisos → autorización o rechazo → historial local
         ├── Memoria del dominio → propuesta → aprobación
         ├── Archivos → política de software y permiso por operación
@@ -54,7 +61,7 @@ Sustituye `P-2` por un ID de la lista. Para que los recordatorios y las comproba
 
 Registra una vez [Foreman como agente ACP](docs/linear-acp.md) en la máquina conectada. Abre **Workbench → New chat → Code → Local**, elige la máquina, el repositorio y **foreman**. Puedes retomar la sesión desde el teléfono mientras el equipo esté disponible. No necesitas abrir puertos públicos.
 
-En la terminal y en ACP se comparte el mismo motor. Este ofrece un cliente de inferencia por turno, sin delegación automática. Los permisos cubren las operaciones del catálogo. El cliente directo mantiene su interfaz y sus herramientas independientes. La [guía de uso](docs/linear-acp.md) explica el aislamiento, qué datos llegan al proveedor y cómo revisar cada operación.
+La terminal y ACP comparten el mismo motor. Eliges Codex o Claude y Foreman [asigna los modelos por tarea](docs/linear-acp.md#modelos-por-tarea) dentro de ese cliente. Escribe `/models` para consultar las asignaciones. La [guía de uso](docs/linear-acp.md) explica el aislamiento, qué datos llegan al proveedor y cómo revisar cada operación.
 
 Consulta la [guía de NVIDIA OpenShell](docs/openshell.md) para instalar el aislamiento opcional, verificar el gateway local y probar una herramienta permitida y una denegada.
 

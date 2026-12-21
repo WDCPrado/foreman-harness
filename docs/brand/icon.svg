@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Foreman">
+<rect width="512" height="512" rx="112" fill="#FF5B30"/>
+<g fill="#151615" transform="translate(84 90) scale(5.5)">
+<path d="M4 62V31C4 14 14 4 31 4H63.5L56 18H32C22 18 18 22 18 32V54Z"/>
+<path d="M24 51V36C24 28 28 24 36 24H52.5L47 34Q44 40 38 43Z"/>
+</g>
+</svg>
