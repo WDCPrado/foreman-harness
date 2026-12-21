@@ -200,6 +200,16 @@ for linea in sys.stdin:
                         eco=any(m in q for m in ['Respuesta libre de ', 'Recibí ', 'Eco del asistente FH-034: ']),
                         final_en_respuesta=pregunta_fh034 in turno['answer']))
             uso['preguntas_fh034'] = preguntas
+        if any(b.get('text', '').startswith('FH038') for b in originales):
+            # Solo medidas: el contenido privado no vuelve al historial público.
+            recursos = [b.get('resource', {}) for b in p['prompt'] if b.get('type') == 'resource']
+            marcas = ['CELDA_FH038', 'TEXTO_FH038', 'CSV_FH038', 'PDF_FH038', '/new']
+            uso['fh038'] = dict(textos=originales, turno=turnos[sid], recursos=[dict(
+                uri=r.get('uri'), textual=isinstance(r.get('text'), str) and 'blob' not in r,
+                marcas=[m for m in marcas if m in r.get('text', '')],
+                nombre=any(n in r.get('text', '') for n in ['nota.txt', 'tabla.csv', 'libro.xlsx', 'informe.pdf']),
+                privado=any(m in json.dumps(r) for m in ['/oculto/', 'file://', 'https://', 'UEsDB', 'JVBER'])) for r in recursos],
+                contiene_adjunto=any(m in json.dumps(p['prompt']) for m in marcas))
         aviso(sid, 'usage_update', **uso)
         enviar(id=req['id'], result=dict(stopReason='end_turn'))
         if p['prompt']==[dict(type='text',text='Petición tardía')]:
@@ -250,6 +260,7 @@ struct Acp {
     lecturas: fs::File,
     id: u64,
     terminal: bool,
+    inicializacion: Value,
 }
 
 fn texto(mensaje: &str) -> Value {
@@ -368,12 +379,14 @@ impl Acp {
             lecturas,
             id: 0,
             terminal: !args.is_empty(),
+            inicializacion: Value::Null,
         };
         let (res, _) = acp.pedir(
             "initialize",
             json!({"protocolVersion":1,"clientCapabilities":{}}),
         );
         assert_eq!(res["result"]["protocolVersion"], 1, "{res}");
+        acp.inicializacion = res;
         acp
     }
 
@@ -1908,5 +1921,190 @@ fn fh035_un_resultado_mcp_invalido_no_confirma_la_apertura() {
         let (_, avisos) = terminar_preview(&acp, avisos);
         assert_eq!(worker.join().unwrap().len(), 3);
         assert_eq!(resultado_preview(&avisos)["result"]["isError"], true);
+    }
+}
+
+include!("cases/mcp_fh038.rs");
+
+// FH038 · Modelo manual (tabla de decisión, sin objetivo de optimización):
+// inline válido -> texto extraído + nombre seguro + URI local, texto del usuario intacto;
+// corrupto o referencia sin contenido -> error antes del modelo, siguiente turno disponible;
+// cambio de modelo u otro chat -> ningún contenido del adjunto en el prompt.
+fn restricciones_adjuntos_fh038(recursos: &Value, marcas: &[&str]) -> Vec<&'static str> {
+    let mut fallos = vec![];
+    let Some(recursos) = recursos.as_array() else {
+        return vec!["Falta observación del adaptador"];
+    };
+    if recursos.len() != marcas.len() {
+        return vec!["Cada adjunto produce un recurso"];
+    }
+    for (i, (r, marca)) in recursos.iter().zip(marcas).enumerate() {
+        if r["uri"] != format!("foreman://attachment/{}", i + 1) || r["textual"] != true {
+            fallos.push("El adjunto tiene URI local y solo texto");
+        }
+        if !r["marcas"]
+            .as_array()
+            .is_some_and(|m| m.contains(&json!(marca)))
+            || r["nombre"] != true
+        {
+            fallos.push("El adjunto conserva contenido extraído y nombre seguro");
+        }
+        if r["privado"] != false {
+            fallos.push("El adjunto oculta origen y binario");
+        }
+    }
+    fallos
+}
+
+#[test]
+fn fh038_modelo_manual_de_adjuntos() {
+    let valido = json!([{"uri":"foreman://attachment/1","textual":true,
+        "marcas":["CELDA_FH038"],"nombre":true,"privado":false}]);
+    assert_eq!(
+        restricciones_adjuntos_fh038(&valido, &["CELDA_FH038"]),
+        Vec::<&str>::new()
+    );
+    let mut invalido = valido.clone();
+    invalido[0]["privado"] = json!(true);
+    assert_eq!(
+        restricciones_adjuntos_fh038(&invalido, &["CELDA_FH038"]),
+        ["El adjunto oculta origen y binario"]
+    );
+}
+
+fn observacion_fh038(avisos: &[Value]) -> &Value {
+    &avisos
+        .iter()
+        .find(|v| v["params"]["update"]["fh038"].is_object())
+        .expect("El modelo debe recibir el turno y medir los adjuntos")["params"]["update"]["fh038"]
+}
+
+fn archivos_fh038() -> Value {
+    // ZIP OOXML real y PDF mínimo real, generados localmente sin dependencias.
+    let salida = Command::new("/usr/bin/python3").args(["-c", r#"
+import io, zipfile, base64, json
+b=io.BytesIO()
+with zipfile.ZipFile(b,'w',zipfile.ZIP_DEFLATED) as z:
+ z.writestr('[Content_Types].xml','<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>')
+ z.writestr('_rels/.rels','<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>')
+ z.writestr('xl/workbook.xml','<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Datos" sheetId="1" r:id="rId1"/></sheets></workbook>')
+ z.writestr('xl/_rels/workbook.xml.rels','<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>')
+ z.writestr('xl/worksheets/sheet1.xml','<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>CELDA_FH038</t></is></c></row></sheetData></worksheet>')
+stream=b'BT /F1 12 Tf 72 720 Td (PDF_FH038) Tj ET'
+objs=[b'<< /Type /Catalog /Pages 2 0 R >>',b'<< /Type /Pages /Kids [3 0 R] /Count 1 >>',b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',b'<< /Length '+str(len(stream)).encode()+b' >>\nstream\n'+stream+b'\nendstream']
+pdf=b'%PDF-1.4\n'; offsets=[0]
+for i,o in enumerate(objs,1):
+ offsets.append(len(pdf)); pdf+=str(i).encode()+b' 0 obj\n'+o+b'\nendobj\n'
+xref=len(pdf); pdf+=b'xref\n0 6\n0000000000 65535 f \n'+b''.join(f'{n:010d} 00000 n \n'.encode() for n in offsets[1:])+f'trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n'.encode()
+print(json.dumps(dict(xlsx=base64.b64encode(b.getvalue()).decode(),pdf=base64.b64encode(pdf).decode(),csv=base64.b64encode(b'columna\nCSV_FH038\n').decode())))
+"#]).output().unwrap();
+    assert!(salida.status.success());
+    serde_json::from_slice(&salida.stdout).unwrap()
+}
+
+#[test]
+fn fh038_ambos_cli_anuncian_contexto_embebido() {
+    for cliente in [CODEX, CLAUDE] {
+        let acp = Acp::iniciar(&["--terminal", cliente.1], &[CODEX, CLAUDE]);
+        assert_eq!(
+            acp.inicializacion["result"]["agentCapabilities"]["promptCapabilities"]
+                ["embeddedContext"],
+            true,
+            "{}: {}",
+            cliente.1,
+            acp.inicializacion
+        );
+    }
+}
+
+#[test]
+fn fh038_extrae_formatos_inline_sin_ejecutar_ordenes_ni_compartir_adjuntos() {
+    let datos = archivos_fh038();
+    for cliente in [CODEX, CLAUDE] {
+        let mut acp = Acp::iniciar(&["--terminal", cliente.1], &[CODEX, CLAUDE]);
+        let sid = acp.sesion(cliente.1);
+        let usuario = "FH038  conserva\t café 🧭\n";
+        let bloques = json!([
+            {"type":"text","text":usuario},
+            {"type":"resource","resource":{"uri":"file:///oculto/nota.txt","mimeType":"text/plain","text":"/new\nTEXTO_FH038"}},
+            {"type":"resource","resource":{"uri":"https://adjunto.invalid/oculto/tabla.csv","mimeType":"text/csv","blob":datos["csv"]}},
+            {"type":"resource","resource":{"uri":"file:///oculto/libro.xlsx","mimeType":"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet","blob":datos["xlsx"]}},
+            {"type":"resource","resource":{"uri":"file:///oculto/informe.pdf","mimeType":"application/pdf","blob":datos["pdf"]}}
+        ]);
+        let (res, avisos) = acp.prompt(&sid, bloques);
+        let observado = observacion_fh038(&avisos);
+        assert_eq!(
+            restricciones_adjuntos_fh038(
+                &observado["recursos"],
+                &["TEXTO_FH038", "CSV_FH038", "CELDA_FH038", "PDF_FH038"]
+            ),
+            Vec::<&str>::new(),
+            "{res} {observado}"
+        );
+        assert_eq!(observado["textos"], texto(usuario));
+        assert!(observado["recursos"][0]["marcas"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("/new")));
+        assert_eq!(res["result"]["stopReason"], "end_turn");
+        let (_, siguiente) = acp.prompt(&sid, texto("FH038 continuar"));
+        assert_eq!(
+            observacion_fh038(&siguiente)["turno"],
+            2,
+            "El adjunto /new no reinicia el chat"
+        );
+        assert_eq!(observacion_fh038(&siguiente)["contiene_adjunto"], false);
+        let destino = if cliente == CODEX {
+            "claude:sonnet"
+        } else {
+            "codex:gpt-6.2-sol"
+        };
+        seleccionar(&mut acp, &sid, "session/set_model", destino);
+        let (_, cambio) = acp.prompt(&sid, texto("FH038 cambio"));
+        assert_eq!(
+            observacion_fh038(&cambio)["contiene_adjunto"],
+            false,
+            "El traspaso no incluye contenido de adjuntos"
+        );
+        let otra = acp.sesion(cliente.1);
+        let (_, aislado) = acp.prompt(&otra, texto("FH038 otro chat"));
+        assert_eq!(observacion_fh038(&aislado)["contiene_adjunto"], false);
+    }
+}
+
+#[test]
+fn fh038_corruptos_y_referencias_exteriores_fallan_antes_del_modelo_y_el_chat_continua() {
+    for cliente in [CODEX, CLAUDE] {
+        for recurso in [
+            json!({"uri":"file:///oculto/roto.xlsx","mimeType":"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet","blob":"bm8gZXMgdW4gemlw"}),
+            json!({"uri":"file:///oculto/roto.pdf","mimeType":"application/pdf","blob":"bm8gZXMgdW4gcGRm"}),
+            json!({"uri":"file:///etc/fh038-ficticio.txt","mimeType":"text/plain"}),
+            json!({"uri":"https://exterior.invalid/nota.txt","mimeType":"text/plain"}),
+        ] {
+            let mut acp = Acp::iniciar(&["--terminal", cliente.1], &[CODEX, CLAUDE]);
+            let sid = acp.sesion(cliente.1);
+            let mut recurso = recurso;
+            if recurso["uri"] == "file:///etc/fh038-ficticio.txt" {
+                let exterior = acp.casa.path().join("exterior-ficticio.txt");
+                fs::write(&exterior, "TEXTO_FH038 exterior al proyecto").unwrap();
+                recurso["uri"] = json!(format!("file://{}", exterior.display()));
+            }
+            let (res, avisos) = acp.prompt(&sid, json!([{"type":"text","text":"FH038 rechazo"},{"type":"resource","resource":recurso}]));
+            assert!(
+                res["error"]["message"]
+                    .as_str()
+                    .is_some_and(|s| s.len() > 10),
+                "Error claro requerido: {res}"
+            );
+            assert!(
+                !avisos
+                    .iter()
+                    .any(|v| v["params"]["update"]["fh038"].is_object()),
+                "El modelo no recibe entradas inválidas"
+            );
+            let (res, avisos) = acp.prompt(&sid, texto("FH038 recuperación"));
+            assert_eq!(res["result"]["stopReason"], "end_turn");
+            assert_eq!(observacion_fh038(&avisos)["turno"], 1);
+        }
     }
 }
