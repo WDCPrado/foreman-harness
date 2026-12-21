@@ -70,7 +70,7 @@ En Toad, **Ctrl+O** elige cliente, **Ctrl+B** muestra u oculta la barra lateral 
 
 Registra una vez [Foreman como agente ACP](docs/linear-acp.md) en la máquina conectada. Abre **Workbench → New chat → Code → Local**, elige la máquina, el repositorio y **Foreman**. Puedes retomar la sesión desde el teléfono mientras el equipo esté disponible. No necesitas abrir puertos públicos.
 
-En [una sesión nativa](docs/linear-acp.md#sesiones-nativas), Codex o Claude recibe tu mensaje tal cual, lleva la conversación y gestiona sus subagentes. Foreman aporta las guías y comprueba los permisos de las herramientas. Escribe `/models` para consultar el modelo configurado. La [guía de uso](docs/linear-acp.md) explica el aislamiento, qué datos llegan al proveedor y cómo revisar cada operación.
+En [una sesión nativa](docs/linear-acp.md#sesiones-nativas), Codex o Claude recibe tu mensaje tal cual, lleva la conversación y gestiona sus subagentes. Foreman aporta las guías y comprueba los permisos de las herramientas. Para [cambiar de cliente](docs/linear-acp.md#cambiar-de-cliente-en-el-mismo-chat), usa el selector de Linear o `/models` en Foreman OpenCode. Foreman avisa y comparte un extracto del mismo chat con el siguiente cliente. Usa `/new` antes del cambio para empezar sin historial y `/status` para consultar el cliente y el modelo configurado. La [guía de uso](docs/linear-acp.md) explica el aislamiento, qué datos llegan al proveedor y cómo revisar cada operación.
 
 Consulta la [guía de NVIDIA OpenShell](docs/openshell.md) para instalar el aislamiento opcional, verificar el gateway local y probar una herramienta permitida y una denegada.
 

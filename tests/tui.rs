@@ -450,7 +450,7 @@ fn opencode_abre_el_mismo_agente_aislado_sin_aprobacion_automatica() {
     fs::write(
         &command,
         r#"#!/bin/sh
-test "$#" = 6 && test "$1" = --standalone && test "$2" = -- && test -x "$3" || exit 1
+test "$#" = 7 && test "$7" = --models-only && test "$1" = --standalone && test "$2" = -- && test -x "$3" || exit 1
 printf "%s %s %s\n" "$4" "$5" "$6"
 read -r _"#,
     )

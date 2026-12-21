@@ -19,6 +19,7 @@ pub(super) fn fixture() -> (TempDir, Session) {
     fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
     let session = Session {
         bridge: None,
+        handoff: None,
         root_id: project_files::repository_id(&root),
         disabled: BTreeSet::new(),
         on_call: None,
@@ -2547,7 +2548,7 @@ fn proyecto_de_linear_es_solo_una_etiqueta_local_y_la_ruta_solo_sale_en_terminal
     let path = s.root.join("linear.json");
     fs::write(&path, r#"{"project":"Mi Casa","team":"WDC"}"#).unwrap();
     let root = s.root.display().to_string();
-    assert!(s.welcome().contains("Mi Casa") && s.welcome().contains(&root));
+    assert!(s.welcome(true).contains("Mi Casa") && s.welcome(true).contains(&root));
     s.channel = "acp";
     assert!(s.status().contains("Mi Casa") && !s.status().contains(&root));
     fs::write(&path, r#"{"project":"Mi\nCasa","team":"WDC"}"#).unwrap();
@@ -2862,4 +2863,26 @@ fn revocar_o_cancelar_al_anunciar_la_busqueda_impide_enviarla() {
             );
         }
     }
+}
+
+#[test]
+fn retirar_lectura_al_origen_invalida_el_traspaso_aunque_el_destino_la_conserve() {
+    let (_temp, mut session) = fixture();
+    let path = session.home.join("domains/software/policy.json");
+    let mut policy = domains::policy(&session.home, "software").unwrap();
+    policy["memory"]["readers"] = json!(["cli", "codex", "claude"]);
+    fs::write(&path, policy.to_string()).unwrap();
+    let job = session
+        .prepare_job("software", &AtomicBool::new(false))
+        .unwrap();
+    let history = History {
+        access: session.catalog(&job, &session.disabled).unwrap(),
+        revision: job["revision"].clone(),
+        turns: vec![json!({"client":"codex","question":"texto"})],
+    };
+    session.select("claude").unwrap();
+    assert!(history.shareable(&session, &job));
+    policy["memory"]["readers"] = json!(["cli", "claude"]);
+    fs::write(&path, policy.to_string()).unwrap();
+    assert!(!history.shareable(&session, &job));
 }

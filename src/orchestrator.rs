@@ -22,7 +22,7 @@ use std::{
     time::Instant,
 };
 
-const HELP:&str="Foreman · /status muestra el cliente y el trabajo. /route <texto> anticipa los dominios sin iniciar un trabajo. /new [dominios separados por espacios] empieza otro encargo con el próximo mensaje. /work <ID> retoma un trabajo de esta carpeta. /permisos muestra las acciones autónomas. /permisos quitar <nombre|todo> restringe este chat. /permisos permitir <nombre> o /permisos inicial restaura con confirmación. /models muestra los modelos del cliente y los dominios activos. /model codex o /model claude cambia de cliente y olvida la conversación. /complete <evidencia> confirma el paso actual de un trabajo de chat y guarda la evidencia local. /help muestra esta ayuda.";
+const HELP:&str="Foreman · /status muestra el cliente y el trabajo. /route <texto> anticipa los dominios sin iniciar un trabajo. /new [dominios separados por espacios] empieza otro encargo con el próximo mensaje. /work <ID> retoma un trabajo de esta carpeta. /permisos muestra las acciones autónomas. /permisos quitar <nombre|todo> restringe este chat. /permisos permitir <nombre> o /permisos inicial restaura con confirmación. Usa el selector de tu interfaz para cambiar de cliente. En fh chat, /model <cliente> cambia de cliente y /models muestra el modelo configurado. /complete <evidencia> confirma el paso actual de un trabajo de chat y guarda la evidencia local. /help muestra esta ayuda.";
 
 const INSTRUCTION: &str = r#"Trabajas para Foreman. Responde en el idioma del usuario. Respeta la etapa y las guías seleccionadas. Solo puedes devolver un objeto JSON, sin Markdown exterior:
 {"action":"answer","text":"respuesta final"}
@@ -119,7 +119,7 @@ impl Decision {
 
 // La identidad del índice nunca se serializa en el prompt. Forma parte de
 // las comprobaciones al volver de una autorización o de una inferencia.
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct ProjectNote {
     vault: PathBuf,
     id: String,
@@ -141,7 +141,7 @@ impl ProjectNote {
         Ok(name)
     }
 }
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct Access {
     mode: crate::permission_mode::Mode,
     tools: Value,
@@ -210,6 +210,9 @@ impl History {
         if let Some(note) = changes {
             turn["changes"] = json!(note);
         }
+        self.append(turn);
+    }
+    fn append(&mut self, turn: Value) {
         self.turns.push(turn);
         while self.turns.len() > 8
             || serde_json::to_vec(&self.turns).map_or(usize::MAX, |v| v.len()) > 16 * 1024
@@ -226,6 +229,7 @@ enum Operation {
 
 pub struct Session {
     bridge: Option<native::Bridge>,
+    handoff: Option<History>,
     pub(crate) on_call: Option<Box<CallObserver>>,
     home: PathBuf,
     root: PathBuf,
@@ -287,6 +291,7 @@ impl Session {
         let model = clients(&home)?.into_iter().next().unwrap_or_default();
         Ok(Self {
             bridge: None,
+            handoff: None,
             on_call: None,
             home,
             root_id: project_files::repository_id(&root),
@@ -302,7 +307,8 @@ impl Session {
         })
     }
     pub fn options(&self) -> Result<Value> {
-        let available = clients(&self.home)?;
+        let mut available = clients(&self.home)?;
+        available.sort_by_key(|client| client != &self.model);
         let names = available
             .iter()
             .map(|v| json!({"value":v,"name":client_label(v)}))
@@ -318,19 +324,35 @@ impl Session {
     }
     fn clear(&mut self) {
         self.bridge = None;
+        self.handoff = None;
         self.previous = None;
         self.reads.clear();
     }
-    pub fn select(&mut self, id: &str) -> Result<()> {
-        ensure!(
-            clients(&self.home)?.iter().any(|s| s == id),
-            "Cliente no habilitado"
-        );
-        if id != self.model {
-            self.model = id.into();
+    pub fn select(&mut self, id: &str) -> Result<Option<String>> {
+        let recent = self.handoff.take();
+        let enabled = clients(&self.home)?.iter().any(|s| s == id);
+        let previous = self.model.clone();
+        if enabled && previous != id {
             self.clear();
+            self.model = id.into();
         }
-        Ok(())
+        // También descartar un traspaso revocado al rechazar una selección.
+        self.handoff =
+            recent.filter(|history| self.active().is_ok_and(|job| history.shareable(self, &job)));
+        ensure!(enabled, "Cliente no habilitado");
+        if previous == id {
+            return Ok(None);
+        }
+        let detail = if self.handoff.is_some() {
+            "Con tu próximo mensaje compartiré el texto reciente de este chat."
+        } else {
+            "Sin historial compartido."
+        };
+        Ok(Some(format!(
+            "{} → {}. {detail}",
+            client_label(&previous),
+            client_label(id)
+        )))
     }
     fn scope<'a>(&'a self, cancel: &'a AtomicBool) -> flow::ChatScope<'a> {
         flow::ChatScope {
@@ -348,17 +370,29 @@ impl Session {
         job["channel"] = json!(self.channel);
         Ok(job)
     }
-    pub(crate) fn welcome(&self) -> String {
-        let domains = self
-            .route("", self.selected.as_ref())
-            .unwrap_or_else(|_| json!([]));
-        let model =
-            crate::model_route::assignments(&self.home, &self.model, &domains).unwrap_or_default();
-        let mut header = format!(
-            "{} · {}",
-            client_label(&self.model),
-            model["coordinator"].as_str().unwrap_or("sin modelo")
-        );
+    fn configured_model(&self) -> Result<String> {
+        let domains = if self.work.is_some() {
+            self.active()?["domains"].clone()
+        } else {
+            self.route("", self.selected.as_ref())?
+        };
+        let models = crate::model_route::assignments(&self.home, &self.model, &domains)?;
+        Ok(models["coordinator"]
+            .as_str()
+            .context("Falta modelo")?
+            .into())
+    }
+
+    pub(crate) fn welcome(&self, show_client: bool) -> String {
+        // Algunas interfaces comunican la selección después de session/new.
+        let mut header = if show_client {
+            let model = self
+                .configured_model()
+                .unwrap_or_else(|_| "sin modelo".into());
+            format!("{} · {model}", client_label(&self.model))
+        } else {
+            "Foreman".into()
+        };
         if let Ok(mode) = crate::permission_mode::Mode::load(&self.home) {
             header.push_str(&format!(" · {}", mode.label()));
         }
@@ -366,7 +400,7 @@ impl Session {
             header.push_str(&format!(" · {project}"));
         }
         format!(
-            "{header}\n\nCarpeta `{}`\n\n/model · /status · /permisos · /help",
+            "{header}\n\nCarpeta `{}`\n\n/status · /permisos · /help",
             self.folder()
         )
     }
@@ -382,6 +416,9 @@ impl Session {
         let mut status = self.job_status();
         if self.native_enabled() {
             status.push_str(" · sesión nativa ACP");
+            if let Ok(model) = self.configured_model() {
+                status.push_str(&format!(" · modelo configurado {model}"));
+            }
         }
         if self.channel == "terminal" {
             status.push_str(&format!("\nCarpeta `{}`", self.folder()));
@@ -444,24 +481,28 @@ impl Session {
             "/help" => return Ok(HELP.to_owned()),
             "/status" => (),
             "/permisos" if arg.is_empty() => return self.permissions(),
-            "/models" => {
-                let domains = if self.work.is_some() {
-                    self.active()?["domains"].clone()
-                } else {
-                    self.selected.clone().unwrap_or_else(|| json!([]))
-                };
+            "/model" if !arg.is_empty() => {
+                if let Some(notice) = self.select(arg)? {
+                    if self.native_enabled() {
+                        return Ok(notice);
+                    }
+                }
+            }
+            "/model" | "/models" => {
                 if self.native_enabled() {
-                    let models =
-                        crate::model_route::assignments(&self.home, &self.model, &domains)?;
-                    let model = models["coordinator"].as_str().context("Falta modelo")?;
+                    let model = self.configured_model()?;
                     return Ok(format!(
                         "{} · {model} · sesión nativa ACP\nEl cliente administra sus subagentes.",
                         client_label(&self.model)
                     ));
                 }
+                let domains = if self.work.is_some() {
+                    self.active()?["domains"].clone()
+                } else {
+                    self.selected.clone().unwrap_or_else(|| json!([]))
+                };
                 return crate::model_route::scoped_table(&self.home, &self.model, &domains);
             }
-            "/model" => self.select(arg)?,
             "/route" => {
                 return Ok(format!(
                     "Dominios sugeridos {}",
@@ -610,6 +651,15 @@ impl Session {
     }
 
     fn catalog(&self, job: &Value, disabled: &BTreeSet<String>) -> Result<Access> {
+        self.catalog_for(job, disabled, &self.model)
+    }
+
+    fn catalog_for(
+        &self,
+        job: &Value,
+        disabled: &BTreeSet<String>,
+        client: &str,
+    ) -> Result<Access> {
         let mode = crate::permission_mode::Mode::load(&self.home)?;
         let mut automatic = BTreeSet::new();
         let mut autonomous = false;
@@ -631,7 +681,7 @@ impl Session {
             if has(&policy["tools"], "count-bytes") {
                 tools.push("count-bytes");
             }
-            if has(&policy["memory"]["readers"], &self.model) {
+            if has(&policy["memory"]["readers"], client) {
                 tools.push("memory-read");
                 if policy["memory"]["readGeneral"] == true && !disabled.contains("general-read") {
                     general = Some(private::vault(
@@ -641,11 +691,11 @@ impl Session {
                     tools.push("general-read");
                 }
             }
-            if has(&policy["memory"]["proposers"], &self.model) {
+            if has(&policy["memory"]["proposers"], client) {
                 tools.push("memory-propose");
             }
             if id == "software" {
-                if let Some(id) = project_files::project_index(&self.root, &policy, &self.model) {
+                if let Some(id) = project_files::project_index(&self.root, &policy, client) {
                     let vault = domains::memory_folder(&self.home, "software")?.join("brain");
                     note = Some(ProjectNote { vault, id });
                     tools.push("project-note");
@@ -1431,7 +1481,7 @@ pub fn tui(args: &[String]) -> Result<()> {
         let err = command
             .args(["--standalone", "--"])
             .arg(std::env::current_exe()?)
-            .args(["acp", "--terminal", &session.model])
+            .args(["acp", "--terminal", &session.model, "--models-only"])
             .exec();
         return Err(err)
             .context("Ejecuta ./install-desktop.sh --opencode para usar fh tui --opencode");

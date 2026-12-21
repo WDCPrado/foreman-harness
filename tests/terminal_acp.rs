@@ -489,3 +489,36 @@ fn a_no_responde_mientras_b_esta_activo_y_cancelar_b_resuelve_todo() {
     assert_eq!(acp.response(20).0["result"]["stopReason"], "cancelled");
     assert_eq!(acp.response(21).0["result"]["stopReason"], "cancelled");
 }
+
+#[test]
+fn el_selector_de_modelos_refleja_el_cliente_sin_ofrecer_otro_selector_de_agente() {
+    let mut acp = Acp::start(&["--terminal", "claude", "--models-only"]);
+    acp.send(json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":acp.home.path(),"mcpServers":[]}}));
+    let (value, _) = acp.response(2);
+    let options = &value["result"];
+    assert!(options.get("modes").is_none());
+    assert_eq!(options["configOptions"][0]["currentValue"], "claude");
+    assert_eq!(options["configOptions"][0]["options"][0]["value"], "claude");
+    acp.send(
+        json!({"jsonrpc":"2.0","id":3,"method":"session/set_config_option",
+        "params":{"sessionId":options["sessionId"],"configId":"model","value":"codex"}}),
+    );
+    let (changed, notices) = acp.response(3);
+    assert_eq!(
+        changed["result"]["configOptions"][0]["currentValue"],
+        "codex"
+    );
+    assert!(!notices
+        .iter()
+        .any(|n| n["params"]["update"]["sessionUpdate"] == "current_mode_update"));
+    acp.send(json!({"jsonrpc":"2.0","id":4,"method":"session/set_mode",
+        "params":{"sessionId":options["sessionId"],"modeId":"claude"}}));
+    let (rejected, notices) = acp.response(4);
+    assert!(rejected.get("error").is_some() && notices.is_empty());
+    acp.prompt(5, options["sessionId"].as_str().unwrap(), "/status");
+    let (_, notices) = acp.response(5);
+    assert!(notices[0]["params"]["update"]["content"]["text"]
+        .as_str()
+        .unwrap()
+        .contains("codex"));
+}

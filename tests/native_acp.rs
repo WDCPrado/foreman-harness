@@ -114,6 +114,8 @@ for linea in sys.stdin:
             continue
         aviso('ajena', 'agent_message_chunk', content=dict(type='text', text='ajeno'))
         aviso(sid, 'agent_thought_chunk', content=dict(type='text', text='interno'))
+        if p["prompt"][0].get("text") == "HISTORIA_CODEX_A con anotación":
+            aviso(sid,"agent_message_chunk",content=dict(type="text",text="privado",annotations=dict(audience=["assistant"])))
         aviso(sid, 'tool_call', toolCallId='t17', kind='read', title='Lectura', status='in_progress',rawInput=dict(note='privado'),_meta=dict(secret='privado'))
         aviso(sid, 'tool_call_update', toolCallId='t17', status='completed',rawOutput='privado',content=[dict(type='content',content=dict(type='text',text='privado'))])
         # Un recurso recibido nunca se convierte en respuesta pública ni en eco.
@@ -837,4 +839,65 @@ fn new_descarta_el_traspaso_pendiente_y_el_historial_para_cambios_futuros() {
             }
         }
     }
+}
+
+#[test]
+fn una_revocacion_antes_del_envio_descarta_el_historial_aunque_se_reactive_el_cliente() {
+    for quitar in ["codex", "claude"] {
+        let (mut acp, sid, _) = preparar_cambio(false, "codex");
+        seleccionar(&mut acp, &sid, "session/set_config_option", "claude");
+        let path = acp.casa.path().join("data/profile.json");
+        let original = fs::read_to_string(&path).unwrap();
+        let mut profile: Value = serde_json::from_str(&original).unwrap();
+        profile["clients"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|c| c != quitar);
+        archivo(&path, &profile.to_string(), 0o600);
+        let (res, updates) = acp.prompt(&sid, texto("FH-032 · tras revocar"));
+        if quitar == "claude" {
+            assert!(res.get("error").is_some(), "{res}");
+        } else {
+            assert_eq!(res["result"]["stopReason"], "end_turn");
+            assert!(updates
+                .iter()
+                .any(|n| n["params"]["update"]["recepcion"] == json!([])));
+        }
+        archivo(&path, &original, 0o600);
+        prompt_observado(
+            &mut acp,
+            &sid,
+            "claude",
+            if quitar == "claude" { 1 } else { 2 },
+            None,
+        );
+    }
+}
+
+#[test]
+fn los_fragmentos_reservados_al_asistente_no_viajan_en_el_traspaso() {
+    let mut acp = Acp::iniciar(&[], &[CODEX, CLAUDE]);
+    let sid = acp.sesion("codex");
+    let (res, _) = acp.prompt(&sid, texto("HISTORIA_CODEX_A con anotación"));
+    assert_eq!(res["result"]["stopReason"], "end_turn");
+    seleccionar(&mut acp, &sid, "session/set_model", "claude");
+    prompt_observado(&mut acp, &sid, "claude", 1, Some("codex"));
+}
+
+#[test]
+fn rechazar_una_seleccion_revocada_tambien_borra_el_traspaso_pendiente() {
+    let (mut acp, sid, _) = preparar_cambio(false, "codex");
+    seleccionar(&mut acp, &sid, "session/set_model", "claude");
+    let path = acp.casa.path().join("data/profile.json");
+    let original = fs::read_to_string(&path).unwrap();
+    let mut profile: Value = serde_json::from_str(&original).unwrap();
+    profile["clients"] = json!(["claude"]);
+    archivo(&path, &profile.to_string(), 0o600);
+    let (res, _) = acp.pedir(
+        "session/set_model",
+        json!({"sessionId":sid,"modelId":"codex"}),
+    );
+    assert!(res.get("error").is_some());
+    archivo(&path, &original, 0o600);
+    prompt_observado(&mut acp, &sid, "claude", 1, None);
 }

@@ -307,6 +307,7 @@ impl ChatState {
 }
 
 struct Chat {
+    models_only: bool,
     native: bool,
     mcp: Arc<crate::mcp_http::Servers>,
     state: Arc<Mutex<ChatState>>,
@@ -329,18 +330,22 @@ fn modes(options: &mut Value) {
     });
 }
 
-fn mode_changed(sid: &str, options: &Value) -> Result<()> {
+fn selection_changed(sid: &str, options: &Value, models_only: bool) -> Result<()> {
+    if !models_only {
+        update(
+            sid,
+            json!({"sessionUpdate":"current_mode_update","currentModeId":options["models"]["currentModelId"]}),
+        )?;
+    }
     update(
         sid,
-        json!({"sessionUpdate":"current_mode_update","currentModeId":options["models"]["currentModelId"]}),
+        json!({"sessionUpdate":"config_option_update","configOptions":options["configOptions"]}),
     )
 }
 
 fn commands() -> Value {
     let commands = [
         ("status", "Estado de la sesión"),
-        ("model", "Elegir cliente de Foreman"),
-        ("models", "Ver modelos y delegados"),
         ("new", "Iniciar otro trabajo"),
         ("work", "Elegir trabajo"),
         ("route", "Ver dominios del mensaje"),
@@ -403,15 +408,21 @@ impl Chat {
             let session = state.idle.as_mut().context("Turno en curso")?;
             let value = match method {
                 "session/set_model" => &params["modelId"],
-                "session/set_mode" => &params["modeId"],
+                "session/set_mode" => {
+                    ensure!(!self.models_only, "Esta sesión usa el selector de modelos");
+                    &params["modeId"]
+                }
                 _ => {
                     ensure!(params["configId"] == "model", "Configuración desconocida");
                     &params["value"]
                 }
             };
-            session.select(value.as_str().context("Modelo ausente")?)?;
+            let change = session.select(value.as_str().context("Cliente ausente")?)?;
             let options = session.options()?;
-            mode_changed(&sid, &options)?;
+            if let Some(notice) = change {
+                selection_changed(&sid, &options, self.models_only)?;
+                message(&sid, &format!("\n\n{notice}\n\n"))?;
+            }
             return reply(
                 id,
                 if method == "session/set_mode" {
@@ -489,6 +500,7 @@ impl Chat {
         self.sender = Some(tx);
         let shared = self.state.clone();
         let terminal = self.terminal;
+        let models_only = self.models_only;
         let mcp = self.mcp.clone();
         self.thread = Some(thread::spawn(move || {
             for (mut session, mut turn, mut queued) in rx {
@@ -573,7 +585,7 @@ impl Chat {
                         if before.as_ref().map(|o| &o["models"]["currentModelId"])
                             != Some(&options["models"]["currentModelId"])
                         {
-                            let _ = mode_changed(&sid, &options);
+                            let _ = selection_changed(&sid, &options, models_only);
                         }
                     }
                     let mut state = shared.lock().unwrap();
@@ -645,6 +657,7 @@ pub(crate) fn turn_response(
 
 #[derive(Default)]
 struct Server {
+    models_only: bool,
     native: bool,
     initialized: bool,
     terminal: bool,
@@ -706,9 +719,11 @@ impl Server {
                     }
                 }
                 let mut options = session.options()?;
-                modes(&mut options);
+                if !self.models_only {
+                    modes(&mut options);
+                }
                 let welcome = if self.terminal {
-                    Some(session.welcome())
+                    Some(session.welcome(!self.models_only))
                 } else {
                     None
                 };
@@ -717,6 +732,7 @@ impl Server {
                 self.chats.insert(
                     sid.clone(),
                     Chat {
+                        models_only: self.models_only,
                         native: session.native_enabled(),
                         mcp: Arc::new(crate::mcp_http::Servers::from_acp(&params["mcpServers"])),
                         state: Arc::new(Mutex::new(ChatState {
@@ -761,6 +777,10 @@ impl Server {
 }
 
 pub fn serve(args: &[String]) -> Result<()> {
+    // Un selector por cliente. Las interfaces que solo admiten modos (Toad)
+    // siguen recibiendo la lista compatible.
+    let models_only = args.last().is_some_and(|arg| arg == "--models-only");
+    let args = &args[..args.len() - usize::from(models_only)];
     ensure!(
         args.is_empty()
             || (args[0] == "--terminal"
@@ -768,9 +788,10 @@ pub fn serve(args: &[String]) -> Result<()> {
                 && args
                     .get(1)
                     .is_none_or(|s| matches!(s.as_str(), "codex" | "claude"))),
-        "Uso: fh acp [--terminal [codex|claude]]"
+        "Uso: fh acp [--terminal [codex|claude]] [--models-only]"
     );
     let mut server = Server {
+        models_only,
         native: crate::private::storage(false)
             .is_ok_and(|home| crate::orchestrator::native::enabled(&home)),
         terminal: !args.is_empty(),
@@ -1047,6 +1068,7 @@ mod tests {
     #[test]
     fn respuestas_diferidas_cuentan_contra_el_limite_de_admision() {
         let mut chat = Chat {
+            models_only: false,
             native: false,
             mcp: Arc::new(crate::mcp_http::Servers::from_acp(&json!([]))),
             terminal: true,
