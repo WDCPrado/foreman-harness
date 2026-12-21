@@ -282,3 +282,18 @@ for (const [method, path] of [['GET', '/api/fs/read'], ['POST', '/api/shell']]) 
     assert.deepEqual(restriccionesAcceso({ permitir: false }, salida), []);
   });
 }
+
+test('El selector navega por los contenedores sin leer archivos ni entregar el disco al conector', async (t) => {
+  const f = await mobile(t);
+  await writeFile(join(f.root,'privado.txt'), 'No publicar');
+  const listar = (path) => f.ask('/api/fs/list?' + new URLSearchParams({path}));
+  for (const [path, hijos] of [[f.root, ['equipo']], [join(f.root, 'equipo'), ['dos', 'uno']], [f.otro, []]]) {
+    const res = await listar(path);
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.body.data, hijos.map(name => ({path:name, type:'directory'})));
+    assert.equal(res.requests.length, 0);
+  }
+  for (const path of [f.fuera, f.temporal, join(f.root, 'privado.txt'), '../fuera']) {
+    assert.deepEqual(restriccionesAcceso({permitir:false}, await listar(path)), []);
+  }
+});
