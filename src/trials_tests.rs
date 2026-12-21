@@ -301,8 +301,14 @@ fn una_regresion_en_otro_modelo_impide_activar_un_cliente_que_mejora() {
 fn falta_de_un_cli_o_de_targets_no_permite_concluir() {
     for ts in [
         vec![],
-        vec![("codex".into(), "c1".into())],
-        vec![("claude".into(), "a1".into())],
+        vec![
+            ("codex".into(), "c1".into()),
+            ("claude".into(), String::new()),
+        ],
+        vec![
+            ("claude".into(), "a1".into()),
+            ("codex".into(), String::new()),
+        ],
     ] {
         assert_observe(&compare(&ts, &cases(), ADDITION, &mut |_, _, _| {
             Ok(answers(2))
@@ -313,8 +319,14 @@ fn falta_de_un_cli_o_de_targets_no_permite_concluir() {
 #[test]
 fn sin_casos_o_sin_evidencia_normal_y_rara_se_observa() {
     for cs in [vec![], vec![cases()[0].clone()], vec![cases()[1].clone()]] {
+        let response = serde_json::to_string(
+            &cs.iter()
+                .map(|case| case["expect"].clone())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
         assert_observe(&compare(&targets(), &cs, ADDITION, &mut |_, _, _| {
-            Ok("[]".into())
+            Ok(response.clone())
         }));
     }
 }
@@ -368,10 +380,17 @@ fn un_error_parcial_nunca_se_convierte_en_keep_retire_o_revise() {
 
 #[test]
 fn reporte_no_revela_prompts_ayuda_respuestas_ni_texto_invalido() {
-    for response in [answers(2), "SALIDA_PRIVADA_FH040".into()] {
+    for (response, decision) in [
+        (answers(2), "retire"),
+        ("SALIDA_PRIVADA_FH040".into(), "observe"),
+    ] {
         let report = compare(&targets(), &cases(), ADDITION, &mut |_, _, _| {
             Ok(response.clone())
         });
+        assert_eq!(
+            restricciones(decision, &json!([]), &report),
+            Vec::<&str>::new()
+        );
         let serialized = report.to_string();
         for secret in [
             ADDITION,
@@ -387,4 +406,15 @@ fn reporte_no_revela_prompts_ayuda_respuestas_ni_texto_invalido() {
             );
         }
     }
+}
+
+#[test]
+fn un_perfil_de_un_solo_cliente_se_evalua_en_ese_cliente() {
+    let report = compare(
+        &[("codex".into(), "c1".into())],
+        &cases(),
+        ADDITION,
+        &mut |_, _, p| Ok(answers(if p.contains(ADDITION) { 2 } else { 1 })),
+    );
+    assert_eq!(report["active"], json!(["codex"]));
 }
