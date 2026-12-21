@@ -22,6 +22,14 @@ Elige la entrada por encargo. Para conversar con el motor en la terminal ejecuta
 
 Si seleccionas directamente Codex o Claude en Linear, el agente puede invocar el CLI de Foreman, pero conserva sus propias herramientas. `fh linear` sin `agent` sigue preparando datos de tarjetas. El agente ACP carece de permisos para publicar tarjetas o enviar cambios a GitHub.
 
+### Si solo aparecen Codex y Claude
+
+El equipo puede figurar como conectado aunque Linear haya omitido un agente. Al iniciar ACP, Linear comprueba que el agente declare soporte para MCP por HTTP (`agentCapabilities.mcpCapabilities.http`). Asegúrate de que el ejecutable registrado sea la versión actual de Foreman y de que el perfil tenga al menos un cliente habilitado. Vuelve a abrir el selector en una sesión nueva tras actualizar el catálogo del trabajador.
+
+Para descubrir modelos, Foreman lee solo los clientes del perfil. En una conversación ACP, `/mcp` muestra los servidores locales compatibles que Linear adjuntó a esa sesión. Con `/mcp linear` o `/mcp linear_workbench` puedes comprobar la conexión. Previa autorización por única vez, Foreman inicia MCP y cuenta las herramientas de la primera página de `tools/list`. Rechazar o cancelar la autorización evita la conexión.
+
+Solo se admiten los dos nombres reservados, por HTTP en `127.0.0.1` con autenticación Bearer, sin proxy ni redirecciones. El motor conserva los datos de conexión en memoria durante la sesión. No entrega el catálogo ni las credenciales al modelo, no ejecuta herramientas MCP y descarta los servidores externos y las órdenes de inicio que pueda adjuntar el cliente.
+
 ## Comprobar el recorrido
 
 Escribe cada línea en un mensaje aparte. Las dos primeras consultas se resuelven en la máquina sin iniciar inferencia.

@@ -1,12 +1,14 @@
 //! Contrato FH-021. Solo procesos CLI y datos temporales; ningún proveedor real.
 //! Tabla de decisión: clientes habilitados -> catálogo exacto; modelo ajeno ->
 //! error; sesión ajena -> error; comando local -> chunks antes de end_turn;
-//! entrada del host -> nunca comandos, MCP ni lectura de recursos.
+//! entrada del host -> nunca comandos ni lectura de recursos. El catálogo MCP
+//! local requiere solicitud explícita y consentimiento en la sesión de origen.
 use serde_json::{json, Value};
 use std::{
     collections::BTreeSet,
     fs,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpListener,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
@@ -328,6 +330,20 @@ fn initialize_responde_sin_cerrar_stdin_y_acepta_otra_peticion() {
 }
 
 #[test]
+fn linear_requiere_mcp_http_antes_de_descubrir_los_modelos_de_foreman() {
+    let clients = ["codex", "claude"];
+    let casa = Casa::new(Some(&clients));
+    let mut acp = Acp::start(&casa);
+    let result = acp.ok(
+        "initialize",
+        json!({"protocolVersion":1,"clientCapabilities":{}}),
+    );
+    assert_eq!(result["agentCapabilities"]["mcpCapabilities"]["http"], true);
+    assert!(restricciones_modelos(&clients, &acp.session(&casa)).is_empty());
+    casa.no_provider();
+}
+
+#[test]
 fn cada_perfil_expone_solo_sus_clientes_habilitados() {
     for clients in [
         vec!["codex"],
@@ -626,5 +642,188 @@ fn la_terminal_usa_el_mismo_perfil_y_no_lanza_proveedores_para_comandos_locales(
     assert!(text.contains("codex") && text.contains("claude") && text.contains("software"));
     let bad = casa.command().args(["chat", "otro"]).output().unwrap();
     assert!(!bad.status.success());
+    casa.no_provider();
+}
+
+fn servidor(listener: &TcpListener) -> Value {
+    json!({"type":"http","name":"linear_workbench",
+        "url":format!("http://{}/mcp/prueba",listener.local_addr().unwrap()),
+        "headers":[{"name":"Authorization","value":"Bearer credencial-fixture"}]})
+}
+
+fn consulta_mcp(acp: &mut Acp, session: &Value, option: &str) -> String {
+    let deadline = Instant::now() + LIMIT;
+    acp.id += 1;
+    acp.send(
+        json!({"jsonrpc":"2.0","id":acp.id,"method":"session/prompt",
+        "params":{"sessionId":session,"prompt":[{"type":"text","text":"/mcp linear_workbench"}]}}),
+    );
+    let ask = acp.next(deadline);
+    assert_eq!(ask["method"], "session/request_permission");
+    assert_eq!(ask["params"]["sessionId"], *session);
+    assert!(!ask.to_string().contains("credencial-fixture"));
+    acp.send(json!({"jsonrpc":"2.0","id":ask["id"],
+        "result":{"outcome":{"outcome":"selected","optionId":option}}}));
+    let update = acp.next(deadline);
+    assert_eq!(update["method"], "session/update");
+    let reply = acp.next(deadline);
+    assert_eq!(reply["id"], acp.id);
+    assert_eq!(reply["result"]["stopReason"], "end_turn");
+    update["params"]["update"]["content"]["text"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn recibir(listener: &TcpListener, method: &str, response: &str) {
+    let (mut stream, _) = listener.accept().unwrap();
+    stream.set_read_timeout(Some(LIMIT)).unwrap();
+    let mut reader = BufReader::new(&stream);
+    let mut headers = String::new();
+    loop {
+        let mut line = String::new();
+        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+        if line == "\r\n" {
+            break;
+        }
+        headers.push_str(&line.to_ascii_lowercase());
+    }
+    assert!(headers.starts_with("post /mcp/prueba http/1.1\r\n"));
+    assert!(headers.contains("authorization: bearer credencial-fixture\r\n"));
+    if method != "initialize" {
+        assert!(headers.contains("mcp-session-id: id-fixture\r\n"));
+        assert!(headers.contains("mcp-protocol-version: 2025-06-18\r\n"));
+    }
+    let len = headers
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length: "))
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    let mut body = vec![0; len];
+    reader.read_exact(&mut body).unwrap();
+    let request: Value = serde_json::from_slice(&body).unwrap();
+    if method == "respuesta-ping" {
+        assert_eq!(request, json!({"jsonrpc":"2.0","id":2,"result":{}}));
+    } else {
+        assert_eq!(request["method"], method);
+    }
+    stream.write_all(response.as_bytes()).unwrap();
+}
+
+#[test]
+fn solo_el_usuario_puede_consultar_el_catalogo_local_y_el_permiso_no_se_reutiliza() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let casa = Casa::new(Some(&["claude"]));
+    let mut acp = Acp::start(&casa);
+    acp.initialize();
+    let new = acp.ok(
+        "session/new",
+        json!({"cwd":casa.cwd,"mcpServers":[servidor(&listener)]}),
+    );
+    assert!(!new.to_string().contains("credencial-fixture"));
+    let id = &new["sessionId"];
+    let other = acp.session(&casa);
+    assert!(acp
+        .prompt(&other["sessionId"], "/mcp linear_workbench")
+        .contains("no disponible"));
+    assert!(acp.prompt(id, "/mcp").contains("linear_workbench"));
+    assert!(consulta_mcp(&mut acp, id, "reject").contains("rechazada"));
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    listener.set_nonblocking(false).unwrap();
+    let server = thread::spawn(move || {
+        let info = json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}}}}).to_string();
+        recibir(&listener,"initialize",&format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: id-fixture\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{info}",info.len()));
+        recibir(
+            &listener,
+            "notifications/initialized",
+            "HTTP/1.1 202 Accepted\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+        );
+        let list = json!({"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"privado"},{"name":"reservado"}]}});
+        let ping = json!({"jsonrpc":"2.0","id":2,"method":"ping"});
+        recibir(&listener,"tools/list",&format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nConnection: close\r\n\r\nid: inicio\ndata:\n\ndata: {ping}\n\nevent: message\ndata: {list}\n\n"));
+        recibir(
+            &listener,
+            "respuesta-ping",
+            "HTTP/1.1 202 Accepted\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+        );
+        listener
+    });
+    assert_eq!(
+        consulta_mcp(&mut acp, id, "allow-once"),
+        "linear_workbench · 2 herramientas en la primera página. Ninguna ejecutada."
+    );
+    let listener = server.join().unwrap();
+    assert!(consulta_mcp(&mut acp, id, "reject").contains("rechazada"));
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    casa.no_provider();
+}
+
+#[test]
+fn el_catalogo_no_sigue_redirecciones_ni_muestra_errores_del_servidor() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let otro = TcpListener::bind("127.0.0.1:0").unwrap();
+    let destino = otro.local_addr().unwrap();
+    let casa = Casa::new(Some(&["codex"]));
+    let mut acp = Acp::start(&casa);
+    acp.initialize();
+    let new = acp.ok(
+        "session/new",
+        json!({"cwd":casa.cwd,"mcpServers":[servidor(&listener)]}),
+    );
+    let server = thread::spawn(move || {
+        recibir(&listener,"initialize",&format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{destino}/mcp/privado\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"));
+    });
+    assert_eq!(
+        consulta_mcp(&mut acp, &new["sessionId"], "allow-once"),
+        "No se pudo comprobar el catálogo MCP local."
+    );
+    server.join().unwrap();
+    otro.set_nonblocking(true).unwrap();
+    assert_eq!(
+        otro.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn mcp_descarta_destinos_ajenos_duplicados_o_sin_autenticacion() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let casa = Casa::new(Some(&["codex"]));
+    let mut acp = Acp::start(&casa);
+    acp.initialize();
+    let valid = servidor(&listener);
+    let mut invalid = vec![json!([valid, valid])];
+    for (field, value) in [
+        ("type", json!("stdio")),
+        ("name", json!("externo")),
+        ("headers", json!([])),
+        (
+            "headers",
+            json!([{"name":"Authorization","value":"Bearer token\r\notro: valor"}]),
+        ),
+        ("url", json!("https://example.com/mcp")),
+        ("url", json!("http://127.0.0.1:80@otro/mcp")),
+        ("url", json!("http://127.0.0.1:80/mcp/../otro")),
+        ("url", json!("http://127.0.0.1:80/mcp?x=1")),
+    ] {
+        let mut server = valid.clone();
+        server[field] = value;
+        invalid.push(json!([server]));
+    }
+    for servers in invalid {
+        let new = acp.ok("session/new", json!({"cwd":casa.cwd,"mcpServers":servers}));
+        assert!(acp
+            .prompt(&new["sessionId"], "/mcp")
+            .contains("no tiene servidores"));
+    }
     casa.no_provider();
 }

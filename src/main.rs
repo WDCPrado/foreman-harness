@@ -5,6 +5,7 @@ mod domains;
 mod evaluation;
 mod flow;
 mod inference;
+mod mcp_http;
 #[cfg(test)]
 mod memory_tests;
 mod obsidian;

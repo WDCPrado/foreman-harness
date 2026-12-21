@@ -96,6 +96,8 @@ fn message(session: &str, text: &str) -> Result<()> {
 }
 
 struct Chat {
+    // Conexiones del canal. Ni la sesión de inferencia ni sus procesos las reciben.
+    mcp: Arc<crate::mcp_http::Servers>,
     idle: Arc<Mutex<Option<Session>>>,
     turn: Arc<Turn>,
     thread: Option<thread::JoinHandle<()>>,
@@ -131,15 +133,29 @@ impl Chat {
         let id = id.clone();
         self.turn = Arc::default();
         let turn = self.turn.clone();
+        let mcp = self.mcp.clone();
         self.thread = Some(thread::spawn(move || {
-            let answer = session.prompt(
-                prompt.trim(),
-                &turn.cancel,
-                |tool, title, detail| turn.permission(&sid, tool, title, detail),
-                crate::inference::generate,
-            );
+            let text = prompt.trim();
+            let (answer, changes) = if text == "/mcp" || text.starts_with("/mcp ") {
+                let answer = mcp.inspect(text[4..].trim(), &turn.cancel, |name| {
+                    turn.permission(
+                        &sid,
+                        "mcp-list",
+                        &format!("Consultar catálogo local de {name}"),
+                        "Contar las herramientas de la primera página. No se ejecutará ninguna.",
+                    )
+                });
+                (answer, None)
+            } else {
+                let answer = session.prompt(
+                    text,
+                    &turn.cancel,
+                    |tool, title, detail| turn.permission(&sid, tool, title, detail),
+                    crate::inference::generate,
+                );
+                (answer, session.change_notice())
+            };
             let mut ready = idle.lock().unwrap();
-            let changes = session.change_notice();
             *ready = Some(session);
             let (text, reason) =
                 turn_response(answer, changes, turn.cancel.load(Ordering::Acquire));
@@ -212,13 +228,12 @@ impl Server {
                 reply(
                     id,
                     json!({"protocolVersion":1,"agentInfo":{"name":"foreman","title":"Foreman","version":env!("CARGO_PKG_VERSION")},
-                    "agentCapabilities":{"loadSession":false,"promptCapabilities":{},"mcpCapabilities":{}},"authMethods":[]}),
+                    "agentCapabilities":{"loadSession":false,"promptCapabilities":{},"mcpCapabilities":{"http":true}},"authMethods":[]}),
                 )
             }
             _ if !self.initialized => error(id, -32002, "Inicializa ACP primero"),
             Some("session/new") => {
                 ensure!(self.chats.len() < 32, "Límite de sesiones");
-                // Ignoramos las integraciones del host, incluso cuando las adjunta automáticamente.
                 let cwd = Path::new(params["cwd"].as_str().context("Carpeta ausente")?);
                 ensure!(cwd.is_absolute() && cwd.is_dir(), "Carpeta inválida");
                 let session = Session::new(cwd.canonicalize()?)?;
@@ -228,6 +243,7 @@ impl Server {
                 self.chats.insert(
                     sid,
                     Chat {
+                        mcp: Arc::new(crate::mcp_http::Servers::from_acp(&params["mcpServers"])),
                         idle: Arc::new(Mutex::new(Some(session))),
                         turn: Arc::default(),
                         thread: None,
