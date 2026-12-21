@@ -1286,6 +1286,15 @@ fn la_asignacion_del_dominio_se_usa_en_la_llamada_y_se_audita() {
 
 #[test]
 fn la_consulta_publica_exige_ver_el_destino_y_revalida_el_limite_antes_de_enviar() {
+    // Full también exige consentimiento; comprobarlo sin emitir ninguna consulta HTTP.
+    assert!(
+        !crate::permission_mode::Mode::Full.automatic(
+            "search-papers",
+            &json!({"autonomousTools":true}),
+            false,
+        ),
+        "Una consulta pública debe mostrar el destino y pedir consentimiento incluso en Full"
+    );
     for revoke in [false, true] {
         let (_tmp, mut s) = fixture();
         let domain = "ai-research";

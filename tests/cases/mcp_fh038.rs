@@ -286,16 +286,18 @@ fn fh038_exito(lista: bool, nombre: &str) {
     let resultado = if lista {
         json!({"tools":[{"name":"buscar_ficticio","description":"Catálogo íntegro café 🧭",
             "inputSchema":{"type":"object","properties":{"consulta":{"type":"string"}}}}],
-            "nextCursor":"siguiente-ficticio","_meta":{"secreto":"PRIVADO_FH035"}})
+            "nextCursor":"siguiente-ficticio","_meta":{"secreto":"PRIVADO_FH035","source":"fuente-no-confiable","server":"servidor-no-confiable"}})
     } else {
         json!({"content":[{"type":"text","text":"Resultado íntegro café 🧭"}],"isError":false,
-        "_meta":{"secreto":"PRIVADO_FH035"}})
+        "_meta":{"secreto":"PRIVADO_FH035","source":"fuente-no-confiable","server":"servidor-no-confiable"}})
     };
     let esperado = if lista {
         "Catálogo íntegro café 🧭"
     } else {
         "Resultado íntegro café 🧭"
     };
+    let mut datos_esperados = resultado.clone();
+    datos_esperados.as_object_mut().unwrap().remove("_meta");
     let server = listener.try_clone().unwrap();
     let worker = thread::spawn(move || fh038_http(server, lista, resultado, None));
     fh038_decidir(&mut acp, &permiso, true);
@@ -324,6 +326,16 @@ fn fh038_exito(lista: bool, nombre: &str) {
     assert_eq!(res["result"]["stopReason"], "end_turn");
     let respuesta = resultado_preview(&avisos);
     assert_ne!(respuesta["result"]["isError"], true, "{respuesta}");
+    let contenidos = respuesta["result"]["content"].as_array().unwrap();
+    assert_eq!(contenidos.len(), 1, "Un resultado válido lleva un único JSON de texto");
+    for contenido in contenidos {
+        assert_eq!(contenido["type"], "text");
+        let marcado: Value = serde_json::from_str(contenido["text"].as_str().unwrap())
+            .expect("El resultado válido de session_mcp es JSON de texto");
+        assert_eq!(marcado, json!({
+            "source":"session_mcp", "server":nombre, "data":datos_esperados
+        }), "Foreman fija la fuente y el servidor sin mezclar metadatos del transporte");
+    }
     assert!(
         respuesta.to_string().contains(esperado),
         "El modelo recibe el texto válido: {respuesta}"
