@@ -24,7 +24,7 @@ El modelo inicial sigue la configuración del dominio si está disponible. Si el
 
 En una sesión nativa, Foreman avisa del cambio. Con tu próximo mensaje entrega al nuevo cliente un extracto de las preguntas y respuestas visibles del mismo chat. Es un adjunto separado que se envía una sola vez. Elegir de nuevo el modelo activo conserva su sesión. El selector de cada interfaz llega al mismo motor por ACP. Si tu interfaz ofrece tanto modos como modelos, `fh acp --models-only` publica un solo selector.
 
-- El extracto vive en memoria y conserva hasta ocho intercambios terminados, con un máximo de 16 KiB en total y los primeros 2 KiB de cada pregunta y respuesta. El texto puede contener información privada que hayas escrito o que aparezca en una respuesta.
+- El extracto vive en memoria y conserva hasta ocho intercambios terminados, con un máximo de 16 KiB en total. Guarda los últimos 2 KiB de cada pregunta para conservar el pedido que sigue a las instrucciones de Linear, y los primeros 2 KiB de cada respuesta. El texto puede contener información privada que hayas escrito o que aparezca en una respuesta.
 - Se excluyen imágenes, razonamiento privado, llamadas y resultados internos. Los permisos puntuales y las lecturas previas no se transfieren. Foreman comprueba que los clientes sigan habilitados y con el mismo acceso al encargo.
 - Usa `/new` **antes** de cambiar si prefieres empezar sin compartir texto. Retomar un encargo con `/work`, modificar los permisos del chat o cerrar el proceso también descarta el extracto.
 
@@ -93,6 +93,8 @@ Escribe cada línea en un mensaje aparte. Las dos primeras consultas se resuelve
 - `/status` muestra ID, cliente, etapa y dominios. `/work ID` recupera un trabajo activo de la misma carpeta. Si registró un worktree, hay que abrirlo allí. El ID recupera el estado del trabajo. El contenido del chat anterior no se reconstruye.
 - En `fh chat`, usa `/models` para listar las opciones y copia el identificador en `/model codex:gpt-6.2-sol`. También puedes arrancar con `fh chat codex:gpt-6.2-sol` o `fh tui --opencode codex:gpt-6.2-sol`. Los atajos `codex` y `claude` siguen el predeterminado de cada cliente. En interfaces gráficas usa su selector.
 - `/complete evidencia` avanza un paso manual de un encargo creado desde el chat. La evidencia se guarda en el historial local. Un trabajo registrado por otro flujo mantiene sus comprobaciones originales. El modelo no puede confirmar pasos. `/help` muestra los comandos y `/exit` cierra `fh chat`.
+
+El evento local `acp_prompt` de una sesión nativa registra el cliente y el modelo configurado en `configuredModel`. Ese dato identifica el modelo solicitado, sin guardar el contenido del chat. Si un adaptador no informa del modelo, el registro por sí solo no demuestra cuál usó el proveedor.
 
 ## Qué puede ejecutar
 

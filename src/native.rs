@@ -498,23 +498,36 @@ pub(crate) fn enabled(home: &std::path::Path) -> bool {
     !matches!(home.join("native").symlink_metadata(),Err(e) if e.kind()==ErrorKind::NotFound)
 }
 
+const EXCERPT_BYTES: usize = 2048;
+
 // Solo texto visible. Nunca se copian imágenes, adjuntos ni eventos de herramientas.
-fn collect_text(out: &mut String, block: &Value) {
-    const LIMIT: usize = 2048;
-    if block["type"] != "text" || out.len() >= LIMIT {
-        return;
+fn visible_text(block: &Value) -> Option<&str> {
+    if block["type"] != "text" {
+        return None;
     }
     if let Some(audience) = block["annotations"].get("audience") {
         if !audience
             .as_array()
             .is_some_and(|roles| roles.iter().any(|r| r == "user"))
         {
-            return;
+            return None;
         }
     }
-    if let Some(text) = block["text"].as_str() {
-        out.push_str(&text[..text.floor_char_boundary(LIMIT - out.len())]);
-    }
+    block["text"].as_str()
+}
+
+fn question_excerpt(blocks: &Value) -> String {
+    // Linear antepone las instrucciones de Workbench al pedido. Solo se recorta
+    // la copia para el traspaso, después de reunir los bloques públicos (≤64 KiB).
+    let mut question: String = blocks
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(visible_text)
+        .collect();
+    let start = question.ceil_char_boundary(question.len().saturating_sub(EXCERPT_BYTES));
+    question.drain(..start);
+    question
 }
 
 impl Session {
@@ -545,6 +558,10 @@ impl Session {
         let mut recent = self.handoff.take();
         let start = Instant::now();
         let context = self.inference_context(&job)?;
+        let configured_model = context.scope["models"]["coordinator"]
+            .as_str()
+            .context("Falta el modelo")?
+            .to_owned();
         let result = (|| {
             let switched = self.bridge.is_none();
             let existing = self
@@ -556,8 +573,13 @@ impl Session {
             }
             let mut answer = String::new();
             let mut forward = |update: Value| {
-                if update["sessionUpdate"] == "agent_message_chunk" {
-                    collect_text(&mut answer, &update["content"]);
+                if update["sessionUpdate"] == "agent_message_chunk" && answer.len() < EXCERPT_BYTES
+                {
+                    if let Some(text) = visible_text(&update["content"]) {
+                        answer.push_str(
+                            &text[..text.floor_char_boundary(EXCERPT_BYTES - answer.len())],
+                        );
+                    }
                 }
                 event(update)
             };
@@ -602,10 +624,7 @@ impl Session {
             };
             recent = recent.or(turn.pending);
             if reason == "end_turn" && !cancel.load(Ordering::Acquire) {
-                let mut question = String::new();
-                for block in blocks.as_array().into_iter().flatten() {
-                    collect_text(&mut question, block);
-                }
+                let question = question_excerpt(blocks);
                 if !question.is_empty() || !answer.is_empty() {
                     recent
                         .get_or_insert_with(|| History {
@@ -627,12 +646,11 @@ impl Session {
         } else {
             "ok"
         };
-        flow::audit(
+        flow::audit_native_prompt(
             &self.home,
             &job,
             &self.model,
-            "acp_prompt",
-            None,
+            &configured_model,
             start,
             status,
         )?;

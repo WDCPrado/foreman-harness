@@ -658,6 +658,25 @@ pub fn audit(
     )
 }
 
+pub fn audit_native_prompt(
+    home: &Path,
+    job: &Value,
+    client: &str,
+    configured_model: &str,
+    started: Instant,
+    result: &str,
+) -> Result<()> {
+    // El adaptador puede omitir su modelo. Registrar la selección de Foreman,
+    // sin atribuirle al proveedor una confirmación que quizás no emitió.
+    anyhow::ensure!(
+        crate::model_route::valid_id(configured_model),
+        "Identificador de modelo inválido"
+    );
+    let mut event = chat_event(job, client, "acp_prompt", None, started, result);
+    event["configuredModel"] = json!(configured_model);
+    save_event(home, event)
+}
+
 pub fn audit_model(
     home: &Path,
     job: &Value,
