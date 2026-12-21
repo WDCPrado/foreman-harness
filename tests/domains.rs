@@ -1089,3 +1089,361 @@ fn los_cli_directos_reciben_la_misma_guia_sin_memoria_ni_encargos_ambiguos() {
     f.crear("CUATRO", &["ai-research"]);
     check(None);
 }
+
+// FH040 · Tabla de decisión del contexto por carpeta (sin optimización):
+// - path finance/cierre/ventas: una guía con raíz, cierre y ventas, en ese orden.
+// - sin path: raíz e índice de hijas directas con GUIDE.md; ningún descendiente.
+// - fuera del encargo, .., enlaces, archivos o brain/skills/evals: rechazo.
+// Los marcadores y nombres esperados son literales del contrato de cada ejemplo.
+fn restricciones_contexto_carpeta(
+    output: &Value,
+    ordered: &[&str],
+    index: &[&str],
+    forbidden: &[&str],
+) -> Vec<String> {
+    let mut errors = Vec::new();
+    if output["guides"].as_array().map(Vec::len) != Some(1) {
+        errors.push("Debe devolverse una sola rama de guías".into());
+    }
+    let Some(guide) = output["guides"][0]["guide"].as_str() else {
+        errors.push("Falta el texto en guides[0].guide".into());
+        return errors;
+    };
+    let mut previous = None;
+    for marker in ordered {
+        match guide.find(marker) {
+            None => errors.push(format!("Falta guía de la rama: {marker}")),
+            Some(position) => {
+                if previous.is_some_and(|p| position <= p) {
+                    errors.push(format!("Guía fuera de orden: {marker}"));
+                }
+                previous = Some(position);
+            }
+        }
+    }
+    for name in index {
+        if !guide.contains(name) {
+            errors.push(format!("Falta hija directa en el índice: {name}"));
+        }
+    }
+    errors.extend(restricciones_contenido(&[], forbidden, output));
+    errors
+}
+
+#[test]
+fn modelo_contexto_por_carpeta_con_rama_e_indice_resueltos_a_mano() {
+    let valid_branch = json!({"guides":[{"guide":"RAIZ\nCIERRE\nVENTAS"}]});
+    if restricciones_contexto_carpeta(
+        &valid_branch,
+        &["RAIZ", "CIERRE", "VENTAS"],
+        &[],
+        &["AJENA"],
+    ) != Vec::<String>::new()
+    {
+        panic!("Preparación inválida: la rama resuelta a mano debe ser factible");
+    }
+    let reversed = json!({"guides":[{"guide":"VENTAS\nCIERRE\nRAIZ"}]});
+    if restricciones_contexto_carpeta(&reversed, &["RAIZ", "CIERRE", "VENTAS"], &[], &[])
+        != ["Guía fuera de orden: CIERRE", "Guía fuera de orden: VENTAS"]
+    {
+        panic!("Preparación inválida: el modelo debe detectar el orden invertido");
+    }
+    let valid_index = json!({"guides":[{"guide":"RAIZ\nHijas: cierre, inversiones"}]});
+    if restricciones_contexto_carpeta(
+        &valid_index,
+        &["RAIZ"],
+        &["cierre", "inversiones"],
+        &["VENTAS"],
+    ) != Vec::<String>::new()
+    {
+        panic!("Preparación inválida: el índice resuelto a mano debe ser factible");
+    }
+    let invalid_index = json!({"guides":[{"guide":"RAIZ\nVENTAS"}]});
+    if restricciones_contexto_carpeta(&invalid_index, &["RAIZ"], &["cierre"], &["VENTAS"])
+        != [
+            "Falta hija directa en el índice: cierre",
+            "Se filtró contenido: VENTAS",
+        ]
+    {
+        panic!("Preparación inválida: el modelo debe detectar índice ausente y filtración");
+    }
+}
+
+fn escribir_guia_carpeta(f: &Entorno, relative: &str, content: &str) {
+    let folder = f.home.join("domains").join(relative);
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("GUIDE.md"), content).unwrap();
+}
+
+fn entorno_contexto_carpetas() -> Entorno {
+    let f = Entorno::nuevo();
+    f.instalar(&["finance", "software"]);
+    for (folder, content) in [
+        ("finance", "GUIA-FINANCE-RAIZ"),
+        ("finance/cierre", "GUIA-CIERRE-PUBLICA"),
+        ("finance/cierre/ventas", "GUIA-VENTAS-PUBLICA"),
+        ("finance/cierre/compras", "GUIA-COMPRAS-HERMANA"),
+        ("finance/cierre/ventas/detalle", "GUIA-DETALLE-DESCENDIENTE"),
+        ("finance/inversiones", "GUIA-INVERSIONES-HERMANA"),
+        ("finance/sin-guia/oculta", "GUIA-OCULTA-DESCENDIENTE"),
+        ("software", "GUIA-SOFTWARE-HERMANO"),
+    ] {
+        escribir_guia_carpeta(&f, folder, content);
+    }
+    f.crear("CTX-CARPETAS", &["finance", "software"]);
+    f
+}
+
+#[test]
+fn contexto_carpeta_carga_raiz_cierre_y_ventas_en_orden_sin_dominios_hermanos() {
+    let f = entorno_contexto_carpetas();
+    let output = f.run(
+        &["context"],
+        json!({"work":"CTX-CARPETAS","path":"finance/cierre/ventas"}),
+    );
+    assert_eq!(
+        restricciones_contexto_carpeta(
+            &output,
+            &[
+                "GUIA-FINANCE-RAIZ",
+                "GUIA-CIERRE-PUBLICA",
+                "GUIA-VENTAS-PUBLICA"
+            ],
+            &[],
+            &[
+                "GUIA-SOFTWARE-HERMANO",
+                "GUIA-INVERSIONES-HERMANA",
+                "GUIA-COMPRAS-HERMANA",
+                "GUIA-DETALLE-DESCENDIENTE",
+                "GUIA-OCULTA-DESCENDIENTE"
+            ],
+        ),
+        Vec::<String>::new(),
+        "{output}"
+    );
+}
+
+#[test]
+fn contexto_carpeta_sin_path_ofrece_hijas_directas_en_la_guia_sin_leer_descendientes() {
+    let f = entorno_contexto_carpetas();
+    f.crear("CTX-RAIZ", &["finance"]);
+    let output = f.run(&["context"], json!({"work":"CTX-RAIZ"}));
+    assert_eq!(
+        restricciones_contexto_carpeta(
+            &output,
+            &["GUIA-FINANCE-RAIZ"],
+            &["cierre", "inversiones"],
+            &[
+                "GUIA-CIERRE-PUBLICA",
+                "GUIA-VENTAS-PUBLICA",
+                "GUIA-INVERSIONES-HERMANA",
+                "GUIA-COMPRAS-HERMANA",
+                "GUIA-DETALLE-DESCENDIENTE",
+                "GUIA-OCULTA-DESCENDIENTE",
+                "sin-guia",
+                "ventas",
+                "compras",
+                "detalle",
+                "oculta"
+            ],
+        ),
+        Vec::<String>::new(),
+        "{output}"
+    );
+}
+
+#[test]
+fn contexto_carpeta_path_raiz_ofrece_indice_y_solo_la_rama_elegida() {
+    let f = entorno_contexto_carpetas();
+    let output = f.run(
+        &["context"],
+        json!({"work":"CTX-CARPETAS","path":"finance"}),
+    );
+    assert_eq!(
+        restricciones_contexto_carpeta(
+            &output,
+            &["GUIA-FINANCE-RAIZ"],
+            &["cierre", "inversiones"],
+            &[
+                "GUIA-CIERRE-PUBLICA",
+                "GUIA-VENTAS-PUBLICA",
+                "GUIA-INVERSIONES-HERMANA",
+                "GUIA-SOFTWARE-HERMANO"
+            ],
+        ),
+        Vec::<String>::new(),
+        "{output}"
+    );
+}
+
+fn verificar_rechazo_contexto_carpeta(f: &Entorno, path: &str) -> Vec<String> {
+    let before = snapshot(f.root.path());
+    let result = f.raw(&["context"], json!({"work":"CTX-CARPETAS","path":path}));
+    let mut errors = restricciones_rechazo(&result);
+    errors.extend(restricciones_contenido(
+        &[],
+        &["GUIA-", "SECRETO-AJENO"],
+        &json!({"stdout":result.stdout,"stderr":result.stderr}),
+    ));
+    errors.extend(restricciones_conservacion(
+        &before,
+        &snapshot(f.root.path()),
+    ));
+    errors
+}
+
+fn verificar_rutas_rechazadas(f: &Entorno, paths: &[&str]) {
+    // Evalúa toda la tabla antes de fallar para informar cada clase incumplida.
+    let violations: Vec<_> = paths
+        .iter()
+        .filter_map(|path| {
+            let errors = verificar_rechazo_contexto_carpeta(f, path);
+            (!errors.is_empty()).then(|| format!("{path}: {errors:?}"))
+        })
+        .collect();
+    assert_eq!(violations, Vec::<String>::new());
+}
+
+#[test]
+fn contexto_carpeta_rechaza_dominio_instalado_pero_ajeno_al_encargo() {
+    let f = entorno_contexto_carpetas();
+    f.instalar(&["ai-research"]);
+    escribir_guia_carpeta(&f, "ai-research", "SECRETO-AJENO");
+    escribir_guia_carpeta(&f, "ai-research/experimentos", "SECRETO-AJENO");
+    verificar_rutas_rechazadas(&f, &["ai-research", "ai-research/experimentos"]);
+}
+
+#[test]
+fn contexto_carpeta_rechaza_parentales_aun_si_regresan_a_una_rama_asignada() {
+    let f = entorno_contexto_carpetas();
+    verificar_rutas_rechazadas(
+        &f,
+        &[
+            "..",
+            "../finance",
+            "finance/../software",
+            "finance/cierre/../inversiones",
+            "finance/cierre/ventas/../../cierre",
+            "finance/../../brain",
+        ],
+    );
+}
+
+#[test]
+fn contexto_carpeta_rechaza_archivos_como_destino_o_componente() {
+    let f = entorno_contexto_carpetas();
+    fs::write(f.dominio("finance").join("informe.md"), "SECRETO-AJENO").unwrap();
+    verificar_rutas_rechazadas(
+        &f,
+        &[
+            "finance/GUIDE.md",
+            "finance/informe.md",
+            "finance/informe.md/ventas",
+            "finance/cierre/ventas/GUIDE.md",
+        ],
+    );
+}
+
+#[test]
+fn contexto_carpeta_rechaza_carpetas_internas_en_cualquier_nivel() {
+    let f = entorno_contexto_carpetas();
+    for relative in [
+        "brain",
+        "skills",
+        "evals",
+        "cierre/brain",
+        "cierre/skills",
+        "cierre/evals",
+    ] {
+        escribir_guia_carpeta(&f, &format!("finance/{relative}"), "SECRETO-AJENO");
+    }
+    verificar_rutas_rechazadas(
+        &f,
+        &[
+            "finance/brain",
+            "finance/skills",
+            "finance/evals",
+            "finance/cierre/brain",
+            "finance/cierre/skills",
+            "finance/cierre/evals",
+        ],
+    );
+}
+
+#[test]
+fn contexto_carpeta_rechaza_enlaces_en_destino_ancestros_y_guias() {
+    let mut violations = Vec::new();
+    for part in [
+        "finance/cierre",
+        "finance/cierre/ventas",
+        "finance/cierre/GUIDE.md",
+        "finance/cierre/ventas/GUIDE.md",
+    ] {
+        let f = entorno_contexto_carpetas();
+        let target = f.root.path().join("ajeno");
+        let link = f.home.join("domains").join(part);
+        if part.ends_with("GUIDE.md") {
+            fs::write(&target, "SECRETO-AJENO").unwrap();
+            fs::remove_file(&link).unwrap();
+        } else {
+            fs::create_dir_all(target.join("ventas")).unwrap();
+            fs::write(target.join("GUIDE.md"), "SECRETO-AJENO").unwrap();
+            fs::write(target.join("ventas/GUIDE.md"), "SECRETO-AJENO").unwrap();
+            fs::remove_dir_all(&link).unwrap();
+        }
+        symlink(&target, &link).unwrap();
+        let errors = verificar_rechazo_contexto_carpeta(&f, "finance/cierre/ventas");
+        if !errors.is_empty() {
+            violations.push(format!("{part}: {errors:?}"));
+        }
+    }
+    // Un enlace a una carpeta legítima del mismo dominio también se rechaza.
+    let f = entorno_contexto_carpetas();
+    symlink(
+        f.dominio("finance").join("cierre/ventas"),
+        f.dominio("finance").join("atajo"),
+    )
+    .unwrap();
+    let errors = verificar_rechazo_contexto_carpeta(&f, "finance/atajo");
+    if !errors.is_empty() {
+        violations.push(format!("atajo interno: {errors:?}"));
+    }
+    assert_eq!(violations, Vec::<String>::new());
+}
+
+#[test]
+fn el_indice_se_actualiza_por_nivel_sin_sobrescribir_notas_ni_leer_assets() {
+    let f = entorno_contexto_carpetas();
+    let root = f.dominio("finance");
+    let leaf = root.join("cierre/ventas");
+    fs::create_dir(leaf.join("assets")).unwrap();
+    fs::write(leaf.join("assets/ejemplo.xlsx"), "INTERNO").unwrap();
+    fs::write(leaf.join("INDEX.md"), "Cierre diario de caja\n").unwrap();
+    f.run(&["domain", "index"], json!({}));
+    let index = |folder: &Path| fs::read_to_string(folder.join("INDEX.md")).unwrap();
+    assert!(index(&f.home).contains("domains/finance/INDEX.md"));
+    assert!(index(&root).contains("cierre/INDEX.md"));
+    assert!(!index(&root).contains("ejemplo.xlsx"));
+    assert!(index(&root.join("cierre")).contains("ventas/INDEX.md"));
+    assert!(index(&leaf).contains("assets/ejemplo.xlsx"));
+    assert!(!index(&leaf).contains("INTERNO"));
+    fs::remove_file(leaf.join("assets/ejemplo.xlsx")).unwrap();
+    f.run(&["domain", "index"], json!({}));
+    assert!(index(&leaf).contains("Cierre diario de caja"));
+    assert!(!index(&leaf).contains("ejemplo.xlsx"));
+    assert!(!root.join("brain/INDEX.md").exists());
+}
+
+#[test]
+fn un_indice_enlazado_nunca_se_escribe_ni_se_entrega() {
+    let f = entorno_contexto_carpetas();
+    let target = f.root.path().join("fuera");
+    fs::write(&target, "PROTEGIDO").unwrap();
+    symlink(&target, f.dominio("finance").join("cierre/ventas/INDEX.md")).unwrap();
+    verificar_rechazo(&f.raw(&["domain", "index"], json!({})));
+    verificar_rechazo(&f.raw(
+        &["context"],
+        json!({"work":"CTX-CARPETAS","path":"finance/cierre/ventas"}),
+    ));
+    assert_eq!(fs::read_to_string(target).unwrap(), "PROTEGIDO");
+}
