@@ -1,8 +1,8 @@
 # Un encargo con uno o varios dominios
 
-En Linear elige **foreman → codex** o **foreman → claude**. En la terminal abre `fh chat codex` o `fh chat claude`. Prueba con «Revisa el presupuesto de la clínica. Abro con 1000 CLP, entran 400 y salen 100. En una misma sala tengo citas de 09:00 a 09:30 y de 09:15 a 09:45. Calcula el cierre y revisa la agenda con las herramientas del dominio».
+En Linear elige **Foreman → Foreman Codex** o **Foreman → Foreman Claude**. En la terminal abre `fh chat codex` o `fh chat claude`. Prueba con «Revisa el presupuesto de la clínica. Abro con 1000 CLP, entran 400 y salen 100. En una misma sala tengo citas de 09:00 a 09:30 y de 09:15 a 09:45. Calcula el cierre y revisa la agenda con las herramientas del dominio».
 
-En el primer mensaje Foreman detecta Finanzas y Operaciones clínicas. Con las dos herramientas habilitadas el coordinador puede solicitar dos permisos separados. El resultado esperado es un cierre de **1300 CLP** y **un par de citas solapadas**. Usa `/models` para consultar los modelos elegidos, `/status` para ver el encargo y `/new` para empezar otro. Estos comandos son opcionales.
+En el primer mensaje Foreman detecta Finanzas y Operaciones clínicas. Con las dos herramientas habilitadas el coordinador puede solicitar dos permisos separados. Si activaste [los cálculos autónomos](linear-acp.md#autonomía-de-proyecto) en ambos dominios se ejecutan directamente. El resultado esperado es un cierre de **1300 CLP** y **un par de citas solapadas**. Usa `/models` para consultar los modelos elegidos, `/status` para ver el encargo y `/new` para empezar otro. Estos comandos son opcionales.
 
 ## Qué aporta cada plantilla
 
@@ -37,7 +37,7 @@ fh execute '{"action":"start","work":"CAJA-1"}'
 printf '%s\n' '{"work":"CAJA-1","domain":"finance","tool":"cash-flow","input":{"currency":"CLP","opening":1000,"entries":[400,-100]}}' | fh run
 ```
 
-`fh run` recibe el JSON por entrada estándar. La invocación directa ejecuta la operación autorizada sin el diálogo del chat. Para `search-papers` esto implica enviar la consulta a Crossref. En chat y ACP se solicita permiso por operación y se vuelve a comprobar el contexto tras recibirlo. Las solicitudes de cálculo local resumen el tipo y tamaño de los datos. El historial de la herramienta conserva la acción, el dominio, la duración y el estado. Omite los argumentos y el resultado completo.
+`fh run` recibe el JSON por entrada estándar. La invocación directa ejecuta la operación autorizada sin el diálogo del chat. Para `search-papers` esto implica enviar la consulta a Crossref. En chat y ACP los cálculos locales pueden ser autónomos. Para Crossref se solicita permiso por operación y se vuelve a comprobar el contexto tras recibirlo. Las solicitudes de cálculo local resumen el tipo y tamaño de los datos. El historial de la herramienta conserva la acción, el dominio, la duración y el estado. Omite los argumentos y el resultado completo.
 
 ## Cómo se elige un modelo
 

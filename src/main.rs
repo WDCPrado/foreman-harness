@@ -15,6 +15,7 @@ mod orchestrator;
 mod papers;
 mod private;
 mod profile;
+mod project_command;
 mod project_files;
 mod safe;
 mod sandbox;
@@ -121,7 +122,7 @@ fn main() -> ExitCode {
 fn run(cmd: &str, mut args: Vec<String>) -> Result<Value> {
     match cmd {
         "linear" if args == ["agent"] => {
-            return Ok(json!({"targets":{"foreman":{
+            return Ok(json!({"targets":{"Foreman":{
                 "backend":"acp","executable":"~/.local/bin/fh","args":["acp"]
             }}}))
         }

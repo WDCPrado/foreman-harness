@@ -65,7 +65,13 @@ impl Turn {
             "read-file" | "memory-read" | "project-note" => "read",
             "list-files" | "search-papers" => "search",
             "write-file" | "memory-propose" => "edit",
+            "run-command" | "project-shell" => "execute",
             _ => "other",
+        };
+        let allow = if tool == "permission-restore" {
+            "Restaurar en este chat"
+        } else {
+            "Permitir una vez"
         };
         let call = json!({"toolCallId":id,"title":title,"kind":kind,"status":"pending",
             "content":[{"type":"content","content":{"type":"text","text":detail}}]});
@@ -78,7 +84,7 @@ impl Turn {
         send(
             json!({"jsonrpc":"2.0","id":id,"method":"session/request_permission",
             "params":{"sessionId":session,"toolCall":call,"options":[
-                {"optionId":"allow-once","kind":"allow_once","name":"Permitir una vez"},
+                {"optionId":"allow-once","kind":"allow_once","name":allow},
                 {"optionId":"reject","kind":"reject_once","name":"Rechazar"}
             ]}}),
         )?;

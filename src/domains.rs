@@ -174,6 +174,15 @@ pub fn policy(home: &Path, id: &str) -> Result<Value> {
                 && seen.insert(s))),
         "Lista tools inválida o repetida"
     );
+    if let Some(flag) = policy.get("autonomousTools") {
+        ensure!(flag.is_boolean(), "autonomousTools debe ser booleano");
+    }
+    if let Some(flag) = policy.get("autonomousProject") {
+        ensure!(
+            id == "software" && flag.is_boolean(),
+            "autonomousProject debe ser booleano y de Software"
+        );
+    }
     if let Some(project) = policy.get("projectTools") {
         let mut distinct = BTreeSet::new();
         ensure!(
@@ -182,7 +191,12 @@ pub fn policy(home: &Path, id: &str) -> Result<Value> {
                 .is_some_and(|items| items.iter().all(|item| item.as_str().is_some_and(
                     |s| matches!(
                         s,
-                        "list-files" | "read-file" | "write-file" | "project-note"
+                        "list-files"
+                            | "read-file"
+                            | "write-file"
+                            | "project-note"
+                            | "run-command"
+                            | "project-shell"
                     ) && distinct.insert(s)
                 ))),
             "Lista projectTools inválida"

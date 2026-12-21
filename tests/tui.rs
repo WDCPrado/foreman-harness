@@ -229,6 +229,9 @@ impl Terminal {
     fn screen_command(&mut self, line: &str, expected: &str, count: usize) {
         self.send(line.as_bytes());
         self.send(b"\r");
+        self.screen_contains(expected, count);
+    }
+    fn screen_contains(&mut self, expected: &str, count: usize) {
         let deadline = Instant::now() + LIMIT;
         loop {
             self.pump();
@@ -255,7 +258,11 @@ impl Terminal {
     }
     fn ready(&mut self, client: &str) {
         self.expect("Foreman");
-        self.expect(client);
+        self.expect(if client == "codex" {
+            "Foreman Codex"
+        } else {
+            "Foreman Claude"
+        });
         let deadline = Instant::now() + LIMIT;
         while attributes(&self.slave).c_lflag & (libc::ICANON | libc::ECHO) != 0 {
             self.pump();
@@ -469,7 +476,7 @@ fn ctrl_k_abre_selector_y_flecha_abajo_enter_elige_claude() {
     tui.ready("codex");
     tui.bytes.clear();
     tui.send(b"\x0b");
-    tui.expect("claude");
+    tui.screen_contains("Foreman Claude", 1);
     tui.send(b"\x1b[B\r");
     tui.command("/models", "opus");
     tui.command("/status", "claude");
@@ -489,7 +496,7 @@ fn selector_solo_habilita_clientes_del_perfil() {
         tui.send(b"\x0b\x1b[B\r");
         tui.command("/models", model);
         assert!(
-            !tui.text().contains(foreign),
+            !tui.text().to_lowercase().contains(foreign),
             "Cliente ajeno al perfil: {}",
             tui.text()
         );
@@ -504,7 +511,7 @@ fn escape_cierra_selector_sin_cambiar_cliente_ni_salir() {
     let mut tui = Terminal::start(&casa, &["tui", "codex"]);
     tui.ready("codex");
     tui.send(b"\x0b");
-    tui.expect("claude");
+    tui.screen_contains("Foreman Claude", 1);
     tui.send(b"\x1b");
     // Esc es una tecla completa, no el prefijo ANSI de la siguiente entrada.
     for _ in 0..6 {
@@ -578,5 +585,69 @@ fn tui_rechaza_cliente_ajeno_al_perfil_y_restaura_terminal() {
     let after = attributes(&tui.slave);
     assert_eq!(after.c_lflag, tui.before.c_lflag);
     assert_eq!(after.c_iflag, tui.before.c_iflag);
+    casa.no_provider();
+}
+
+// FH-027: SIGTERM debe cerrar la UI y devolver la terminal a su estado previo.
+// Tabla: TUI en raw mode -> SIGTERM -> proceso terminado + termios restaurado.
+#[test]
+fn fh027_sigterm_restaura_termios_cursor_y_pantalla_alternativa() {
+    let casa = Casa::new(&["codex"]);
+    let mut tui = Terminal::start(&casa, &["tui", "codex"]);
+    tui.ready("codex");
+    assert_ne!(attributes(&tui.slave).c_lflag, tui.before.c_lflag);
+    // SAFETY: el PID pertenece al proceso hijo vivo que acaba de entrar en raw mode.
+    assert_eq!(
+        unsafe { libc::kill(tui.child.id() as i32, libc::SIGTERM) },
+        0
+    );
+    let deadline = Instant::now() + LIMIT;
+    loop {
+        tui.pump();
+        if tui.child.try_wait().unwrap().is_some() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "SIGTERM dejó la terminal abierta: {}",
+            tui.text()
+        );
+    }
+    for _ in 0..4 {
+        tui.pump();
+    }
+    let after = attributes(&tui.slave);
+    assert_eq!(
+        (
+            after.c_iflag,
+            after.c_oflag,
+            after.c_cflag,
+            after.c_lflag,
+            after.c_cc
+        ),
+        (
+            tui.before.c_iflag,
+            tui.before.c_oflag,
+            tui.before.c_cflag,
+            tui.before.c_lflag,
+            tui.before.c_cc
+        ),
+        "SIGTERM debe restaurar termios antes de terminar"
+    );
+    let raw = String::from_utf8_lossy(&tui.history);
+    assert!(
+        raw.contains("\x1b[?1049h"),
+        "La prueba debe alcanzar la pantalla alternativa"
+    );
+    assert!(
+        raw.contains("\x1b[?1049l"),
+        "SIGTERM debe salir de la pantalla alternativa"
+    );
+    if raw.contains("\x1b[?25l") {
+        assert!(
+            raw.contains("\x1b[?25h"),
+            "SIGTERM debe restaurar el cursor"
+        );
+    }
     casa.no_provider();
 }

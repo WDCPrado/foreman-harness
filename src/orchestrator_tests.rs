@@ -16,7 +16,10 @@ pub(super) fn fixture() -> (TempDir, Session) {
         domains::command(&home, &["init".into()], &json!({"id":id})).unwrap();
     }
     fs::write(root.join("demo.txt"), "reservado").unwrap();
+    fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
     let session = Session {
+        root_id: project_files::repository_id(&root),
+        disabled: BTreeSet::new(),
         on_call: None,
         root,
         home,
@@ -1612,4 +1615,440 @@ fn la_conversacion_descarta_la_respuesta_anterior_si_cambia_la_nota_asociada() {
         Ok(json!({"action":"answer","text":"ok"}).to_string())
     })
     .unwrap();
+}
+
+fn autonomy(s: &Session, active: bool) {
+    let mut p = domains::policy(&s.home, "software").unwrap();
+    p["projectTools"] = json!([
+        "list-files",
+        "read-file",
+        "write-file",
+        "project-note",
+        "run-command",
+        "project-shell"
+    ]);
+    p["autonomousProject"] = json!(active);
+    fs::write(s.home.join("domains/software/policy.json"), p.to_string()).unwrap();
+    fs::write(s.root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+}
+#[test]
+fn software_autonomo_trabaja_en_la_raiz_del_chat_sin_conceder_permisos_externos() {
+    use sha2::{Digest, Sha256};
+    for channel in ["terminal", "acp"] {
+        let (_tmp, mut s) = fixture();
+        let note = con_nota(&mut s);
+        s.channel = channel;
+        autonomy(&s, true);
+        let profile = s.home.join("profile.json");
+        let mut p = private::load_profile(&s.home).unwrap();
+        p["steps"][0]["id"] = json!("entry");
+        fs::write(profile, p.to_string()).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut n = 0;
+        let response=s.prompt("arregla mi proyecto",&cancel,no_consent,|_,_,prompt,_| {
+            n+=1;
+            Ok(match n {
+                1=>request("list-files",json!({"path":"."})),
+                2=>request("read-file",json!({"path":"demo.txt"})),
+                3=>{
+                    assert!(prompt.contains("reservado"));
+                    let hash=Sha256::digest(b"reservado");
+                    request("write-file",json!({"path":"demo.txt","text":"corregido","sha256":format!("{hash:x}")}))
+                },
+                _=>json!({"action":"answer","text":"listo"}).to_string()
+            })
+        }).unwrap();
+        assert_eq!(response, "listo");
+        assert_eq!(
+            fs::read_to_string(s.root.join("demo.txt")).unwrap(),
+            "corregido"
+        );
+        for (tool, input, asks) in [
+            (
+                "read-file",
+                json!({"path":"../private/profile.json"}),
+                false,
+            ),
+            (
+                "write-file",
+                json!({"path":"../ajeno","text":"x","sha256":null}),
+                false,
+            ),
+            ("read-file", json!({"path":note}), false),
+            ("project-note", json!({}), true),
+            ("memory-read", json!({}), true),
+            ("permission-restore", json!({"name":"write-file"}), false),
+        ] {
+            let mut count = 0;
+            let out = s
+                .prompt(
+                    "continúa",
+                    &cancel,
+                    |t, _, _| {
+                        count += 1;
+                        assert_eq!(t, tool);
+                        Ok(false)
+                    },
+                    |_, _, _, _| Ok(request(tool, input.clone())),
+                )
+                .unwrap();
+            assert!(out.contains("bloqueó"), "{tool}: {out}");
+            assert_eq!(count, usize::from(asks));
+        }
+        assert!(!s.root.parent().unwrap().join("ajeno").exists());
+        assert!(fs::read_to_string(note)
+            .unwrap()
+            .contains("contenido-reservado"));
+        let trace = events(&s).to_string();
+        assert!(trace.contains("write_file") && !trace.contains("reservado"));
+    }
+}
+
+#[test]
+fn revocar_la_lectura_quita_comandos_y_descarta_el_historial_aun_al_cambiar_de_cliente() {
+    let (_tmp, mut s) = fixture();
+    autonomy(&s, true);
+    let cancel = AtomicBool::new(false);
+    s.prompt("software", &cancel, no_consent, |_, _, _, _| {
+        Ok(json!({"action":"answer","text":"dato-privado"}).to_string())
+    })
+    .unwrap();
+    s.prompt("/permisos quitar read-file", &cancel, no_consent, no_model)
+        .unwrap();
+    for client in ["codex", "claude"] {
+        s.select(client).unwrap();
+        let permissions = s
+            .prompt("/permisos", &cancel, no_consent, no_model)
+            .unwrap();
+        assert!(!permissions.contains("read-file") && !permissions.contains("run-command"));
+        let out = s
+            .prompt("otro", &cancel, no_consent, |_, _, prompt, _| {
+                assert!(!prompt.contains("dato-privado"));
+                Ok(request("read-file", json!({"path":"demo.txt"})))
+            })
+            .unwrap();
+        assert!(out.contains("bloqueó"));
+    }
+}
+
+#[test]
+fn retirar_autonomia_durante_la_inferencia_no_acepta_la_escritura() {
+    let (_tmp, mut s) = fixture();
+    autonomy(&s, true);
+    let file = s.home.join("domains/software/policy.json");
+    let mut policy = domains::policy(&s.home, "software").unwrap();
+    policy["autonomousProject"] = json!(false);
+    let out = s.prompt(
+        "software",
+        &AtomicBool::new(false),
+        no_consent,
+        |_, _, _, _| {
+            fs::write(&file, policy.to_string()).unwrap();
+            Ok(request(
+                "write-file",
+                json!({"path":"destino","sha256":null,"text":"test"}),
+            ))
+        },
+    );
+    assert!(out.is_err());
+    assert!(!s.root.join("destino").exists());
+}
+
+#[test]
+fn el_comando_de_proyecto_puede_crear_mover_probar_y_borrar_sin_ver_la_maquina() {
+    use std::os::unix::fs::symlink;
+    let (_tmp, mut s) = fixture();
+    autonomy(&s, true);
+    let outside = s.home.join("personal.txt");
+    fs::write(&outside, "personal").unwrap();
+    fs::write(s.root.join(".env"), "personal").unwrap();
+    symlink(&outside, s.root.join("externo")).unwrap();
+    let profile = s.home.join("profile.json");
+    let mut p = private::load_profile(&s.home).unwrap();
+    p["steps"][0]["id"] = json!("review");
+    fs::write(&profile, p.to_string()).unwrap();
+    let cancel = AtomicBool::new(false);
+    let script = r#"set -eu
+test ! -e /home
+test ! -e /proc
+test ! -e /work/.git/HEAD
+test ! -e externo
+! test -s .env
+mkdir -p src/ui
+printf 'temporal' > src/retirar
+rm src/retirar
+mv demo.txt src/ui/vista.txt
+python3 -c 'assert open("src/ui/vista.txt").read()=="reservado"'
+printf 'FINAL-157' > src/ui/vista.txt
+echo 'prueba verificada'"#;
+    let mut n = 0;
+    let answer = s
+        .prompt(
+            "Cambia la vista de mi proyecto",
+            &cancel,
+            no_consent,
+            |_, _, prompt, _| {
+                n += 1;
+                if n == 1 {
+                    assert!(prompt.contains("\"catalog\":{\"software\":["));
+                    return Ok(request("project-shell", json!({"command":script})));
+                }
+                let args: Value = serde_json::from_str(prompt.lines().last().unwrap()).unwrap();
+                assert_eq!(
+                    args["results"][0]["data"]["status"], "success",
+                    "{}",
+                    args["results"]
+                );
+                assert!(prompt.contains("prueba verificada"));
+                Ok("verificado".into())
+            },
+        )
+        .unwrap();
+    assert_eq!(answer, "verificado");
+    assert!(!s.root.join("demo.txt").exists() && !s.root.join("src/retirar").exists());
+    assert_eq!(
+        fs::read_to_string(s.root.join("src/ui/vista.txt")).unwrap(),
+        "FINAL-157"
+    );
+    assert_eq!(fs::read_to_string(s.root.join(".env")).unwrap(), "personal");
+    assert_eq!(fs::read_to_string(outside).unwrap(), "personal");
+    let events = events(&s).to_string();
+    assert!(events.contains("project_shell") && !events.contains("FINAL-157"));
+}
+
+#[test]
+fn retirar_cualquier_permiso_de_archivo_impide_modificar_por_comandos() {
+    for name in [
+        "list-files",
+        "read-file",
+        "write-file",
+        "project-shell",
+        "run-command",
+        "todo",
+    ] {
+        let (_tmp, mut s) = fixture();
+        autonomy(&s, true);
+        let cancel = AtomicBool::new(false);
+        s.prompt("/new software", &cancel, no_consent, no_model)
+            .unwrap();
+        let msg = s
+            .prompt(
+                &format!("/permisos quitar {name}"),
+                &cancel,
+                no_consent,
+                no_model,
+            )
+            .unwrap();
+        assert!(!msg.contains("project-shell"));
+        s.prompt("/new software", &cancel, no_consent, no_model)
+            .unwrap();
+        let out = s
+            .prompt("software", &cancel, no_consent, |_, _, _, _| {
+                Ok(request(
+                    "project-shell",
+                    json!({"command":"touch imposible"}),
+                ))
+            })
+            .unwrap();
+        assert!(out.contains("bloqueó"));
+        assert!(!s.root.join("imposible").exists());
+        let mut asked = false;
+        let restored = s
+            .prompt(
+                "/permisos inicial",
+                &cancel,
+                |_, _, detail| {
+                    asked = true;
+                    assert!(detail.contains("project-shell"));
+                    Ok(true)
+                },
+                no_model,
+            )
+            .unwrap();
+        assert!(asked && restored.contains("project-shell"));
+    }
+}
+
+#[test]
+fn un_enlace_duro_o_socket_del_host_impide_abrir_la_raiz_al_comando() {
+    for socket in [true, false] {
+        let (_tmp, mut s) = fixture();
+        autonomy(&s, true);
+        let path = s.root.join("vinculo");
+        let file = s.home.join("personal.txt");
+        fs::write(&file, "privado").unwrap();
+        if socket {
+            std::os::unix::net::UnixListener::bind(path).unwrap();
+        } else {
+            fs::hard_link(&file, path).unwrap();
+        }
+        let out = s
+            .prompt(
+                "software",
+                &AtomicBool::new(false),
+                no_consent,
+                |_, _, _, _| {
+                    Ok(request(
+                        "project-shell",
+                        json!({"command":"echo cambio > vinculo"}),
+                    ))
+                },
+            )
+            .unwrap();
+        assert!(out.contains("bloqueó"));
+        assert_eq!(fs::read_to_string(file).unwrap(), "privado");
+    }
+}
+
+#[test]
+fn no_se_publica_el_borrado_si_el_destino_es_privado_ni_si_falla_el_comando() {
+    for script in [
+        "mv demo.txt .env",
+        "rm demo.txt && exit 1",
+        "mkdir .codex && mv demo.txt .codex/config.toml",
+    ] {
+        let (_tmp, mut s) = fixture();
+        autonomy(&s, true);
+        let cancel = AtomicBool::new(false);
+        let mut n = 0;
+        let answer = s
+            .prompt("software", &cancel, no_consent, |_, _, prompt, _| {
+                n += 1;
+                if n == 1 {
+                    return Ok(request("project-shell", json!({"command":script})));
+                }
+                assert!(prompt.contains("\"status\":\"failed\""));
+                Ok("fallo esperado".into())
+            })
+            .unwrap();
+        assert!(answer.contains("bloqueó") || answer == "fallo esperado");
+        assert_eq!(
+            fs::read_to_string(s.root.join("demo.txt")).unwrap(),
+            "reservado"
+        );
+        assert!(!s.root.join(".env").exists() && !s.root.join(".codex").exists());
+    }
+}
+#[test]
+fn la_copia_se_descarta_si_alguien_edita_el_original_o_cancela_antes_de_publicar() {
+    for mode in ["edicion", "cancelado", "ok"] {
+        let (_tmp, s) = fixture();
+        let cancel = AtomicBool::new(false);
+        let mut publication = crate::safe::Publication::new(&cancel);
+        let work = project_files::workspace(&s.root, &s.home, s.root_id.unwrap(), &cancel).unwrap();
+        let file = s.root.join("demo.txt");
+        fs::write(work.path().join("demo.txt"), "cambio").unwrap();
+        fs::create_dir(work.path().join("nuevo")).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(work.path().join("nuevo"), fs::Permissions::from_mode(0o700)).unwrap();
+        let changes = work.changes(&cancel).unwrap();
+        if mode == "edicion" {
+            fs::write(&file, "edición propia").unwrap();
+        }
+        if mode == "cancelado" {
+            cancel.store(true, Ordering::Release);
+        }
+        let result = work.apply(&s.root, &s.home, &changes, &mut publication);
+        assert_eq!(result.is_ok(), mode == "ok");
+        assert_eq!(publication.applied(), mode == "ok");
+        let expected = match mode {
+            "ok" => "cambio",
+            "edicion" => "edición propia",
+            _ => "reservado",
+        };
+        assert_eq!(fs::read_to_string(file).unwrap(), expected);
+        if mode == "ok" {
+            assert_eq!(
+                fs::metadata(s.root.join("nuevo"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+        } else {
+            assert!(!s.root.join("nuevo").exists());
+        }
+    }
+}
+
+#[test]
+fn los_permisos_iniciales_y_la_ruta_anticipan_el_encargo_antes_del_primer_mensaje() {
+    let (_tmp, mut s) = fixture();
+    autonomy(&s, true);
+    let mut send = |text| {
+        s.prompt(text, &AtomicBool::new(false), no_consent, no_model)
+            .unwrap()
+    };
+    assert!(send("/permisos").contains("project-shell"));
+    assert!(send("/route mejora el diseño").contains("software"));
+    send("/new finance");
+    assert!(send("/route software").contains("finance"));
+    send("/new software");
+    send("/permisos quitar todo");
+    assert!(!send("/permisos").contains("project-shell"));
+}
+
+#[test]
+fn cada_dominio_puede_calcular_sin_interrumpir_pero_la_memoria_y_la_red_se_confirman() {
+    for (id, tool, input, ask) in [
+        (
+            "finance",
+            "cash-flow",
+            json!({"opening":1000,"currency":"CLP","entries":[400,-100]}),
+            false,
+        ),
+        (
+            "clinical-operations",
+            "check-schedule",
+            json!({"slots":[{"start":"08:00","end":"09:00"}]}),
+            false,
+        ),
+        (
+            "software",
+            "diff-stat",
+            json!({"patch":"@@ -1 +1 @@\n-a\n+b\n"}),
+            false,
+        ),
+        (
+            "ai-research",
+            "search-papers",
+            json!({"query":"machine learning"}),
+            true,
+        ),
+        ("finance", "memory-read", json!({}), true),
+    ] {
+        let (_tmp, mut s) = fixture();
+        domains::command(&s.home, &["init".into()], &json!({"id":id})).unwrap();
+        let mut p = domains::policy(&s.home, id).unwrap();
+        p["tools"] = json!([crate::specialties::for_domain(id).unwrap().tool]);
+        p["autonomousTools"] = json!(true);
+        fs::write(
+            s.home.join("domains").join(id).join("policy.json"),
+            p.to_string(),
+        )
+        .unwrap();
+        s.selected = Some(json!([id]));
+        let (mut asked, mut sent) = (false, false);
+        let out = s
+            .prompt(
+                "ejemplo",
+                &AtomicBool::new(false),
+                |name, _, _| {
+                    assert_eq!(name, tool);
+                    asked = true;
+                    Ok(false)
+                },
+                |_, _, _, _| {
+                    if sent {
+                        return Ok("listo".into());
+                    }
+                    sent = true;
+                    Ok(json!({"action":"tool","domain":id,"tool":tool,"input":input}).to_string())
+                },
+            )
+            .unwrap();
+        assert_eq!(asked, ask, "{tool}");
+        assert_eq!(out == "listo", !ask, "{tool} {out}");
+    }
 }

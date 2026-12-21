@@ -104,7 +104,8 @@ fn groups(
                 "create" | "start" | "complete" | "artifact" | "decision" | "reopen" | "test"
                 | "workspace" | "sync" | "block" | "domains" | "run" | "run_count_bytes"
                 | "acp_prompt" | "acp_model" | "acp_tool" | "acp_permission" | "list_files"
-                | "project_note" | "read_file" | "write_file" | "memory" | "memory_read"
+                | "project_note" | "read_file" | "write_file" | "run_command" | "project_shell"
+                | "permission_restore" | "permission_remove" | "memory" | "memory_read"
                 | "memory_propose" | "memory_approve" => s,
                 name if crate::specialties::known_action(name) => name,
                 _ => "unknown",

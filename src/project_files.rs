@@ -1506,6 +1506,21 @@ mod tests {
     }
 }
 
+/// Los permisos automáticos requieren una raíz Git real. No se ejecuta git
+/// ni se cargan su configuración o sus hooks. Fijamos la identidad del directorio.
+pub fn repository_id(root: &Path) -> Option<(u64, u64)> {
+    let project = Project::open(root).ok()?;
+    let meta = project.root.metadata().ok()?;
+    let git = open_at(&project.root, ".git", libc::O_DIRECTORY | libc::O_RDONLY);
+    if let Ok(dir) = git {
+        let head = open_at(&dir, "HEAD", libc::O_PATH).ok()?.metadata().ok()?;
+        regular(&head).ok()?;
+    } else {
+        linked_clone(&project, root)?;
+    }
+    Some((meta.dev(), meta.ino()))
+}
+
 /// Solo la política local elige la nota. Un worktree debe estar registrado en
 /// ambos sentidos por el clon autorizado. Nunca se consulta la URL de origin.
 pub fn project_index(root: &Path, policy: &Value, client: &str) -> Option<String> {
@@ -1519,11 +1534,16 @@ pub fn project_index(root: &Path, policy: &Value, client: &str) -> Option<String
     if let Some(id) = map.get(root.to_str()?) {
         return id.as_str().map(str::to_owned);
     }
+    map.get(linked_clone(&project, root)?.to_str()?)?
+        .as_str()
+        .map(str::to_owned)
+}
+
+fn linked_clone(project: &Project, root: &Path) -> Option<std::path::PathBuf> {
     let pointer = read_text(&project.root, ".git").ok()?.0;
     let link = Path::new(pointer.trim_end().strip_prefix("gitdir: ")?);
     let key = link.file_name()?.to_str()?;
     let clone = link.ancestors().nth(3)?;
-    let id = map.get(clone.to_str()?)?.as_str()?;
     if !clone.is_absolute() || link != clone.join(".git/worktrees").join(key) {
         return None;
     }
@@ -1535,7 +1555,7 @@ pub fn project_index(root: &Path, policy: &Value, client: &str) -> Option<String
     )
     .ok()?;
     let back = read_text(&dir, "gitdir").ok()?.0;
-    (Path::new(back.trim_end()) == root.join(".git")).then(|| id.to_owned())
+    (Path::new(back.trim_end()) == root.join(".git")).then(|| clone.to_owned())
 }
 
 pub fn read_index(vault: &Path, id: &str) -> Result<Value> {
@@ -1588,3 +1608,7 @@ mod project_index_tests {
         assert_eq!(project_index(&root, &p, "claude"), None);
     }
 }
+
+#[path = "project_workspace.rs"]
+mod project_workspace;
+pub use project_workspace::{workspace, Workspace};

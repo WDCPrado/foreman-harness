@@ -636,7 +636,7 @@ fn linear_agent_entrega_fragmento_sin_configuracion_ni_eof() {
     let out: Value = serde_json::from_slice(&fs::read(stdout).unwrap()).unwrap();
     assert_eq!(
         out,
-        json!({"targets":{"foreman":{"backend":"acp","executable":"~/.local/bin/fh","args":["acp"]}}})
+        json!({"targets":{"Foreman":{"backend":"acp","executable":"~/.local/bin/fh","args":["acp"]}}})
     );
     assert_eq!(
         fs::read_to_string(config_file).unwrap(),
@@ -896,5 +896,377 @@ fn mcp_descarta_destinos_ajenos_duplicados_o_sin_autenticacion() {
             .prompt(&new["sessionId"], "/mcp")
             .contains("no tiene servidores"));
     }
+    casa.no_provider();
+}
+// FH-027: IDs de protocolo estables; nombres que ve la persona en ambos selectores.
+#[test]
+fn fh027_ambas_listas_de_sesion_muestran_foreman_con_ids_internos() {
+    let casa = Casa::new(Some(&["codex", "claude"]));
+    let mut acp = Acp::start(&casa);
+    acp.initialize();
+    let result = acp.session(&casa);
+    assert_eq!(
+        restricciones_modelos(&["codex", "claude"], &result),
+        Vec::<&str>::new()
+    );
+    let options = result["configOptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|option| option["id"] == "model")
+        .unwrap();
+    for (id, name) in [("codex", "Foreman Codex"), ("claude", "Foreman Claude")] {
+        for (list, key) in [
+            (&options["options"], "value"),
+            (&result["models"]["availableModels"], "modelId"),
+        ] {
+            let entry = list
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry[key] == id)
+                .unwrap();
+            assert_eq!(entry["name"], name, "Nombre visible del selector: {result}");
+        }
+    }
+    casa.no_provider();
+}
+
+// FH-027 · tabla independiente del producto (sin objetivo de optimización):
+// consulta/quitar: 0 solicitudes; permitir/inicial que añaden: 1 solicitud;
+// rechazar/cancelar/revocar política antes de responder: no restablece;
+// aprobar: solo restablece lo incluido en projectTools, en esta conversación.
+// Toda transición conserva los bytes de política salvo revocación externa explícita.
+fn fh027_restricciones_acceso(
+    debe_leer: bool,
+    texto: &str,
+    solicitudes: usize,
+    esperadas: usize,
+    politica_intacta: bool,
+) -> Vec<&'static str> {
+    let mut errores = Vec::new();
+    if texto.contains("read-file") != debe_leer {
+        errores.push("El catálogo no refleja el acceso de esta conversación");
+    }
+    if solicitudes != esperadas {
+        errores.push("La ampliación requiere una única confirmación y quitar ninguna");
+    }
+    if !politica_intacta {
+        errores.push("El chat no puede escribir la política");
+    }
+    errores
+}
+
+#[test]
+fn fh027_modelo_accesos_de_conversacion() {
+    for (leer, texto, solicitudes, esperadas) in [
+        (true, "software · list-files, read-file", 0, 0),
+        (false, "software · list-files", 0, 0),
+        (true, "software · list-files, read-file", 1, 1),
+        (false, "software · list-files", 1, 1),
+    ] {
+        assert_eq!(
+            fh027_restricciones_acceso(leer, texto, solicitudes, esperadas, true),
+            Vec::<&str>::new()
+        );
+    }
+    assert_eq!(
+        fh027_restricciones_acceso(false, "read-file", 2, 1, false),
+        vec![
+            "El catálogo no refleja el acceso de esta conversación",
+            "La ampliación requiere una única confirmación y quitar ninguna",
+            "El chat no puede escribir la política"
+        ]
+    );
+}
+
+fn fh027_casa_software() -> Casa {
+    let casa = Casa::new(Some(&["codex", "claude"]));
+    casa.domain("software", "programar");
+    archivo(
+        &casa.data.join("domains/software/policy.json"),
+        &json!({"memory":{"readers":["cli"],"proposers":["cli"],"writers":["cli"]},
+            "tools":[],"projectTools":["list-files","read-file"]})
+        .to_string(),
+    );
+    casa
+}
+
+fn fh027_pedir(acp: &mut Acp, session: &Value, texto: &str) -> u64 {
+    acp.id += 1;
+    let id = acp.id;
+    acp.send(json!({"jsonrpc":"2.0","id":id,"method":"session/prompt",
+        "params":{"sessionId":session,"prompt":[{"type":"text","text":texto}]}}));
+    id
+}
+
+fn fh027_confirmacion(acp: &mut Acp, session: &Value, texto: &str) -> (u64, Value) {
+    let id = fh027_pedir(acp, session, texto);
+    let deadline = Instant::now() + LIMIT;
+    loop {
+        let evento = acp.next(deadline);
+        if evento["method"] == "session/request_permission" {
+            assert_eq!(evento["params"]["sessionId"], *session);
+            assert!(
+                evento["id"].is_string(),
+                "La confirmación tiene ID propio: {evento}"
+            );
+            assert_ne!(evento["id"], json!(id));
+            let opciones = evento["params"]["options"].as_array().unwrap();
+            assert_eq!(
+                opciones
+                    .iter()
+                    .filter(|v| v["optionId"] == "allow-once")
+                    .count(),
+                1
+            );
+            assert_eq!(
+                opciones
+                    .iter()
+                    .filter(|v| v["optionId"] == "reject")
+                    .count(),
+                1
+            );
+            // No debe terminar ni solicitar otro permiso antes de la decisión.
+            assert!(
+                matches!(
+                    acp.lines.recv_timeout(Duration::from_millis(100)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ),
+                "El turno no esperó la decisión"
+            );
+            return (id, evento);
+        }
+        assert!(
+            evento.get("id").is_none(),
+            "Terminó sin confirmación ACP: {evento}"
+        );
+        assert_eq!(evento["method"], "session/update", "{evento}");
+    }
+}
+
+fn fh027_decidir(acp: &mut Acp, pregunta: &Value, opcion: &str) {
+    acp.send(json!({"jsonrpc":"2.0","id":pregunta["id"],
+        "result":{"outcome":{"outcome":"selected","optionId":opcion}}}));
+}
+
+fn fh027_terminar(acp: &mut Acp, session: &Value, id: u64, motivo: &str) {
+    let deadline = Instant::now() + LIMIT;
+    loop {
+        let evento = acp.next(deadline);
+        assert_ne!(
+            evento["method"], "session/request_permission",
+            "Pidió confirmación dos veces: {evento}"
+        );
+        if evento.get("id").is_some() {
+            assert_eq!(evento["id"], id);
+            assert_eq!(evento["result"]["stopReason"], motivo, "{evento}");
+            return;
+        }
+        assert_eq!(evento["method"], "session/update");
+        assert_eq!(evento["params"]["sessionId"], *session);
+    }
+}
+
+#[test]
+fn fh027_new_software_y_permisos_muestran_las_herramientas_configuradas() {
+    let casa = fh027_casa_software();
+    let politica = casa.data.join("domains/software/policy.json");
+    let antes = fs::read(&politica).unwrap();
+    let mut acp = Acp::start(&casa);
+    acp.initialize();
+    let id = acp.session(&casa)["sessionId"].clone();
+    for comando in ["/new software", "/permisos"] {
+        let texto = acp.prompt(&id, comando);
+        assert_eq!(
+            fh027_restricciones_acceso(true, &texto, 0, 0, fs::read(&politica).unwrap() == antes),
+            Vec::<&str>::new(),
+            "{comando}: {texto}"
+        );
+        assert!(texto.contains("list-files"), "{texto}");
+        assert!(
+            !texto.contains("write-file"),
+            "No habilita herramientas no configuradas: {texto}"
+        );
+    }
+    casa.no_provider();
+}
+
+#[test]
+fn fh027_quitar_oculta_solo_en_esta_conversacion_sin_confirmacion() {
+    let casa = fh027_casa_software();
+    let politica = casa.data.join("domains/software/policy.json");
+    let antes = fs::read(&politica).unwrap();
+    let mut acp = Acp::start(&casa);
+    acp.initialize();
+    let uno = acp.session(&casa)["sessionId"].clone();
+    let otro = acp.session(&casa)["sessionId"].clone();
+    acp.prompt(&uno, "/new software");
+    acp.prompt(&otro, "/new software");
+    acp.prompt(&uno, "/permisos quitar read-file");
+    for (session, disponible) in [(&uno, false), (&otro, true)] {
+        let texto = acp.prompt(session, "/permisos");
+        assert_eq!(
+            fh027_restricciones_acceso(
+                disponible,
+                &texto,
+                0,
+                0,
+                fs::read(&politica).unwrap() == antes
+            ),
+            Vec::<&str>::new(),
+            "{texto}"
+        );
+        assert!(
+            texto.contains("list-files"),
+            "Quitar una no retira las demás: {texto}"
+        );
+    }
+    casa.no_provider();
+}
+
+#[test]
+fn fh027_permitir_solo_restablece_tras_aprobar_y_negar_conserva_la_restriccion() {
+    for opcion in ["reject", "allow-once"] {
+        let casa = fh027_casa_software();
+        let politica = casa.data.join("domains/software/policy.json");
+        let antes = fs::read(&politica).unwrap();
+        let mut acp = Acp::start(&casa);
+        acp.initialize();
+        let id = acp.session(&casa)["sessionId"].clone();
+        acp.prompt(&id, "/new software");
+        acp.prompt(&id, "/permisos quitar read-file");
+        let (turno, pregunta) = fh027_confirmacion(&mut acp, &id, "/permisos permitir read-file");
+        assert_eq!(fs::read(&politica).unwrap(), antes);
+        casa.no_provider();
+        fh027_decidir(&mut acp, &pregunta, opcion);
+        fh027_terminar(&mut acp, &id, turno, "end_turn");
+        let texto = acp.prompt(&id, "/permisos");
+        assert_eq!(
+            fh027_restricciones_acceso(
+                opcion == "allow-once",
+                &texto,
+                1,
+                1,
+                fs::read(&politica).unwrap() == antes
+            ),
+            Vec::<&str>::new(),
+            "{opcion}: {texto}"
+        );
+        casa.no_provider();
+    }
+}
+
+#[test]
+fn fh027_inicial_confirma_solo_si_restablece_accesos() {
+    let casa = fh027_casa_software();
+    let politica = casa.data.join("domains/software/policy.json");
+    let antes = fs::read(&politica).unwrap();
+    let mut acp = Acp::start(&casa);
+    acp.initialize();
+    let id = acp.session(&casa)["sessionId"].clone();
+    acp.prompt(&id, "/new software");
+    acp.prompt(&id, "/permisos inicial"); // Sin ampliación: sin petición ACP.
+    for opcion in ["reject", "allow-once"] {
+        acp.prompt(&id, "/permisos quitar read-file");
+        acp.prompt(&id, "/permisos quitar list-files");
+        let (turno, pregunta) = fh027_confirmacion(&mut acp, &id, "/permisos inicial");
+        fh027_decidir(&mut acp, &pregunta, opcion);
+        fh027_terminar(&mut acp, &id, turno, "end_turn");
+        let texto = acp.prompt(&id, "/permisos");
+        assert_eq!(
+            fh027_restricciones_acceso(
+                opcion == "allow-once",
+                &texto,
+                1,
+                1,
+                fs::read(&politica).unwrap() == antes
+            ),
+            Vec::<&str>::new(),
+            "{texto}"
+        );
+        assert_eq!(
+            texto.contains("list-files"),
+            opcion == "allow-once",
+            "{texto}"
+        );
+    }
+    casa.no_provider();
+}
+
+#[test]
+fn fh027_permitir_no_incluidos_no_pide_permiso_ni_habilita_programas() {
+    let casa = fh027_casa_software();
+    let politica = casa.data.join("domains/software/policy.json");
+    let antes = fs::read(&politica).unwrap();
+    let mut acp = Acp::start(&casa);
+    acp.initialize();
+    let id = acp.session(&casa)["sessionId"].clone();
+    acp.prompt(&id, "/new software");
+    for comando in [
+        "/permisos permitir write-file",
+        "/permisos permitir sh",
+        "/permisos permitir /bin/sh",
+    ] {
+        acp.prompt(&id, comando);
+        let texto = acp.prompt(&id, "/permisos");
+        assert_eq!(
+            fh027_restricciones_acceso(true, &texto, 0, 0, fs::read(&politica).unwrap() == antes),
+            Vec::<&str>::new(),
+            "{texto}"
+        );
+        assert!(
+            !texto.contains("write-file") && !texto.contains("/bin/sh"),
+            "{texto}"
+        );
+        casa.no_provider();
+    }
+}
+
+#[test]
+fn fh027_cancelar_mientras_espera_invalida_incluso_una_aprobacion_tardia() {
+    let casa = fh027_casa_software();
+    let politica = casa.data.join("domains/software/policy.json");
+    let antes = fs::read(&politica).unwrap();
+    let mut acp = Acp::start(&casa);
+    acp.initialize();
+    let id = acp.session(&casa)["sessionId"].clone();
+    acp.prompt(&id, "/new software");
+    acp.prompt(&id, "/permisos quitar read-file");
+    let (turno, pregunta) = fh027_confirmacion(&mut acp, &id, "/permisos permitir read-file");
+    acp.send(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":id}}));
+    fh027_terminar(&mut acp, &id, turno, "cancelled");
+    fh027_decidir(&mut acp, &pregunta, "allow-once");
+    let texto = acp.prompt(&id, "/permisos");
+    assert_eq!(
+        fh027_restricciones_acceso(false, &texto, 1, 1, fs::read(&politica).unwrap() == antes),
+        Vec::<&str>::new(),
+        "{texto}"
+    );
+    casa.no_provider();
+}
+
+#[test]
+fn fh027_revocar_politica_durante_confirmacion_impide_restaurar_con_aprobacion() {
+    let casa = fh027_casa_software();
+    let politica = casa.data.join("domains/software/policy.json");
+    let mut acp = Acp::start(&casa);
+    acp.initialize();
+    let id = acp.session(&casa)["sessionId"].clone();
+    acp.prompt(&id, "/new software");
+    acp.prompt(&id, "/permisos quitar read-file");
+    let (turno, pregunta) = fh027_confirmacion(&mut acp, &id, "/permisos permitir read-file");
+    let mut revocada: Value = serde_json::from_slice(&fs::read(&politica).unwrap()).unwrap();
+    revocada["projectTools"] = json!(["list-files"]);
+    archivo(&politica, &revocada.to_string());
+    let antes = fs::read(&politica).unwrap();
+    fh027_decidir(&mut acp, &pregunta, "allow-once");
+    fh027_terminar(&mut acp, &id, turno, "end_turn");
+    let texto = acp.prompt(&id, "/permisos");
+    assert_eq!(
+        fh027_restricciones_acceso(false, &texto, 1, 1, fs::read(&politica).unwrap() == antes),
+        Vec::<&str>::new(),
+        "{texto}"
+    );
     casa.no_provider();
 }

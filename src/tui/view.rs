@@ -128,7 +128,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, v: &View<'_>) -> usize {
         ];
         append(
             &mut lines,
-            "Foreman elige los dominios y te pide permiso para usar cada herramienta.",
+            "Foreman elige los dominios. Consulta los accesos del chat con /permisos.",
             width,
             Style::default(),
         );
@@ -218,7 +218,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, v: &View<'_>) -> usize {
     } else if v.menu.is_some() {
         "↑/↓ elegir · Enter confirmar · Esc cerrar"
     } else if v.busy || v.cancelling {
-        "Esc cancelar · Ctrl+C cancelar · PgUp/PgDn historial"
+        "Esc cancelar · Ctrl+C cancelar · Ctrl+D salir · PgUp/PgDn historial"
     } else if width >= 76 {
         "Enter enviar · Alt+Enter salto · Ctrl+K cliente · Ctrl+R encargos\nPgUp/PgDn historial · /help · Ctrl+D salir"
     } else if width >= 48 {
@@ -238,8 +238,7 @@ fn header(frame: &mut Frame<'_>, area: Rect, v: &View<'_>) {
         frame.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled("F ", accent()),
-                Span::styled("Foreman", strong()),
-                Span::styled(format!("  {}", clean(v.client)), muted()),
+                Span::styled(clean(v.client), strong()),
             ])),
             area,
         );
@@ -256,10 +255,7 @@ fn header(frame: &mut Frame<'_>, area: Rect, v: &View<'_>) {
     let text_x = area.x + area.width.min(4);
     let text_w = area.width.saturating_sub(4);
     frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled("Foreman", strong()),
-            Span::styled(format!("  /  {}", clean(v.client)), muted()),
-        ])),
+        Paragraph::new(Span::styled(clean(v.client), strong())),
         Rect::new(text_x, area.y, text_w, 1),
     );
     let context = [
@@ -420,7 +416,7 @@ mod tests {
 
     fn view<'a>() -> View<'a> {
         View {
-            client: "codex",
+            client: "Foreman Codex",
             work: Some("FH-026"),
             step: Some("implement"),
             domains: &[],
@@ -453,7 +449,7 @@ mod tests {
         for expected in [
             "Foreman",
             "FH-026",
-            "codex",
+            "Foreman Codex",
             "¿En qué trabajamos?",
             "/models",
             "/new",

@@ -26,7 +26,7 @@ Persona
         ├── Codex o Claude bajo Bubblewrap → coordinación y subtareas del mismo cliente
         ├── Estado y permisos → autorización o rechazo → historial local
         ├── Memoria del dominio → propuesta → aprobación
-        ├── Archivos → política de software y permiso por operación
+        ├── Proyecto activo → accesos del chat y comandos aislados
         ├── Herramientas de dominio → cálculos locales o consulta autorizada a Crossref
         └── count-bytes → NVIDIA OpenShell → resultado comprobado
                  ↓
@@ -60,11 +60,11 @@ fh context '{"work":"P-2"}'
 
 Sustituye `P-2` por un ID de la lista. Para que los recordatorios y las comprobaciones de archivos usen el proyecto correcto, trabaja desde su carpeta. En el chat de Foreman usa `/status`, `/route Revisar el presupuesto de la clínica`, `/work P-2` y `/help`. Con un perfil y una terminal interactiva, `fh` abre [Ratatui](docs/linear-acp.md#interfaz-de-terminal). Sin perfil mantiene la entrevista inicial. Con el perfil configurado y la entrada o salida redirigida mantiene el listado JSON.
 
-En la interfaz, **Ctrl+K** elige cliente, **Ctrl+R** retoma un encargo de la carpeta y **Esc** cancela el turno o rechaza la solicitud visible. Escribe `/permisos` para consultar el acceso del cliente. Cada operación requiere su propia confirmación.
+En la interfaz, **Ctrl+K** elige cliente, **Ctrl+R** retoma un encargo de la carpeta y **Esc** cancela el turno o rechaza la solicitud visible. Escribe `/permisos` para ver qué puede hacer el cliente sin preguntarte. Con [autonomía de proyecto](docs/linear-acp.md#autonomía-de-proyecto), Software puede explorar, editar y probar el repositorio activo en cualquier etapa. Para dejar el chat en modo de lectura sobre el proyecto, usa `/permisos quitar write-file`. Para recuperar los permisos iniciales, usa `/permisos inicial` y confirma.
 
 ### Desde el teléfono con Linear
 
-Registra una vez [Foreman como agente ACP](docs/linear-acp.md) en la máquina conectada. Abre **Workbench → New chat → Code → Local**, elige la máquina, el repositorio y **foreman**. Puedes retomar la sesión desde el teléfono mientras el equipo esté disponible. No necesitas abrir puertos públicos.
+Registra una vez [Foreman como agente ACP](docs/linear-acp.md) en la máquina conectada. Abre **Workbench → New chat → Code → Local**, elige la máquina, el repositorio y **Foreman**. Puedes retomar la sesión desde el teléfono mientras el equipo esté disponible. No necesitas abrir puertos públicos.
 
 La terminal y ACP comparten el mismo motor. Eliges Codex o Claude y Foreman [asigna los modelos por tarea](docs/linear-acp.md#modelos-por-tarea) dentro de ese cliente. Escribe `/models` para consultar las asignaciones. La [guía de uso](docs/linear-acp.md) explica el aislamiento, qué datos llegan al proveedor y cómo revisar cada operación.
 

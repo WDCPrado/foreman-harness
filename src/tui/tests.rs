@@ -127,3 +127,150 @@ fn eval_solo_lee_el_ultimo_informe_y_no_abre_un_turno() {
     );
     assert!(app.turn.is_none() && app.context.work.is_none());
 }
+
+// Tabla de decisión durante un turno: Ctrl+D cancela y sale; Esc/Ctrl+C
+// cancelan y conservan la TUI. Una confirmación pendiente nunca se aprueba al salir.
+fn restricciones_cancelacion(
+    debe_salir: bool,
+    sale: bool,
+    cancelado: bool,
+    permiso_pendiente: bool,
+) -> Vec<&'static str> {
+    let mut violaciones = Vec::new();
+    if debe_salir != sale {
+        violaciones.push("La tecla debe respetar la decisión de salir o continuar");
+    }
+    if !cancelado {
+        violaciones.push("El turno debe quedar cancelado");
+    }
+    if permiso_pendiente {
+        violaciones.push("No debe quedar una confirmación pendiente");
+    }
+    violaciones
+}
+
+#[test]
+fn modelo_cancelar_un_turno_y_decidir_si_la_terminal_sale() {
+    if restricciones_cancelacion(true, true, true, false) != Vec::<&str>::new()
+        || restricciones_cancelacion(false, false, true, false) != Vec::<&str>::new()
+        || restricciones_cancelacion(true, false, false, true)
+            != vec![
+                "La tecla debe respetar la decisión de salir o continuar",
+                "El turno debe quedar cancelado",
+                "No debe quedar una confirmación pendiente",
+            ]
+    {
+        panic!("Modelo de cancelación inválido");
+    }
+}
+
+#[test]
+fn ctrl_d_cancela_el_turno_y_sale_mientras_escape_y_ctrl_c_permiten_seguir() {
+    for (code, modifiers, debe_salir) in [
+        (KeyCode::Char('d'), KeyModifiers::CONTROL, true),
+        (KeyCode::Char('c'), KeyModifiers::CONTROL, false),
+        (KeyCode::Esc, KeyModifiers::NONE, false),
+    ] {
+        let (_tmp, session) = fixture();
+        let mut app = App::new(session);
+        app.turn = Some(Turn::start(
+            app.session.take().unwrap(),
+            "software".into(),
+            |_, _, _, cancel| {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while !cancel.load(Ordering::Acquire) && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                anyhow::bail!("Turno cancelado")
+            },
+        ));
+        wait_for(&mut app, |a| a.calls == 1);
+        let sale = app.handle(Event::Key(KeyEvent::new(code, modifiers)), 5);
+        assert_eq!(
+            restricciones_cancelacion(
+                debe_salir,
+                sale,
+                app.turn.as_ref().unwrap().cancel.load(Ordering::Acquire),
+                app.permission.is_some(),
+            ),
+            Vec::<&str>::new(),
+        );
+        wait_for(&mut app, |a| a.turn.is_none());
+        assert!(app.session.is_some());
+        assert!(app.log.last().unwrap().1.contains("cancelado"));
+    }
+}
+
+#[test]
+fn ctrl_d_sale_y_rechaza_la_confirmacion_pendiente_durante_el_turno() {
+    let (_tmp, mut session) = fixture();
+    session.selected = Some(json!(["software"]));
+    let mut app = App::new(session);
+    app.turn = Some(Turn::start(
+        app.session.take().unwrap(),
+        "software".into(),
+        |_, _, _, _| {
+            Ok(
+                json!({"action":"tool","tool":"memory-read","domain":"software","input":{}})
+                    .to_string(),
+            )
+        },
+    ));
+    wait_for(&mut app, |a| a.permission.is_some());
+    let cancel = app.turn.as_ref().unwrap().cancel.clone();
+    let sale = app.handle(
+        Event::Key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL)),
+        5,
+    );
+    assert_eq!(
+        restricciones_cancelacion(
+            true,
+            sale,
+            cancel.load(Ordering::Acquire),
+            app.permission.is_some(),
+        ),
+        Vec::<&str>::new(),
+    );
+    assert!(app.input.text.is_empty());
+    wait_for(&mut app, |a| a.turn.is_none());
+    assert_eq!(app.calls, 1);
+    assert!(app.session.is_some());
+}
+
+#[test]
+fn permisos_con_argumentos_abre_un_turno_y_la_consulta_sigue_local() {
+    let (_tmp, session) = fixture();
+    let mut app = App::new(session);
+    app.command("/permisos");
+    assert!(app.turn.is_none() && app.session.is_some());
+    app.command("/permisos write-file");
+    assert!(app.turn.is_some() && app.session.is_none());
+    wait_for(&mut app, |a| a.turn.is_none());
+    assert_eq!(app.calls, 0);
+}
+
+#[test]
+fn permisos_con_argumentos_no_llama_inferencia() {
+    let (_tmp, session) = fixture();
+    let mut app = App::new(session);
+    app.turn = Some(Turn::start(
+        app.session.take().unwrap(),
+        "/permisos write-file".into(),
+        |_, _, _, _| panic!("Un comando de permisos nunca debe llamar inferencia"),
+    ));
+    wait_for(&mut app, |a| a.turn.is_none());
+    assert_eq!(app.calls, 0);
+}
+
+#[test]
+fn el_menu_muestra_labels_y_conserva_los_ids_en_los_comandos() {
+    let (_tmp, session) = fixture();
+    let mut app = App::new(session);
+    app.menu(false).unwrap();
+    let menu = app.menu.as_ref().unwrap();
+    for (label, command) in menu.options.iter().zip(&menu.commands) {
+        let id = command.strip_prefix("/model ").unwrap();
+        assert_eq!(label, client_label(id));
+    }
+    assert_eq!(app.view().client, "Foreman Codex");
+}

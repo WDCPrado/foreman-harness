@@ -1,7 +1,7 @@
 //! Interfaz de terminal. Cada mensaje usa la misma sesión que el chat y ACP.
 mod view;
 
-use super::{clients, terminal_session, Session};
+use super::{client_label, clients, terminal_session, Session};
 use crate::{acp, flow, safe};
 use anyhow::{ensure, Context, Result};
 use crossterm::{
@@ -266,9 +266,9 @@ impl App {
     fn view(&self) -> view::View<'_> {
         view::View {
             client: if self.client.is_empty() {
-                "sin cliente"
+                "Foreman · sin cliente"
             } else {
-                &self.client
+                client_label(&self.client)
             },
             work: self.context.work.as_deref(),
             step: self.context.step.as_deref(),
@@ -395,6 +395,10 @@ impl App {
                 .position(|id| id == &self.client)
                 .unwrap_or(0);
             let commands = options.iter().map(|id| format!("/model {id}")).collect();
+            let options = options
+                .iter()
+                .map(|id| client_label(id).to_owned())
+                .collect();
             self.menu = Some(Menu {
                 title: "Elegir cliente",
                 options,
@@ -473,8 +477,31 @@ impl App {
         Ok(())
     }
 
+    fn start_turn(&mut self, text: &str) {
+        self.push("Tú", text);
+        self.calls = 0;
+        self.elapsed = 0;
+        self.turn = Some(Turn::start(
+            self.session.take().unwrap(),
+            text.to_owned(),
+            crate::inference::generate,
+        ));
+    }
+
+    fn cancel_turn(&mut self) {
+        if let Some(turn) = &self.turn {
+            turn.cancel.store(true, Ordering::Release);
+            self.permission = None;
+            self.input = Editor::default();
+            self.scroll = 0;
+        }
+    }
+
     fn command(&mut self, command: &str) {
-        if self.local(command).is_err() {
+        let mut words = command.split_whitespace();
+        if words.next() == Some("/permisos") && words.next().is_some() {
+            self.start_turn(command);
+        } else if self.local(command).is_err() {
             self.push(
                 "Error",
                 "Foreman no pudo completar el comando. Revisa /help y /status.",
@@ -489,12 +516,9 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let quit = ctrl && matches!(key.code, KeyCode::Char('c' | 'd'));
         if quit || (key.code == KeyCode::Esc && self.permission.is_none() && self.turn.is_some()) {
-            if let Some(turn) = &self.turn {
-                turn.cancel.store(true, Ordering::Release);
-                self.permission = None;
-                self.input = Editor::default();
-                self.scroll = 0;
-                return false;
+            if self.turn.is_some() {
+                self.cancel_turn();
+                return ctrl && key.code == KeyCode::Char('d');
             }
             return quit;
         }
@@ -533,7 +557,7 @@ impl App {
                         if !sent {
                             "Solicitud vencida."
                         } else if accepted {
-                            "Autorización enviada para una sola operación."
+                            "Confirmación enviada para el alcance indicado."
                         } else {
                             "Solicitud rechazada."
                         },
@@ -575,14 +599,7 @@ impl App {
                         self.push("Motor", "Configura un cliente en fh setup --edit.");
                         self.input = draft;
                     } else {
-                        self.push("Tú", text);
-                        self.calls = 0;
-                        self.elapsed = 0;
-                        self.turn = Some(Turn::start(
-                            self.session.take().unwrap(),
-                            text.to_owned(),
-                            crate::inference::generate,
-                        ));
+                        self.start_turn(text);
                     }
                 }
             }
@@ -611,6 +628,39 @@ impl App {
     }
 }
 
+struct Shutdown {
+    requested: Arc<AtomicBool>,
+    handlers: Vec<signal_hook::SigId>,
+}
+
+impl Shutdown {
+    fn register() -> Result<Self> {
+        let mut shutdown = Self {
+            requested: Arc::new(AtomicBool::new(false)),
+            handlers: Vec::new(),
+        };
+        for signal in [
+            signal_hook::consts::SIGTERM,
+            signal_hook::consts::SIGHUP,
+            signal_hook::consts::SIGINT,
+        ] {
+            shutdown.handlers.push(signal_hook::flag::register(
+                signal,
+                shutdown.requested.clone(),
+            )?);
+        }
+        Ok(shutdown)
+    }
+}
+
+impl Drop for Shutdown {
+    fn drop(&mut self) {
+        for handler in self.handlers.drain(..) {
+            signal_hook::low_level::unregister(handler);
+        }
+    }
+}
+
 struct Restore;
 impl Drop for Restore {
     fn drop(&mut self) {
@@ -624,7 +674,9 @@ pub fn run(args: &[String]) -> Result<()> {
         io::stdin().is_terminal() && io::stdout().is_terminal(),
         "fh tui requiere una terminal interactiva (TTY)"
     );
+    let shutdown = Shutdown::register()?;
     let mut app = App::new(terminal_session(args)?);
+    // Restaurar antes de que App::drop espere al trabajador cancelado.
     let _restore = Restore;
     let mut terminal = ratatui::try_init()?;
     execute!(io::stdout(), EnableBracketedPaste)?;
@@ -634,10 +686,15 @@ pub fn run(args: &[String]) -> Result<()> {
         app.scroll = app.scroll.min(max);
         let page = (frame.area.height as usize).saturating_sub(15).max(1);
         loop {
+            if shutdown.requested.load(Ordering::Acquire) {
+                app.cancel_turn();
+                return Ok(());
+            }
             if app.update()? {
                 break;
             }
-            if app.turn.is_none() || event::poll(Duration::from_millis(50))? {
+            let timeout = if app.turn.is_some() { 50 } else { 100 };
+            if event::poll(Duration::from_millis(timeout))? {
                 if app.handle(event::read()?, page) {
                     return Ok(());
                 }
