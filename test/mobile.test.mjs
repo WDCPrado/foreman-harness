@@ -418,3 +418,17 @@ test('Una aprobación del teléfono solo responde al permiso del chat indicado',
     assert.deepEqual(restriccionesMobile(decision, result), []);
   }
 });
+
+test('Al entrar desde el teléfono se admiten filtros de proyectos, conversaciones y eventos', async (t) => {
+  const f = await fixture(t);
+  const token = await authorize(f);
+  for (const path of ['/api/project?archived=false', '/api/session?order=desc&limit=25&parentID=null',
+    '/api/event?types=session.updated&types=session.created', '/api/model?types=chat']) {
+    const result = await f.ask(path, { headers: basic(token) });
+    assert.deepEqual(restriccionesMobile('autorizar', result), [], path);
+  }
+  for (const path of ['/api/project?directory=/tmp', '/api/project?archived=once', '/api/session?order=desc&order=asc']) {
+    const result = await f.ask(path, { headers: basic(token) });
+    assert.deepEqual(restriccionesMobile('denegar', result), [], path);
+  }
+});
