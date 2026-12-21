@@ -29,7 +29,7 @@ mkdir "$stage/bin"
 for adapter in codex-acp claude-agent-acp; do
   entry="node_modules/@agentclientprotocol/$adapter/dist/index.js"
   [[ -f "$stage/$entry" ]] || fail "Falta $entry."
-  printf '#!/bin/sh\nexec /usr/bin/node /opt/foreman/%s "$@"\n' "$entry" > "$stage/bin/$adapter"
+  printf '#!/bin/sh\nexec /usr/bin/node "$(dirname "$0")/../%s" "$@"\n' "$entry" > "$stage/bin/$adapter"
   chmod 755 "$stage/bin/$adapter"
 done
 touch "$stage/.foreman"

@@ -1,5 +1,5 @@
 //! Un proceso ACP por conversación. El cliente lleva el historial y las decisiones.
-//! El único canal de operaciones sobre datos del host es el catálogo del encargo.
+//! Cada CLI conserva sus herramientas. El socket añade los servicios de Foreman.
 use super::*;
 use crate::attachments::{self, Reference};
 use std::{
@@ -277,6 +277,33 @@ fn check_selected_model(started: &Value, client: &str, requested: &str) -> Resul
     Ok(())
 }
 
+fn private_field(name: &str) -> bool {
+    let name = name.to_ascii_lowercase().replace(['-', '_'], "");
+    matches!(name.as_str(), "env" | "environment" | "headers" | "meta")
+        || [
+            "authorization",
+            "cookie",
+            "apikey",
+            "token",
+            "password",
+            "secret",
+            "credentials",
+            "privatekey",
+        ]
+        .iter()
+        .any(|suffix| name.ends_with(suffix))
+}
+
+fn has_private_input(value: &Value) -> bool {
+    match value {
+        Value::Object(fields) => fields
+            .iter()
+            .any(|(name, v)| private_field(name) || has_private_input(v)),
+        Value::Array(values) => values.iter().any(has_private_input),
+        _ => false,
+    }
+}
+
 // La confirmación es el único evento que muestra argumentos. No copiar
 // credenciales ni metadatos del adaptador al historial o a la actividad.
 fn permission_detail(call: &Value) -> Option<String> {
@@ -286,26 +313,15 @@ fn permission_detail(call: &Value) -> Option<String> {
     }
     let mut detail = title.to_owned();
     if let Some(input) = call.get("rawInput").filter(|v| !v.is_null()) {
-        let safe = [
-            "command",
-            "cmd",
-            "args",
-            "cwd",
-            "url",
-            "path",
-            "file_path",
-            "query",
-            "pattern",
-            "destination",
-        ];
-        let object = input.as_object()?;
-        for key in safe {
-            if let Some(value) = object.get(key) {
-                detail.push_str(&format!("\n{key} = {value}"));
+        // Los adaptadores pueden incorporar herramientas con argumentos nuevos.
+        // Los datos de autenticación y el entorno no forman parte de la aprobación.
+        for (key, value) in input.as_object()? {
+            if !private_field(key) {
+                if has_private_input(value) {
+                    return None;
+                }
+                detail.push_str(&format!("\n{} = {value}", json!(key)));
             }
-        }
-        if detail == title && !object.is_empty() {
-            return None;
         }
     }
     if detail == title
@@ -327,25 +343,14 @@ fn permission_detail(call: &Value) -> Option<String> {
 
 impl Bridge {
     fn start(turn: &mut Turn<'_>, context: InferenceContext) -> Result<Self> {
-        let dir = tempfile::Builder::new().prefix("fh-acp-").tempdir()?;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::Builder::new()
+            .prefix("fh-acp-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()?;
         let socket = dir.path().join("mcp.sock");
         let listener = UnixListener::bind(&socket)?;
         listener.set_nonblocking(true)?;
-        let client_tools = context.access.mode == crate::permission_mode::Mode::Cliente
-            && turn.session.session_connections();
-        let mut guide = domains::guide_text(&context.scope);
-        if client_tools {
-            guide.push_str("\n/work es temporal. Para consultar y modificar el proyecto real usa las herramientas MCP de Foreman.\n");
-        }
-        if !guide.is_empty() {
-            use std::os::unix::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(dir.path().join("guide.md"))?
-                .write_all(guide.as_bytes())?;
-        }
         let model = context.scope["models"]["coordinator"]
             .as_str()
             .context("Falta el modelo")?
@@ -354,8 +359,8 @@ impl Bridge {
             &turn.session.home,
             &turn.session.model,
             &model,
-            &socket,
-            client_tools,
+            &turn.session.root,
+            turn.job["work"].as_str().context("Falta el encargo")?,
         )?;
         let mut child = command
             .stdin(Stdio::piped())
@@ -386,25 +391,12 @@ impl Bridge {
         ensure!(hello["protocolVersion"] == 1, "Versión ACP incompatible");
         bridge.embedded_context =
             hello["agentCapabilities"]["promptCapabilities"]["embeddedContext"] == true;
-        // Codex recibe el servidor en CODEX_CONFIG junto con su modo de aprobación.
-        let mut new = json!({"cwd":"/work","mcpServers":[]});
+        let mut new = json!({"cwd":turn.session.root,"mcpServers":[
+            {"name":"foreman","command":"/usr/bin/socat",
+             "args":["STDIO",format!("UNIX-CONNECT:{}",socket.display())],"env":[]}
+        ]});
         if turn.session.model == "claude" {
-            new["mcpServers"] = json!([{"name":"foreman","command":"/usr/bin/socat",
-                "args":["STDIO","UNIX-CONNECT:/run/foreman.sock"],"env":[]}]);
-            new["_meta"] = json!({"claudeCode":{"options":{"model":model,
-                "permissionMode":"default",
-                "allowedTools":["mcp__foreman__*"],"allowDangerouslySkipPermissions":false}}});
-            if !client_tools {
-                new["_meta"]["claudeCode"]["options"]["tools"] = json!([
-                    "Agent",
-                    "TodoWrite",
-                    "TaskCreate",
-                    "TaskList",
-                    "TaskUpdate",
-                    "TaskGet",
-                    "ToolSearch"
-                ]);
-            }
+            new["_meta"] = json!({"claudeCode":{"options":{"model":model}}});
         }
         let started = bridge.request(turn, "session/new", new)?;
         check_selected_model(&started, &turn.session.model, &model)?;
@@ -550,6 +542,9 @@ impl Bridge {
                             fields.get("sessionUpdate").and_then(Value::as_str),
                             Some("tool_call" | "tool_call_update")
                         ) {
+                            if let Some(Value::String(title)) = fields.get_mut("title") {
+                                attachments::redact_links(title);
+                            }
                             fields.retain(|key, _| {
                                 matches!(
                                     key.as_str(),
@@ -581,11 +576,7 @@ impl Bridge {
                         .and_then(|o| o["optionId"].as_str());
                     let mut outcome = json!({"outcome":"cancelled"});
                     if let (Some(id), Some(detail)) = (once, detail) {
-                        if (turn.permit)(
-                            "native",
-                            "Permitir una vez en el cliente aislado",
-                            &detail,
-                        )? {
+                        if (turn.permit)("native", "Permitir una vez en el cliente", &detail)? {
                             outcome = json!({"outcome":"selected","optionId":id});
                         }
                     }
@@ -929,6 +920,20 @@ mod tests {
             assert!(info.contains(command) && !info.contains("privado"));
         }
         assert!(permission_detail(&json!({"title":"Bash"})).is_none());
+    }
+
+    #[test]
+    fn fh039_el_permiso_no_expone_credenciales_anidadas() {
+        for request in [
+            json!({"headers":{"Authorization":"Bearer FICTICIO"}}),
+            json!({"access_token":"FICTICIO"}),
+            json!({"refresh_token":"FICTICIO"}),
+            json!({"nested":[{"client_secret":"FICTICIO"}]}),
+            json!({"oauth":{"accessToken":"FICTICIO"}}),
+        ] {
+            let call = json!({"title":"Otro","rawInput":{"request":request}});
+            assert!(permission_detail(&call).is_none());
+        }
     }
 
     #[test]

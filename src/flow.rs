@@ -892,6 +892,18 @@ fn evaluate(home: &Path, db: &Connection, args: &[String]) -> Result<Value> {
     }
     report["hooks"] = json!(hooks);
     report["adapters"] = crate::adapters::check(home)?["adapters"].take();
+    if report["adapters"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|row| {
+            row["missing"].as_array().into_iter().flatten().any(|item| {
+                item == "shared-hooks.json" || item.as_str().is_some_and(|s| s.starts_with("hook:"))
+            })
+        })
+    {
+        report["recommendation"] = json!("review");
+    }
     crate::specialties::diagnostics(home, &mut report)?;
     if !args.is_empty() {
         use std::io::Write;

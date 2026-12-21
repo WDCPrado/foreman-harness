@@ -753,14 +753,29 @@ pub(crate) mod linux {
         }
     }
 
-    pub(crate) fn restrict_child(cmd: &mut Command) {
+    pub(crate) fn close_descriptors(cmd: &mut Command) {
         // Heredar únicamente stdin/out/err. No exponer sockets o ficheros del
         // proceso ACP aunque su creador haya olvidado FD_CLOEXEC.
         unsafe {
             cmd.pre_exec(|| {
-                if libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32) != 0 {
+                if libc::syscall(
+                    libc::SYS_close_range,
+                    3u32,
+                    u32::MAX,
+                    libc::CLOSE_RANGE_CLOEXEC,
+                ) != 0
+                {
                     return Err(std::io::Error::last_os_error());
                 }
+                Ok(())
+            });
+        }
+    }
+
+    fn restrict_child(cmd: &mut Command) {
+        close_descriptors(cmd);
+        unsafe {
+            cmd.pre_exec(|| {
                 let limit = libc::rlimit {
                     rlim_cur: 64 * 1024 * 1024,
                     rlim_max: 64 * 1024 * 1024,

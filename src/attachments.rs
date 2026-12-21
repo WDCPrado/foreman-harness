@@ -200,10 +200,16 @@ pub fn prepare(
             });
         }
         if let Some(meta) = item.get_mut("annotations").and_then(Value::as_object_mut) {
+            if let Some(audience) = meta.get("audience") {
+                ensure!(
+                    audience
+                        .as_array()
+                        .is_some_and(|roles| roles.iter().all(|r| r == "user" || r == "assistant")),
+                    Failure
+                );
+            }
             meta.retain(|key, value| match key.as_str() {
-                "audience" => value
-                    .as_array()
-                    .is_some_and(|roles| roles.iter().all(|r| r == "user" || r == "assistant")),
+                "audience" => true,
                 "priority" => value.is_number(),
                 _ => false,
             });

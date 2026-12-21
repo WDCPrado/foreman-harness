@@ -17,12 +17,13 @@ impl Session {
     pub(super) fn permissions(&self) -> Result<String> {
         let job = self.permission_job()?;
         let access = self.catalog(&job, &self.disabled)?;
-        let mut mode = format!("Permisos · {}", access.mode.label());
+        let mut mode = if self.native_enabled() {
+            "Permisos · Servicios de Foreman\nCada CLI gestiona sus propias herramientas, permisos y acceso a la red.".to_owned()
+        } else {
+            format!("Permisos · {}", access.mode.label())
+        };
         if self.disabled.contains("session-mcp") {
             mode.push_str("\nConexiones MCP de la sesión y descargas desactivadas.");
-            if access.mode == crate::permission_mode::Mode::Cliente {
-                mode.push_str("\nHerramientas nativas adicionales desactivadas.");
-            }
         }
         if self.work.is_none() && self.selected.is_none() && job["domains"] == json!([]) {
             return Ok(format!("{mode}\nSin encargo. Usa /new software y luego /permisos para consultar la política antes de empezar."));
@@ -35,7 +36,7 @@ impl Session {
                 job["step"].as_str().unwrap_or("vista previa sin etapa"),
                 if access.automatic.is_empty() {
                     "permiso por operación"
-                } else if access.autonomous {
+                } else if access.autonomous && !self.native_enabled() {
                     "autonomía en el repo activo"
                 } else {
                     "autonomía local"
@@ -85,12 +86,19 @@ impl Session {
                     "deshabilitado"
                 }
             };
-            lines.push(format!(
-                "Solo repo activo · listar {} · leer {} · editar {}",
-                state("list-files"),
-                state("read-file"),
-                state("write-file")
-            ));
+            if self.native_enabled() {
+                lines.push(format!(
+                    "Lectura de adjuntos del proyecto por Foreman · {}",
+                    state("read-file")
+                ));
+            } else {
+                lines.push(format!(
+                    "Solo repo activo · listar {} · leer {} · editar {}",
+                    state("list-files"),
+                    state("read-file"),
+                    state("write-file")
+                ));
+            }
             if access.note.is_some() {
                 lines.push(
                     "Notas técnicas del repositorio activo en la memoria de Software.".into(),
@@ -139,11 +147,21 @@ impl Session {
         let names = names_for(&base);
         let mut next = self.disabled.clone();
         let args = arg.split_whitespace().collect::<Vec<_>>();
+        let actions: &[&str] = if self.native_enabled() {
+            &["read-file"]
+        } else {
+            PROJECT_ACTIONS
+        };
         let restoring = match args.as_slice() {
+            ["quitar" | "permitir", name]
+                if PROJECT_ACTIONS.contains(name) && !actions.contains(name) =>
+            {
+                return Ok("En esta sesión el cliente gestiona los archivos y comandos. Ajusta ese permiso en el cliente.".into());
+            }
             ["quitar", "todo"] => {
                 // También las que puedan aparecer al cambiar de etapa, cliente o dominio.
                 next.extend(
-                    PROJECT_ACTIONS
+                    actions
                         .iter()
                         .copied()
                         .chain(crate::specialties::tool_names())
@@ -162,7 +180,7 @@ impl Session {
                 }
                 false
             }
-            ["quitar", name] if names.contains(*name) || PROJECT_ACTIONS.contains(name) => {
+            ["quitar", name] if names.contains(*name) || actions.contains(name) => {
                 next.insert((*name).to_owned());
                 false
             }
@@ -198,11 +216,7 @@ impl Session {
                 .collect::<Vec<_>>()
                 .join(", ");
             let native = if self.disabled.contains("session-mcp") && !next.contains("session-mcp") {
-                if after.mode == crate::permission_mode::Mode::Cliente {
-                    "Se reactivan los MCP de sesión, los adjuntos de Linear y las herramientas nativas del cliente. Estas últimas pueden usar la red sin confirmación de Foreman. "
-                } else {
-                    "Se reactivan los MCP de sesión y los adjuntos de Linear con confirmación por operación. "
-                }
+                "Se reactivan los MCP de sesión y los adjuntos de Linear con confirmación por operación. "
             } else {
                 ""
             };

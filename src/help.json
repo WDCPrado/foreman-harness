@@ -1,6 +1,6 @@
 {
   "pair": "Ejecuta cd ~/Projects && fh pair para elegir entre proyectos en OpenCode por Tailscale. Para compartir solo una carpeta, ejecuta fh pair allí. En el PC abre el proyecto con fh tui --opencode. Desde donde generaste el QR, fh pair --stop desconecta el teléfono y cierra las sesiones compartidas.",
-  "permisos": "fh permisos [preguntar|auto|full|cliente|politica]. Preferencia de este perfil para OpenCode, Toad, chat y Linear. En ACP nativo, cliente permite que cada CLI gestione sus herramientas y su red. /permisos muestra las acciones activas en el chat.",
+  "permisos": "fh permisos [preguntar|auto|full|politica]. Configura los servicios de Foreman. En sesiones nativas cada CLI conserva su configuración y sus permisos.",
   "tui": "fh tui [--opencode] [codex|claude]. Instala OpenCode con ./install-desktop.sh --opencode o Toad con ./install-desktop.sh. Cambia de cliente con el selector de la interfaz. /status muestra el cliente y /permisos los accesos",
   "chat": "Conversación en terminal con el mismo motor de ACP. fh chat [codex|claude], /help y /exit",
   "acp": "Agente opcional de Foreman por stdio para Linear. Usa fh linear agent para ver la configuración. Instala sesiones nativas con ./install-native.sh. Comandos del chat en /help",

@@ -222,33 +222,10 @@ fn object(properties: Value, required: &[&str]) -> Value {
 }
 
 fn definition(domain: &str, tool: &str, limit: Option<u64>) -> Option<(&'static str, Value)> {
-    let path = || json!({"type":"string","minLength":1,"maxLength":4096,"description":"Ruta relativa a la raíz del proyecto, hasta 4096 bytes."});
-    let command = |bytes: u64| json!({"type":"string","minLength":1,"maxLength":bytes,"description":format!("Comando no vacío de hasta {bytes} bytes UTF-8.")});
     Some(match tool {
         "guide" => (
             "Consulta la guía del dominio y las instrucciones de su especialidad antes de trabajar.",
             object(json!({}), &[]),
-        ),
-        "project-shell" => (
-            "Este es tu shell Bash para acceder al repositorio real. Explora, edita y ejecuta pruebas con rutas relativas en una copia aislada sin red. Foreman aplica los cambios al proyecto si el comando termina con éxito y descarta la copia si falla. Se excluyen .git, .env y dependencias instaladas. Usa /tmp para cachés y compilaciones.",
-            object(json!({"command":command(65536)}), &["command"]),
-        ),
-        "run-command" => (
-            "Ejecuta un comando sin red sobre copias de los archivos indicados. Los cambios se descartan. Para trabajar sobre el repositorio completo usa project-shell si está disponible.",
-            object(json!({"command":command(4096),"files":{"type":"array","items":path(),"uniqueItems":true,"maxItems":64}}), &["command","files"]),
-        ),
-        "list-files" => (
-            "Lista archivos y carpetas de un directorio del proyecto. Usa . para la raíz.",
-            object(json!({"path":path()}), &["path"]),
-        ),
-        "read-file" => (
-            "Lee un archivo de texto de hasta 64 KiB y obtiene su sha256 para editarlo.",
-            object(json!({"path":path()}), &["path"]),
-        ),
-        "write-file" => (
-            "Crea o reemplaza un archivo de texto completo de hasta 64 KiB. Para editar, usa el sha256 de la última lectura de esa ruta. Para crear, usa null.",
-            object(json!({"path":path(),"text":{"type":"string","maxLength":65536},
-                "sha256":{"type":["string","null"],"pattern":"^[a-f0-9]{64}$"}}), &["path","text","sha256"]),
         ),
         "project-note" => (
             "Consulta el índice técnico del proyecto con {} o una nota citada por su identificador completo, sin ruta ni extensión.",
@@ -327,7 +304,7 @@ mod tests {
                 mode: crate::permission_mode::Mode::Politica,
                 tools: json!({
                     "finance":["memory-read","cash-flow"],
-                    "software":["memory-read","project-shell","diff-stat"]
+                    "software":["memory-read","project-shell","diff-stat","count-bytes"]
                 }),
                 note: None,
                 general: Some("/PRIVADO".into()),
@@ -377,6 +354,7 @@ mod tests {
             ("finance_memory-read", Some("finance")),
             ("otro_memory-read", None),
             ("finance_project-shell", None),
+            ("software_project-shell", None),
             ("software_write-file", None),
             ("memory-read", None),
         ] {
@@ -472,15 +450,15 @@ mod tests {
     }
 
     #[test]
-    fn el_shell_recibe_el_comando_intacto_y_el_cliente_solo_ve_errores_seguros() {
+    fn el_dominio_recibe_el_texto_intacto_y_el_cliente_solo_ve_errores_seguros() {
         let ctx = context();
-        let args = json!({"command":"rg -n 'texto' ."});
+        let args = json!({"text":"texto de prueba"});
         let req = request(
             "tools/call",
-            json!({"name":"software_project-shell","arguments":args}),
+            json!({"name":"software_count-bytes","arguments":args}),
         );
         let reply = respond(&req, &ctx, |domain, tool, input| {
-            assert_eq!((domain, tool, input), ("software", "project-shell", args));
+            assert_eq!((domain, tool, input), ("software", "count-bytes", args));
             Ok(json!({"status":"success","stdout":"respuesta"}))
         })
         .unwrap();
@@ -535,8 +513,10 @@ mod tests {
         }
         for (domain, names) in ctx.access.tools.as_object().unwrap() {
             for name in names.as_array().unwrap() {
-                assert!(
-                    schemas.contains_key(format!("{domain}_{}", name.as_str().unwrap()).as_str())
+                let tool = name.as_str().unwrap();
+                assert_eq!(
+                    schemas.contains_key(format!("{domain}_{tool}").as_str()),
+                    !PROJECT_ACTIONS.contains(&tool)
                 );
             }
         }
@@ -551,18 +531,6 @@ mod tests {
             "string"
         );
         assert!(!schemas.contains_key("otro_guide"));
-        assert_eq!(
-            schemas["software_project-shell"]["required"],
-            json!(["command"])
-        );
-        assert_eq!(
-            schemas["software_run-command"]["properties"]["files"]["maxItems"],
-            64
-        );
-        assert_eq!(
-            schemas["software_write-file"]["required"],
-            json!(["path", "text", "sha256"])
-        );
         assert_eq!(
             schemas["clinical-operations_check-schedule"]["properties"]["slots"]["maxItems"],
             7

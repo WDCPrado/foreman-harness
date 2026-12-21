@@ -23,10 +23,10 @@ Persona
         ▼
       Foreman · motor en Rust
         ├── Selección de dominios → guías y herramientas disponibles
-        ├── Sesión nativa opcional → Codex o Claude bajo Bubblewrap
+        ├── Sesión nativa → Codex o Claude en el proyecto elegido
         ├── Estado y permisos → autorización o rechazo → historial local
         ├── Memoria del dominio → propuesta → aprobación
-        ├── Proyecto activo → accesos del chat y comandos aislados
+        ├── Modo clásico → accesos del chat y comandos aislados
         ├── Herramientas de dominio → cálculos locales o consulta autorizada a Crossref
         └── count-bytes → NVIDIA OpenShell → resultado comprobado
                  ↓
@@ -65,13 +65,13 @@ Sustituye `P-2` por un ID de la lista. Para que los recordatorios y las comproba
 
 Abre `foreman` en la raíz del repo. La bienvenida muestra el cliente, el modelo, el modo de permisos y la carpeta. Puedes enviar mensajes mientras se procesa el anterior. Al trabajar, puedes seguir la respuesta en directo y ver qué subagentes y herramientas se usaron, con su duración y resultado.
 
-En Toad, **Ctrl+O** elige el modelo principal, **Ctrl+B** muestra u oculta la barra lateral y **Esc** cancela el turno y su cola. Usa `/work ID` para retomar un encargo. Con `fh permisos auto` en la terminal eliges un [modo para el motor](docs/linear-acp.md#quién-concede-acceso). Escribe `/permisos` para ver qué puede hacer el cliente sin preguntarte. Con [autonomía de proyecto](docs/linear-acp.md#autonomía-de-proyecto), Software puede explorar, editar y probar el repositorio activo en cualquier etapa. Para dejar el chat en modo de lectura sobre el proyecto, usa `/permisos quitar write-file`. Para recuperar los permisos iniciales, usa `/permisos inicial` y confirma.
+En Toad, **Ctrl+O** elige el modelo principal, **Ctrl+B** muestra u oculta la barra lateral y **Esc** cancela el turno y su cola. Usa `/work ID` para retomar un encargo. En ACP nativo, configura el acceso a archivos, la terminal, la red y las aprobaciones en cada CLI. El comando [`/permisos`](docs/linear-acp.md#quién-concede-acceso) muestra los servicios propios de Foreman.
 
 ### Desde el teléfono con Linear
 
 Registra una vez [Foreman como agente ACP](docs/linear-acp.md) en la máquina conectada. Abre **Workbench → New chat → Code → Local**, elige la máquina, el repositorio y **Foreman**. Puedes retomar la sesión desde el teléfono mientras el equipo esté disponible. No necesitas abrir puertos públicos.
 
-En [una sesión nativa](docs/linear-acp.md#sesiones-nativas), Codex o Claude recibe tu mensaje tal cual, lleva la conversación y gestiona sus subagentes. Foreman aporta las guías y comprueba los permisos de las herramientas. Para [elegir el modelo principal](docs/linear-acp.md#cambiar-el-modelo-principal-en-el-mismo-chat), usa el selector de Linear o `/models` en Foreman OpenCode. Foreman avisa y comparte un extracto del mismo chat con el siguiente cliente. Usa `/new` antes del cambio para empezar sin historial y `/status` para consultar el cliente y el modelo configurado. La [guía de uso](docs/linear-acp.md) explica el aislamiento, qué datos llegan al proveedor y cómo revisar cada operación.
+En [una sesión nativa](docs/linear-acp.md#sesiones-nativas), Codex o Claude recibe tu mensaje tal cual, lleva la conversación y gestiona sus subagentes. El cliente trabaja en la carpeta elegida con su perfil, sandbox, herramientas y servidores MCP. Foreman aporta las guías y comprueba los permisos de sus propios servicios. Para [elegir el modelo principal](docs/linear-acp.md#cambiar-el-modelo-principal-en-el-mismo-chat), usa el selector de Linear o `/models` en Foreman OpenCode. Foreman avisa y comparte un extracto del mismo chat con el siguiente cliente. Usa `/new` antes del cambio para empezar sin historial y `/status` para consultar el cliente y el modelo configurado. La [guía de uso](docs/linear-acp.md) explica qué datos llegan al proveedor y cómo revisar cada operación.
 
 Consulta la [guía de NVIDIA OpenShell](docs/openshell.md) para instalar el aislamiento opcional, verificar el gateway local y probar una herramienta permitida y una denegada.
 
@@ -227,7 +227,7 @@ Ejecuta el último paso cuando exista un PDF bajo la carpeta donde creaste el en
 - `fh execute` valida la transición y registra resultado, duración, sesión cuando se conoce y evidencia. Las notas humanas se identifican como declaradas. Una acción fuera de orden se registra como bloqueada. Una segunda sesión que modifica el mismo trabajo obliga a consultar de nuevo.
 - `decision` y `block` registran contexto sin avanzar. `reopen` permite volver a un paso anterior antes del cierre. Incluye `step`, `to` y `evidence`.
 - `fh hook` recuerda en cada mensaje los encargos abiertos de la carpeta actual, con su etapa y acciones, o pide registrar el pedido si no hay ninguno. No necesita Git: compara con la carpeta donde se creó el encargo. Regístralo como hook `UserPromptSubmit` con `fh hook` en Claude Code y con `fh hook --codex` en Codex. Cuando recibe `prompt` y no hay encargos abiertos, sugiere dominios sin repetir el pedido. Con trabajos abiertos recuerda los dominios ya elegidos. Con los adaptadores nativos instalados y un único dominio claro, añade su guía al contexto del cliente habilitado. Las notas se consultan por separado. Un error del recordatorio no bloquea al cliente.
-- Al abrir Codex o Claude directamente, sus permisos y hooks siguen a cargo del cliente. Para compartir el hilo, leer adjuntos y usar los MCP que ofrece la interfaz, abre [una sesión ACP de Foreman](docs/linear-acp.md#sesiones-nativas). El perfil opcional `fh permisos cliente` conserva las herramientas nativas del CLI en su entorno aislado. Sus conexiones de red pueden salir sin confirmación de Foreman.
+- Al abrir Codex o Claude directamente, sus permisos y hooks siguen a cargo del cliente. Para compartir el hilo, leer adjuntos y usar los MCP que ofrece la interfaz, abre [una sesión ACP de Foreman](docs/linear-acp.md#sesiones-nativas).
 
 ## Software opcional
 
@@ -315,7 +315,7 @@ La propuesta permanece en el directorio privado. Aprobar dos veces no duplica el
 `fh eval` agrupa los últimos siete días por dominio, acción y etapa. Compara con los siete días anteriores. Los encargos sin dominio se agrupan en `_general`. Para cada grupo, `firstPassRate` es la cantidad de trabajos cuyo primer intento salió bien dividida por la cantidad de trabajos con intentos en la ventana. Tres reintentos de un trabajo cuentan como un trabajo. Dos trabajos distintos con fallos o bloqueos sugieren revisión.
 
 - **Flujo y skills.** El informe compara primeros intentos con y sin una sugerencia registrada, revisa la estructura de las skills locales y señala regresiones. La diferencia es observacional. Puede cambiar porque variaron las tareas. Un archivo válido no demuestra que la instrucción mejore resultados.
-- **Hooks y herramientas.** Se prueba el formato del recordatorio de Codex y de Claude con un encargo ficticio. El campo `adapters` indica qué falta en cada cliente habilitado. Comprueba la configuración de `UserPromptSubmit` y, si existe la instalación nativa, los lanzadores ACP. Es una inspección estática. Para comprobar que los clientes cargan las reglas hay que abrirlos. Cada especialidad autorizada ejecuta [casos locales con salidas conocidas](docs/domains.md#skills-controles-y-evaluación). La prueba de `count-bytes` usa OpenShell si está autorizado. Una política defectuosa se informa sin detener las demás.
+- **Hooks y herramientas.** Se prueba el formato del recordatorio de Codex y de Claude con un encargo ficticio. El campo `adapters` indica qué falta en cada cliente habilitado. Comprueba la configuración de `UserPromptSubmit`, los [hooks compartidos declarados](docs/linear-acp.md#hooks-compartidos) y los adaptadores ACP instalados. Es una inspección estática. Para comprobar que los clientes cargan las reglas hay que abrirlos. Cada especialidad autorizada ejecuta [casos locales con salidas conocidas](docs/domains.md#skills-controles-y-evaluación). La prueba de `count-bytes` usa OpenShell si está autorizado. Una política defectuosa se informa sin detener las demás.
 - **Decisión.** Reproduce el fallo con un caso pequeño. Si el resultado esperado es exacto, usa una herramienta o una validación. Si se repite un procedimiento que requiere criterio, prueba una skill. Un hook sirve cuando la comprobación depende de un evento del cliente. Prueba el cambio con el mismo caso y con otro que antes funcionaba. Si falla, conserva la versión anterior y ajusta el borrador. Retira una pieza solo tras comprobar que no empeora los casos que cubría.
 
 `fh eval --weekly` reemplaza el informe local de forma atómica, con permisos 0600. No modifica permisos ni publica, adopta o elimina skills. El historial de trabajo puede contener las evidencias que declaraste. Las operaciones de memoria y de herramientas registran metadatos sin copiar sus entradas al evento. Los informes agregados omiten notas, identificadores de encargo, argumentos y errores libres.

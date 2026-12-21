@@ -22,7 +22,7 @@ use std::{
     time::Instant,
 };
 
-const HELP:&str="Foreman · /status muestra el cliente y el trabajo. /route <texto> anticipa los dominios sin iniciar un trabajo. /new [dominios separados por espacios] empieza otro encargo con el próximo mensaje. /work <ID> retoma un trabajo de esta carpeta. /permisos muestra las acciones autónomas. /permisos quitar <nombre|todo> restringe este chat. /permisos permitir <nombre> o /permisos inicial restaura con confirmación. Elige el modelo principal en el selector de tu interfaz. En fh chat, /models muestra las opciones y /model <cliente:modelo> elige una. /complete <evidencia> confirma el paso actual de un trabajo de chat y guarda la evidencia local. /help muestra esta ayuda.";
+const HELP:&str="Foreman · /status muestra el cliente y el trabajo. /route <texto> anticipa los dominios sin iniciar un trabajo. /new [dominios separados por espacios] empieza otro encargo con el próximo mensaje. /work <ID> retoma un trabajo de esta carpeta. /permisos muestra los servicios de Foreman. /permisos quitar <nombre|todo> restringe esos servicios en este chat. /permisos permitir <nombre> o /permisos inicial restaura con confirmación. Elige el modelo principal en el selector de tu interfaz. En fh chat, /models muestra las opciones y /model <cliente:modelo> elige una. /complete <evidencia> confirma el paso actual de un trabajo de chat y guarda la evidencia local. /help muestra esta ayuda.";
 
 const INSTRUCTION: &str = r#"Trabajas para Foreman. Responde en el idioma del usuario. Respeta la etapa y las guías seleccionadas. Solo puedes devolver un objeto JSON, sin Markdown exterior:
 {"action":"answer","text":"respuesta final"}
@@ -492,7 +492,9 @@ impl Session {
         } else {
             "Foreman".into()
         };
-        if let Ok(mode) = crate::permission_mode::Mode::load(&self.home) {
+        if self.native_enabled() {
+            header.push_str(" · permisos del cliente");
+        } else if let Ok(mode) = crate::permission_mode::Mode::load(&self.home) {
             header.push_str(&format!(" · {}", mode.label()));
         }
         if let Some(project) = self.project_name() {
@@ -832,6 +834,7 @@ impl Session {
     ) -> Result<Access> {
         let mode = crate::permission_mode::Mode::load(&self.home)?;
         let mut automatic = BTreeSet::new();
+        let native = self.native_enabled();
         let mut autonomous = false;
         let mut note = None;
         let mut general = None;
@@ -878,6 +881,10 @@ impl Session {
                     autonomous = self.root_id.is_some();
                 }
                 for &name in PROJECT_ACTIONS {
+                    // En ACP solo se consulta read-file para validar adjuntos.
+                    if native && name != "read-file" {
+                        continue;
+                    }
                     if !has(&policy["projectTools"], name) {
                         continue;
                     }

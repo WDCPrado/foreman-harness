@@ -243,7 +243,10 @@ fn hook(args: &[String]) -> Result<String> {
     private::load_profile(&home)?;
     let here = env::current_dir()?;
     let cwd = data["cwd"].as_str().map_or(here.as_path(), Path::new);
-    let jobs = flow::open_jobs(&home, cwd)?;
+    let mut jobs = flow::open_jobs(&home, cwd)?;
+    if let Ok(work) = env::var("FH_ACP_WORK") {
+        jobs.retain(|job| job["work"] == work);
+    }
     render_hook(args, &home, &data, &jobs)
 }
 

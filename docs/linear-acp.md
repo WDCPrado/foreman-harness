@@ -7,12 +7,28 @@ Elige la entrada por encargo. Para conversar con el motor en la terminal ejecuta
 Tras `fh setup`, ejecuta `./install-native.sh` desde el clon. Requiere Linux con npm, Node, Bubblewrap y socat en las rutas del sistema. Instala [Codex ACP](https://github.com/agentclientprotocol/codex-acp) y [Claude Agent ACP](https://github.com/agentclientprotocol/claude-agent-acp) en la carpeta privada `native` de tu perfil. Inicia sesión en el cliente que usarás y abre un chat nuevo. Comprueba que `/status` indica «sesión nativa ACP».
 
 - El cliente elegido recibe los bloques de texto e imagen del mensaje original, conserva el hilo y decide cómo responder o delegar. Los comandos propios de Foreman como `/permisos` y `/new software` se resuelven localmente. El límite de texto es de 64 KiB y el de una línea ACP, incluidas las imágenes, de 16 MiB.
-- Foreman monta las guías del encargo como `AGENTS.md` o `CLAUDE.md` en la carpeta aislada. Publica las herramientas permitidas por MCP y revalida cada operación sobre el proyecto real. El cliente recibe la credencial de su propia cuenta y dispone de red para la inferencia. La interfaz local se ejecuta con tu usuario, fuera de ese aislamiento.
+- El proceso y la sesión ACP se abren en el proyecto elegido, con el perfil del usuario. Cada CLI carga sus instrucciones, hooks, skills, MCP y subagentes según su configuración y lo que admita su adaptador. El cliente decide el sandbox, los permisos, la red y las herramientas disponibles. Los cambios que haga en el proyecto son reales. Foreman usa Bubblewrap para que al cerrar la sesión terminen los procesos del adaptador. El sistema de archivos sigue siendo el de tu usuario.
+- Foreman selecciona el modelo y agrega su propio servidor MCP con las guías, memoria, herramientas de dominio y conexiones autorizadas de la sesión. El cliente usa sus propias herramientas para archivos y terminal. Si el adaptador solicita autorización de una acción, el chat permite confirmar una vez o rechazar. Los clientes pueden permitir operaciones por su cuenta, incluida la salida de datos por la red.
 - Foreman transmite el texto a medida que llega y reenvía planes, estado y título de las herramientas y uso del contexto si el cliente los comunica. La interfaz decide cómo mostrarlos. Omite los eventos de razonamiento privado y los argumentos y resultados internos de las herramientas. El texto de la respuesta puede incluir datos leídos con permiso.
 - Una cancelación confirmada por el cliente conserva la sesión. Si el cliente no responde en dos segundos, Foreman cierra el proceso. Cambiar de modelo cierra el proceso anterior y mantiene el encargo. Cambiar de encargo o de permisos puede iniciar una sesión nueva. Al reiniciar, `/work` recupera el estado local del encargo, sin el historial del proveedor.
-- Si usas directamente `codex` o `claude` con el hook `UserPromptSubmit` registrado, Foreman aporta la guía cuando identifica un único dominio. No añade notas al hook. Cada CLI conserva sus propios permisos.
+- Con `UserPromptSubmit` registrado, el hook de Foreman aporta la guía del encargo de ese chat. Al abrir `codex` o `claude` directamente usa los encargos de la carpeta cuando sus dominios coinciden. Los hooks dependen de la configuración y la confianza concedida en cada CLI.
 
 Sin la carpeta `native`, Foreman usa la coordinación clásica. Si la carpeta existe pero el adaptador falla, el turno se detiene. Para volver al modo clásico, cierra los chats, mueve esa carpeta fuera del perfil y abre una sesión nueva.
+
+## Hooks compartidos
+
+Ejecuta `fh doctor --adapters` para comprobar el hook de Foreman y los adaptadores de cada cliente del perfil. Para exigir también un hook propio, añade su nombre y la adaptación de cada cliente a `$FH_HOME/shared-hooks.json` (por defecto, `~/.local/share/foreman-harness/shared-hooks.json`). Por ejemplo, si llamaste `revision` a la regla, el archivo puede contener
+
+```json
+{
+  "revision": {
+    "codex":  {"event": "PreToolUse", "command": "mi-check --codex"},
+    "claude": {"event": "PreToolUse", "command": "mi-check"}
+  }
+}
+```
+
+Registra cada comando en el archivo de hooks de su cliente. El diagnóstico compara el evento y el comando literal sin ejecutarlos. Una adaptación ausente o distinta aparece como `hook:revision` y hace fallar `fh doctor --adapters`. El informe de `fh eval --weekly` señala la revisión pendiente incluso si el archivo está dañado. Los hooks personales sin declarar quedan fuera del cotejo. Para verificar que ambos aplican la regla, prueba el mismo caso en cada CLI.
 
 ## Cambiar el modelo principal en el mismo chat
 
@@ -47,7 +63,7 @@ Toad abre `fh acp --terminal` en el mismo directorio. Puedes escribir durante la
 
 En el modo clásico el hilo muestra la coordinación una vez por turno, los subagentes, el tipo de operación, la duración y el resultado. La terminal recibe fragmentos de la respuesta del coordinador. Cuando el proveedor informa del modelo resuelto, Foreman actualiza el título. Los argumentos, los resultados internos y el razonamiento privado se omiten. Si el contexto supera 256 KiB, el motor retira contenidos de resultados antiguos, conserva su estado y avisa de la compactación. Conserva el último resultado completo. Al cancelar, revisa cualquier aviso de cambios ya aplicados.
 
-**Alcance del cliente.** Toad es un programa local. Su función manual `!` ejecuta órdenes con tu usuario fuera del sandbox de Foreman. Las menciones `@archivo` pueden hacer que Toad lea un archivo. En ACP nativo, la interfaz puede enviar el contenido de ese archivo al modelo. En el modo clásico se ignoran los recursos adjuntos de terminal. Una solicitud mayor de 1 MiB en modo clásico o 16 MiB en modo nativo cierra la conexión de terminal. Evita adjuntar archivos grandes. Los límites del motor se aplican a las acciones que pide el modelo.
+**Alcance del cliente.** Toad es un programa local. Su función manual `!` ejecuta órdenes con tu usuario con independencia del modelo. Las menciones `@archivo` pueden hacer que Toad lea un archivo. En ACP nativo, la interfaz puede enviar el contenido de ese archivo al modelo. En el modo clásico se ignoran los recursos adjuntos de terminal. Una solicitud mayor de 1 MiB en modo clásico o 16 MiB en modo nativo cierra la conexión de terminal. Evita adjuntar archivos grandes. Los límites de Foreman abarcan sus propios servicios.
 
 ## Usar Foreman OpenCode desde un iPhone
 
@@ -62,7 +78,7 @@ El PC ejecuta Foreman y guarda los chats compartidos en tu cuenta local. Necesit
 
 Al arrancar desde `~/Projects`, Foreman busca carpetas con `.git` o `package.json` y deja de descender en cuanto encuentra un proyecto. Omite enlaces simbólicos, carpetas ocultas y `node_modules`. El selector muestra solo nombres de carpetas. Los contenedores sirven para navegar. Para incluir proyectos nuevos, termina primero tus chats y reinicia el servidor. Las ventanas privadas y los chats de otros servidores se mantienen separados.
 
-**Alcance del acceso.** El teléfono vinculado puede leer y controlar **todos los chats del servidor compartido**, elegir modelos y responder solicitudes de permiso. Las herramientas de Foreman pueden modificar los proyectos según `/permisos`. Las solicitudes admiten texto de hasta 64 KiB. El teléfono carece de acceso directo a terminales, archivos y skills del PC. El servidor escucha en la IP de Tailscale y la terminal del PC usa una credencial independiente en loopback.
+**Alcance del acceso.** El teléfono vinculado puede leer y controlar **todos los chats del servidor compartido**, elegir modelos y responder solicitudes de permiso. Cada mensaje puede activar las herramientas y conexiones que el CLI tenga permitidas en el PC, incluso fuera del proyecto si su configuración lo permite. Revisa esos permisos antes de vincular el teléfono. Las solicitudes admiten texto de hasta 64 KiB. El teléfono carece de acceso directo a terminales, archivos y skills del PC. El servidor escucha en la IP de Tailscale y la terminal del PC usa una credencial independiente en loopback.
 
 ## Registrar el agente local una vez
 
@@ -82,7 +98,7 @@ Al arrancar desde `~/Projects`, Foreman busca carpetas con `.git` o `package.jso
 }
 ```
 
-Si seleccionas directamente Codex o Claude en Linear, el agente puede invocar el CLI de Foreman, pero conserva sus propias herramientas. `fh linear` sin `agent` sigue preparando datos de tarjetas. El agente ACP carece de permisos para publicar tarjetas o enviar cambios a GitHub.
+Si seleccionas directamente Codex o Claude en Linear, el agente puede invocar el CLI de Foreman, pero conserva sus propias herramientas. `fh linear` sin `agent` sigue preparando datos de tarjetas. Revisa en cada cliente las autorizaciones que permiten publicar en Linear o GitHub.
 
 ### Si solo aparecen Codex y Claude
 
@@ -126,7 +142,7 @@ Escribe cada línea en un mensaje aparte. Las dos primeras consultas se resuelve
 
 El evento local `acp_prompt` de una sesión nativa registra el cliente y el modelo configurado en `configuredModel`. Ese dato identifica el modelo solicitado, sin guardar el contenido del chat. Si un adaptador no informa del modelo, el registro por sí solo no demuestra cuál usó el proveedor.
 
-## Qué puede ejecutar
+## Qué puede ejecutar el modo clásico
 
 1. Foreman abre un trabajo privado con un ID generado, lee solo las guías asignadas y construye un catálogo según la etapa, el perfil y cada `policy.json`. En modo clásico comparte con el cliente elegido el pedido, esas guías, las instrucciones de las herramientas de dominio autorizadas, hasta ocho turnos recientes que quepan en 16 KiB y los resultados autorizados del turno. Un pedido admite hasta 64 KiB y un turno hasta seis llamadas, o 24 con autonomía de proyecto. Un rechazo detiene la operación.
 2. El modelo devuelve texto o solicita una operación estructurada. Los procesos de inferencia en Linux usan Bubblewrap, un directorio de trabajo aislado, un entorno limpio y el archivo de sesión del cliente seleccionado montado en solo lectura. No reciben el repositorio, el cerebro ni la configuración de los asistentes. Se conserva la red del host para poder contactar al proveedor. El aislamiento de archivos no limita la red a destinos concretos.
@@ -141,6 +157,8 @@ En el modo clásico, el contexto reciente solo vive en la sesión. Si se bloquea
 La integración inicial usa las rutas de Arch Linux `/usr/bin/bwrap`, `/usr/lib/openai-codex/bin/codex` y `/usr/lib/claude-code/claude`. Se necesita el cliente elegido, con sesión iniciada en `~/.codex/auth.json` o `~/.claude/.credentials.json` y archivos privados del usuario. Si la sesión caducó, vuelve a iniciar sesión desde el cliente directo. No pases tokens por el chat. El motor falla si no puede aislar el proceso o si el cliente intenta devolver eventos de herramientas no admitidos. No utiliza ejecutables elegidos por el proyecto.
 
 ### Quién concede acceso
+En ACP nativo, el acceso a archivos, los comandos y la red se configuran en Codex o Claude. Para trabajar en modo de solo lectura elige esa política en el cliente. El comando `/permisos` de Foreman solo gestiona sus servicios, incluidos la memoria, los adjuntos y los MCP que recibe de la interfaz. Cada cliente gestiona sus propias conexiones MCP.
+
 
 Ejecuta `fh permisos` en tu terminal para consultar el modo. Se guarda en el archivo privado `permissions.json` del perfil. Foreman en OpenCode, Toad, `fh chat` y Linear consultan la misma preferencia si comparten `FH_HOME`. El motor vuelve a comprobarla antes de actuar. Un cambio durante una inferencia invalida esa operación. Si retiras el permiso o cancelas una búsqueda de Crossref en curso, Foreman corta la espera. Una consulta ya enviada puede haber llegado al servicio.
 
@@ -149,21 +167,20 @@ Ejecuta `fh permisos` en tu terminal para consultar el modo. Se guarda en el arc
 | `fh permisos preguntar` · Solicitar aprobación | Proyecto con autonomía, cálculos locales, índice del dominio y notas del proyecto. Confirma las propuestas de memoria, el índice general y las consultas externas. |
 | `fh permisos auto` · Aprobar por mí | También propuestas pendientes del dominio y lectura autorizada del índice general. Las consultas externas siguen pidiendo aprobación. |
 | `fh permisos full` · Acceso completo al proyecto | Mantiene los accesos locales de `auto`. Las consultas externas de Foreman, incluido Crossref, requieren confirmación en el chat. |
-| `fh permisos cliente` · Herramientas nativas | En ACP nativo conserva los accesos locales de `full` y deja que el CLI gestione sus herramientas propias y sus permisos de red. |
 | `fh permisos politica` | Vuelve a las reglas por dominio de la instalación original. Es el valor predeterminado si no existe el archivo. |
 
-Con `cliente`, Codex usa su política de aprobación bajo demanda y Claude sus permisos predeterminados. Cada adaptador decide qué herramientas ofrece. Su entorno tiene acceso de red y a las credenciales de su cliente. Las herramientas nativas pueden salir a internet sin pedir permiso a Foreman. La carpeta `/work` es temporal y el proyecto real se opera mediante el MCP de Foreman. La configuración personal y los plugins instalados fuera del aislamiento no se copian. Para volver al catálogo restringido ejecuta `fh permisos full`. Cambia de perfil entre turnos y abre un chat nuevo para probarlo.
+Si tenías guardado `cliente`, se interpreta como `full` para los servicios de Foreman. Todos los perfiles usan las herramientas propias del CLI en ACP nativo.
 
-En el chat, `/permisos quitar todo` también desactiva el catálogo nativo ampliado, las descargas de Linear y las conexiones MCP de sesión. `/permisos inicial` pide confirmación para restaurarlos. El comando de proyecto `project-shell` sigue sin red en todos los perfiles. El modelo carece de una herramienta para cambiar la preferencia del equipo. Cualquier proceso del mismo usuario que tenga acceso directo a la carpeta privada puede modificarla.
+En el chat, `/permisos quitar todo` retira las herramientas de dominio, las descargas de Linear y las conexiones MCP proporcionadas por la interfaz a Foreman. El CLI conserva sus herramientas y permisos. `/permisos inicial` pide confirmación para restaurar los servicios de Foreman.
 
 En Linear, Toad y `fh chat`, envía las siguientes órdenes como mensajes independientes. Se procesan localmente. Las restricciones de conversación se reinician al abrir otra sesión.
 
 | Comando | Resultado |
 | --- | --- |
 | `/permisos` | Lista las herramientas disponibles y cuáles pueden ejecutarse sin confirmación. |
-| `/permisos quitar write-file` | Desactiva la edición y los comandos con escritura en el proyecto. |
-| `/permisos quitar read-file` | Retira la lectura y ambos tipos de comandos. |
-| `/permisos quitar todo` | Retira las herramientas del chat incluso si luego cambias de dominio. |
+| `/permisos quitar write-file` | En modo clásico restringe la edición y los comandos con escritura. En ACP nativo el cliente controla la edición. |
+| `/permisos quitar read-file` | Retira la lectura de adjuntos del proyecto por Foreman. En modo clásico retira también ambos tipos de comandos. |
+| `/permisos quitar todo` | Retira servicios de Foreman incluso si luego cambias de dominio. |
 | `/permisos permitir read-file` | Solicita recuperar una capacidad de la política inicial. |
 | `/permisos inicial` | Solicita levantar las restricciones que tú añadiste al chat. |
 
@@ -173,7 +190,7 @@ Cambiar una política requiere acceso al archivo privado en la máquina. El chat
 
 ### Autonomía de proyecto
 
-Los dos ajustes son opcionales y están desactivados en una instalación nueva. Añade estos campos a la política privada de Software conservando las listas de herramientas y memoria que ya tienes.
+En modo clásico, los dos ajustes son opcionales y están desactivados en una instalación nueva. Añade estos campos a la política privada de Software conservando las listas de herramientas y memoria que ya tienes.
 
 ```json
 {
@@ -198,7 +215,7 @@ Un comando fallido descarta la copia. En caso de éxito, Foreman contrasta los a
 
 Si `read-file` encuentra una ruta relativa válida que todavía no existe o un archivo mayor de 64 KiB en un proyecto autónomo, el coordinador puede corregir la ruta o leer por secciones dentro del sandbox. Las rutas privadas o externas siguen protegidas.
 
-### Archivos de software
+### Archivos de software en modo clásico
 
 El permiso `projectTools` es opcional, independiente de `tools` y vacío por defecto. En `domains/software/policy.json` dentro de los datos privados, añade solo los nombres necesarios. Conserva las demás propiedades.
 
