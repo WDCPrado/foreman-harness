@@ -18,7 +18,7 @@ Puedes usar ChatGPT, Codex, Claude u otro cliente por su cuenta. Cuando el clien
 ```text
 Persona
   ├── Cliente directo ───────────► Modelo y herramientas del cliente
-  └── fh chat o agente Foreman en Linear (fh acp)
+  └── fh (Ratatui), fh chat o agente Foreman en Linear (fh acp)
         │
         ▼
       Foreman · motor en Rust
@@ -35,7 +35,7 @@ Persona
 
 | Dónde empiezas | Qué sucede |
 | --- | --- |
-| Terminal local | `fh chat` abre una conversación gestionada. `fh` consulta el estado y `fh help` lista los comandos. |
+| Terminal local | `fh` abre la interfaz de Ratatui. `fh chat` conserva el chat de texto y `fh query` devuelve JSON. |
 | Codex o Claude Code en la máquina | Los hooks y la skill de entrada orientan al cliente. El motor registra las operaciones que le pide el cliente. |
 | Linear | Selecciona el [agente local Foreman](docs/linear-acp.md) para entrar por el motor o elige un cliente directo. |
 | Chat web, otro equipo o Railway | No adquieren acceso a la memoria local. Haría falta un canal autenticado hacia esta máquina. La instalación no abre una API pública. |
@@ -45,10 +45,12 @@ Persona
 Abre una terminal con el mismo usuario y el mismo directorio de datos. Puedes consultar cualquier trabajo por ID, incluso si empezó en Linear.
 
 ```sh
-fh chat codex          # Conversar con Foreman usando Codex
-fh chat claude         # Conversar con Foreman usando Claude
+fh                     # Interfaz interactiva con tu cliente predeterminado
+fh tui codex           # Elegir Codex al abrir la interfaz
+fh tui claude          # Elegir Claude al abrir la interfaz
+fh chat codex          # Chat de texto simple, también admite claude
 fh linear agent        # Ver el fragmento de configuración de Linear
-fh                     # Lista los encargos locales
+fh query '{}'          # Lista los encargos locales
 fh help                # Muestra los comandos disponibles
 fh doctor              # Comprueba la instalación
 fh route '{"prompt":"Revisar el presupuesto de la clínica"}'
@@ -56,7 +58,9 @@ fh query '{"work":"P-2"}'
 fh context '{"work":"P-2"}'
 ```
 
-Sustituye `P-2` por un ID de la lista. Para que los recordatorios y las comprobaciones de archivos usen el proyecto correcto, trabaja desde su carpeta. En el chat de Foreman usa `/status`, `/route Revisar el presupuesto de la clínica`, `/work P-2` y `/help`. El comando `fh` sin argumentos abre la entrevista inicial si falta el perfil y lista los encargos cuando existe.
+Sustituye `P-2` por un ID de la lista. Para que los recordatorios y las comprobaciones de archivos usen el proyecto correcto, trabaja desde su carpeta. En el chat de Foreman usa `/status`, `/route Revisar el presupuesto de la clínica`, `/work P-2` y `/help`. Con un perfil y una terminal interactiva, `fh` abre [Ratatui](docs/linear-acp.md#interfaz-de-terminal). Sin perfil mantiene la entrevista inicial. Con el perfil configurado y la entrada o salida redirigida mantiene el listado JSON.
+
+En la interfaz, **Ctrl+K** elige cliente, **Ctrl+R** retoma un encargo de la carpeta y **Esc** cancela el turno o rechaza la solicitud visible. Escribe `/permisos` para consultar el acceso del cliente. Cada operación requiere su propia confirmación.
 
 ### Desde el teléfono con Linear
 
@@ -72,7 +76,7 @@ Copia este prompt en Codex o Claude Code con acceso a tu terminal.
 
 ```text
 Instala Foreman Harness desde https://github.com/WDCPrado/foreman-harness.git
-en Linux con Git, Rust estable, Cargo y un compilador de C para SQLite. Reutiliza el clon si ya existe.
+en Linux con Git, Rust estable, Cargo, CMake y un compilador de C para SQLite y TLS. Reutiliza el clon si ya existe.
 Si falta, clónalo en una carpeta permanente de mi usuario. Trabaja desde ahí.
 
 Compila con cargo build --release --locked --target-dir target.

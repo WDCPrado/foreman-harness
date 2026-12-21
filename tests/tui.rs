@@ -224,6 +224,26 @@ impl Terminal {
             );
         }
     }
+    // La actualización diferencial puede saltar celdas que ya estaban
+    // en blanco. Reconstruye la pantalla y cuenta solo las filas visibles.
+    fn screen_command(&mut self, line: &str, expected: &str, count: usize) {
+        self.send(line.as_bytes());
+        self.send(b"\r");
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            self.pump();
+            let mut terminal = vt100::Parser::new(48, 140, 0);
+            terminal.process(&self.history);
+            let contents = terminal.screen().contents();
+            if contents.matches(expected).count() == count {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Falta {expected:?} {count} veces: {contents}"
+            );
+        }
+    }
     fn send(&mut self, keys: &[u8]) {
         self.master.write_all(keys).unwrap();
     }
@@ -500,15 +520,15 @@ fn enter_ejecuta_status_models_new_y_work_sin_inferencia() {
     let casa = Casa::new(&["codex", "claude"]);
     let mut tui = Terminal::start(&casa, &["tui", "codex"]);
     tui.ready("codex");
-    tui.command("/status", "sin encargo activo");
+    tui.screen_command("/status", "sin encargo activo", 1);
     tui.command("/models", "coordinator");
     for text in ["research", "implement", "tests", "review"] {
         tui.expect(text);
     }
-    tui.command("/new", "sin encargo activo");
+    tui.screen_command("/new", "Nueva conversación", 1);
     // ID inexistente: el error local no inicia un trabajo ni un proveedor.
-    tui.command("/work INEXISTENTE-TUI", "Foreman");
-    tui.command("/status", "sin encargo activo");
+    tui.screen_command("/work INEXISTENTE-TUI", "Foreman no pudo completar", 1);
+    tui.screen_command("/status", "sin encargo activo", 2);
     tui.finish(b"/exit\r");
     casa.no_provider();
 }

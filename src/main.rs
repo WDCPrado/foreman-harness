@@ -59,8 +59,18 @@ fn main() -> ExitCode {
     } else {
         args.remove(0)
     };
-    if cmd == "chat" {
-        return match orchestrator::chat(&args) {
+    let interactive = io::stdin().is_terminal() && io::stdout().is_terminal();
+    let graphical = cmd == "tui"
+        || (cmd.is_empty()
+            && interactive
+            && private::storage(false).is_ok_and(|h| h.join("profile.json").is_file()));
+    if cmd == "chat" || graphical {
+        let result = if graphical {
+            orchestrator::tui::run(&args)
+        } else {
+            orchestrator::chat(&args)
+        };
+        return match result {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("{e}");

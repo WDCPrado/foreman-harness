@@ -3,7 +3,7 @@ use rusqlite::{params, Connection};
 use std::{fs, path::Path};
 use tempfile::TempDir;
 
-fn fixture() -> (TempDir, Session) {
+pub(super) fn fixture() -> (TempDir, Session) {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("private");
     let root = tmp.path().join("project");
@@ -17,6 +17,7 @@ fn fixture() -> (TempDir, Session) {
     }
     fs::write(root.join("demo.txt"), "reservado").unwrap();
     let session = Session {
+        on_call: None,
         root,
         home,
         model: "codex".into(),
@@ -1365,4 +1366,250 @@ fn el_permiso_local_no_muestra_codigo_importes_ni_campos_rechazados() {
         assert!(result.contains("bloqueó"));
         assert_eq!(prompted, valid);
     }
+}
+
+#[test]
+fn el_permiso_de_memoria_aclara_el_alcance_y_no_muestra_una_ruta_vacia() {
+    let (_tmp, mut s) = fixture();
+    s.selected = Some(json!(["software"]));
+    let mut seen = false;
+    let out = s
+        .prompt(
+            "prueba",
+            &AtomicBool::new(false),
+            |tool, title, detail| {
+                assert_eq!(tool, "memory-read");
+                assert!(!title.contains("\"\""));
+                assert!(title.contains("memory-read") && detail.contains("software"));
+                seen = true;
+                Ok(false)
+            },
+            |_, _, _, _| Ok(request("memory-read", json!({}))),
+        )
+        .unwrap();
+    assert!(seen && out.contains("bloqueó"));
+}
+
+#[test]
+fn consultar_permisos_usa_la_politica_actual_y_nunca_la_modifica() {
+    let (_tmp, mut s) = fixture();
+    let policy = s.home.join("domains/software/policy.json");
+    set_tools(&s.home, json!(["list-files", "read-file", "write-file"]));
+    let before = fs::read(&policy).unwrap();
+    let local = |s: &mut Session, text: &str| {
+        s.prompt(text, &AtomicBool::new(false), no_consent, no_model)
+            .unwrap()
+    };
+    assert!(local(&mut s, "/permisos").contains("/new"));
+    local(&mut s, "/new software");
+    let preview = local(&mut s, "/permisos");
+    assert!(preview.contains("read-file") && !preview.contains("write-file"));
+    assert!(local(&mut s, "/permisos write-file").contains("no disponible"));
+    assert_eq!(fs::read(&policy).unwrap(), before);
+    s.prompt(
+        "prueba",
+        &AtomicBool::new(false),
+        no_consent,
+        |_, _, _, _| Ok(json!({"action":"answer","text":"ok"}).to_string()),
+    )
+    .unwrap();
+    assert!(local(&mut s, "/permisos").contains("write-file"));
+    set_tools(&s.home, json!([]));
+    assert!(!local(&mut s, "/permisos").contains("read-file"));
+}
+
+fn con_nota(s: &mut Session) -> PathBuf {
+    let dir = s.home.join("brain/proyectos/demo");
+    crate::safe::dir(&dir, true).unwrap();
+    let note = dir.join("demo.md");
+    fs::write(
+        &note,
+        "\u{feff}---\nrepo: dato-local\n---\ncontenido-reservado",
+    )
+    .unwrap();
+    let mut p = domains::policy(&s.home, "software").unwrap();
+    p["projectTools"] = json!(["project-note"]);
+    p["projectNotes"] = json!({(s.root.to_str().unwrap()):"demo"});
+    fs::write(s.home.join("domains/software/policy.json"), p.to_string()).unwrap();
+    s.selected = Some(json!(["software"]));
+    note
+}
+
+#[test]
+fn solo_se_envia_la_nota_del_repo_actual_con_autorizacion_sin_metadatos_ni_otros_proyectos() {
+    for channel in ["acp", "terminal"] {
+        let (_tmp, mut s) = fixture();
+        let note = con_nota(&mut s);
+        s.channel = channel;
+        fs::write(note.with_file_name("otro.md"), "ajeno").unwrap();
+        let mut n = 0;
+        let out = s
+            .prompt(
+                "software",
+                &AtomicBool::new(false),
+                |tool, title, detail| {
+                    assert_eq!(tool, "project-note");
+                    assert!(title.contains("demo") && !detail.contains("contenido-reservado"));
+                    Ok(true)
+                },
+                |_, _, prompt, _| {
+                    n += 1;
+                    assert!(!prompt.contains("dato-local") && !prompt.contains("ajeno"));
+                    if n == 1 {
+                        assert!(!prompt.contains("contenido-reservado"));
+                        return Ok(request("project-note", json!({})));
+                    }
+                    assert!(prompt.contains("contenido-reservado"));
+                    Ok(json!({"action":"answer","text":"ok"}).to_string())
+                },
+            )
+            .unwrap();
+        assert_eq!(out, "ok");
+        let log = events(&s).to_string();
+        assert!(
+            log.contains("project_note")
+                && !log.contains("contenido-reservado")
+                && !log.contains("demo.md")
+        );
+    }
+}
+
+#[test]
+fn el_cliente_no_puede_seleccionar_otra_nota_ni_conservar_un_permiso_revocado() {
+    for mode in [
+        "ruta", "lector", "otro", "enlace", "denegado", "revocado", "cambio",
+    ] {
+        let (tmp, mut s) = fixture();
+        let note = con_nota(&mut s);
+        let path = s.home.join("domains/software/policy.json");
+        let mut policy: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        match mode {
+            "lector" => policy["memory"]["readers"] = json!(["cli"]),
+            "otro" => policy["projectNotes"] = json!({"/otro":"demo"}),
+            "enlace" => {
+                let copy = tmp.path().join("ajeno");
+                fs::rename(&note, &copy).unwrap();
+                std::os::unix::fs::symlink(copy, note).unwrap();
+            }
+            _ => (),
+        }
+        fs::write(&path, policy.to_string()).unwrap();
+        let mut asked = false;
+        let root = s.root.to_str().unwrap().to_owned();
+        let mut calls = 0;
+        let out = s
+            .prompt(
+                "software",
+                &AtomicBool::new(false),
+                |_, _, _| {
+                    asked = true;
+                    if mode == "revocado" {
+                        policy["projectTools"] = json!([]);
+                    }
+                    if mode == "cambio" {
+                        policy["projectNotes"][&root] = json!("otro");
+                    }
+                    fs::write(&path, policy.to_string()).unwrap();
+                    Ok(mode != "denegado")
+                },
+                |_, _, _, _| {
+                    calls += 1;
+                    Ok(request(
+                        "project-note",
+                        if mode == "ruta" {
+                            json!({"path":"otro"})
+                        } else {
+                            json!({})
+                        },
+                    ))
+                },
+            )
+            .unwrap();
+        assert!(out.contains("bloqueó") && calls == 1, "{mode}");
+        assert_eq!(
+            asked,
+            matches!(mode, "denegado" | "revocado" | "cambio" | "enlace"),
+            "{mode}"
+        );
+    }
+}
+
+#[test]
+fn cambiar_el_indice_durante_otra_operacion_descarta_la_nota_leida() {
+    let (_tmp, mut s) = fixture();
+    con_nota(&mut s);
+    let path = s.home.join("domains/software/policy.json");
+    let mut policy = domains::policy(&s.home, "software").unwrap();
+    policy["projectNotes"][s.root.to_str().unwrap()] = json!("otro");
+    let mut calls = 0;
+    let result = s.prompt(
+        "software",
+        &AtomicBool::new(false),
+        |tool, _, _| {
+            if tool == "memory-read" {
+                fs::write(&path, policy.to_string()).unwrap();
+            }
+            Ok(true)
+        },
+        |_, _, prompt, _| {
+            calls += 1;
+            assert!(!prompt.contains("private/brain"));
+            match calls {
+                1 => Ok(request("project-note", json!({}))),
+                2 => Ok(request("memory-read", json!({}))),
+                _ => panic!("No se debe reenviar la nota con otra asociación"),
+            }
+        },
+    );
+    assert_eq!(calls, 2);
+    assert!(result.unwrap().contains("bloqueó"));
+}
+
+#[test]
+fn se_muestran_los_controles_de_direccion_en_la_confirmacion_de_escritura() {
+    let (_tmp, mut s) = fixture();
+    set_tools(&s.home, json!(["write-file"]));
+    s.selected = Some(json!(["software"]));
+    let mut seen = false;
+    s.prompt(
+        "software",
+        &AtomicBool::new(false),
+        |_, _, detail| {
+            seen = true;
+            assert!(!detail.contains('\u{202e}'));
+            assert!(detail.contains("\\u{202e}"));
+            Ok(false)
+        },
+        |_, _, _, _| {
+            Ok(request(
+                "write-file",
+                json!({"path":"nuevo.txt","text":"a\u{202e}b","sha256":null}),
+            ))
+        },
+    )
+    .unwrap();
+    assert!(seen);
+}
+
+#[test]
+fn la_conversacion_descarta_la_respuesta_anterior_si_cambia_la_nota_asociada() {
+    let (_tmp, mut s) = fixture();
+    con_nota(&mut s);
+    let flag = AtomicBool::new(false);
+    s.prompt("software", &flag, no_consent, |_, _, _, _| {
+        Ok(json!({"action":"answer","text":"respuesta-anterior"}).to_string())
+    })
+    .unwrap();
+    let mut policy = domains::policy(&s.home, "software").unwrap();
+    policy["projectNotes"][s.root.to_str().unwrap()] = json!("otro");
+    fs::write(
+        s.home.join("domains/software/policy.json"),
+        policy.to_string(),
+    )
+    .unwrap();
+    s.prompt("continuar", &flag, no_consent, |_, _, prompt, _| {
+        assert!(!prompt.contains("respuesta-anterior") && !prompt.contains("private/brain"));
+        Ok(json!({"action":"answer","text":"ok"}).to_string())
+    })
+    .unwrap();
 }

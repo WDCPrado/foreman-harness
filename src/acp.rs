@@ -62,7 +62,7 @@ impl Turn {
     fn permission(&self, session: &str, tool: &str, title: &str, detail: &str) -> Result<bool> {
         let id = token()?;
         let kind = match tool {
-            "read-file" | "memory-read" => "read",
+            "read-file" | "memory-read" | "project-note" => "read",
             "list-files" | "search-papers" => "search",
             "write-file" | "memory-propose" => "edit",
             _ => "other",

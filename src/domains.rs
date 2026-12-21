@@ -24,6 +24,13 @@ const TEMPLATES: &[(&str, &str, &str)] = &[
     template!("software"),
 ];
 
+pub fn valid_note_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 100
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+}
 fn identifier(id: &str) -> Result<&str> {
     ensure!(
         id.len() <= 63
@@ -172,11 +179,30 @@ pub fn policy(home: &Path, id: &str) -> Result<Value> {
         ensure!(
             project
                 .as_array()
-                .is_some_and(|items| items.iter().all(|item| item
-                    .as_str()
-                    .is_some_and(|s| matches!(s, "list-files" | "read-file" | "write-file")
-                        && distinct.insert(s)))),
+                .is_some_and(|items| items.iter().all(|item| item.as_str().is_some_and(
+                    |s| matches!(
+                        s,
+                        "list-files" | "read-file" | "write-file" | "project-note"
+                    ) && distinct.insert(s)
+                ))),
             "Lista projectTools inválida"
+        );
+    }
+    if let Some(notes) = policy.get("projectNotes") {
+        ensure!(
+            id == "software"
+                && notes
+                    .as_object()
+                    .is_some_and(|map| map.iter().all(|(root, slug)| {
+                        let path = Path::new(root);
+                        path.is_absolute()
+                            && path.parent().is_some()
+                            && !path
+                                .components()
+                                .any(|c| c == std::path::Component::ParentDir)
+                            && slug.as_str().is_some_and(valid_note_id)
+                    })),
+            "Mapa projectNotes inválido"
         );
     }
     Ok(policy)

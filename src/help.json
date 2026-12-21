@@ -1,4 +1,5 @@
 {
+  "tui": "Interfaz Ratatui. fh tui [codex|claude] o fh en una terminal con perfil. Ctrl+K cliente, Ctrl+R encargos, /permisos consulta la política",
   "chat": "Conversación en terminal con el mismo motor de ACP. fh chat [codex|claude], /help y /exit",
   "acp": "Agente opcional de Foreman por stdio para Linear. Usa fh linear agent para ver la configuración. Comandos del chat en /help",
   "install": "Enlaza el ejecutable en ~/.local/bin/fh",

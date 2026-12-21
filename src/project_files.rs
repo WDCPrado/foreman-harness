@@ -10,7 +10,7 @@
 //! This is not a transaction against hostile renames or writers holding old descriptors;
 //! a crash after exchange may also leave a displaced file. Keep the project trusted.
 use crate::safe::Publication;
-use anyhow::{bail, ensure, Result};
+use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -1503,5 +1503,88 @@ mod tests {
         fs::remove_dir(home.join(".git")).unwrap();
         fs::create_dir(home.join("recovery/.git")).unwrap();
         assert!(recovery_directory(project.path(), &home).is_err());
+    }
+}
+
+/// Solo la política local elige la nota. Un worktree debe estar registrado en
+/// ambos sentidos por el clon autorizado. Nunca se consulta la URL de origin.
+pub fn project_index(root: &Path, policy: &Value, client: &str) -> Option<String> {
+    let has =
+        |items: &Value, key: &str| items.as_array().is_some_and(|v| v.iter().any(|s| s == key));
+    if !has(&policy["projectTools"], "project-note") || !has(&policy["memory"]["readers"], client) {
+        return None;
+    }
+    let map = policy["projectNotes"].as_object()?;
+    let project = Project::open(root).ok()?;
+    if let Some(id) = map.get(root.to_str()?) {
+        return id.as_str().map(str::to_owned);
+    }
+    let pointer = read_text(&project.root, ".git").ok()?.0;
+    let link = Path::new(pointer.trim_end().strip_prefix("gitdir: ")?);
+    let key = link.file_name()?.to_str()?;
+    let clone = link.ancestors().nth(3)?;
+    let id = map.get(clone.to_str()?)?.as_str()?;
+    if !clone.is_absolute() || link != clone.join(".git/worktrees").join(key) {
+        return None;
+    }
+    let main = Project::open(clone).ok()?;
+    let dir = open_at(
+        &main.root,
+        &format!(".git/worktrees/{key}"),
+        libc::O_DIRECTORY | libc::O_RDONLY,
+    )
+    .ok()?;
+    let back = read_text(&dir, "gitdir").ok()?.0;
+    (Path::new(back.trim_end()) == root.join(".git")).then(|| id.to_owned())
+}
+
+pub fn read_index(vault: &Path, id: &str) -> Result<Value> {
+    guarded(|| {
+        ensure!(crate::domains::valid_note_id(id), DENIED);
+        crate::domains::memory_dir(vault)?;
+        let mut dir = File::open(vault)?;
+        for name in ["proyectos", id] {
+            dir = open_at(&dir, name, libc::O_RDONLY | libc::O_DIRECTORY)?;
+            no_nested_git(&dir)?;
+            let m = dir.metadata()?;
+            ensure!(
+                m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o022 == 0,
+                DENIED
+            );
+        }
+        let (raw, m) = read_text(&dir, &format!("{id}.md"))?;
+        ensure!(
+            m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o022 == 0,
+            DENIED
+        );
+        let raw = raw.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+        let body = match raw.strip_prefix("---\n") {
+            Some(rest) => rest.split_once("\n---\n").context("Cabecera incompleta")?.1,
+            None => &raw,
+        };
+        Ok(json!({"text":body}))
+    })
+}
+
+#[cfg(test)]
+mod project_index_tests {
+    use super::*;
+    #[test]
+    fn el_gitdir_inventado_no_equivale_a_un_worktree_registrado() {
+        let base = tempfile::tempdir().unwrap();
+        let clone = base.path().join("clone");
+        let root = base.path().join("work");
+        let dir = clone.join(".git/worktrees/w");
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join(".git"), format!("gitdir: {}\n", dir.display())).unwrap();
+        let p = json!({"projectTools":["project-note"],"projectNotes":{(clone.to_str().unwrap()):"repo"},"memory":{"readers":["codex"]}});
+        let check = || project_index(&root, &p, "codex");
+        assert_eq!(check(), None);
+        fs::write(dir.join("gitdir"), "/otro/.git\n").unwrap();
+        assert_eq!(check(), None);
+        fs::write(dir.join("gitdir"), format!("{}/.git\n", root.display())).unwrap();
+        assert_eq!(check().as_deref(), Some("repo"));
+        assert_eq!(project_index(&root, &p, "claude"), None);
     }
 }

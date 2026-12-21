@@ -1,6 +1,25 @@
 # Foreman en Linear y en la terminal
 
-Elige la entrada por encargo. Para conversar con el motor en la terminal ejecuta `fh chat codex` o `fh chat claude` desde la carpeta del proyecto. En [Linear Workbench](https://linear.app/docs/workbench) selecciona el agente local **foreman** una vez registrado. En ambos casos Foreman recibe el pedido antes de llamar al cliente. Los comandos `claude` y `codex` siguen abriendo sus interfaces normales, con sus propios permisos.
+Elige la entrada por encargo. Para conversar con el motor en la terminal ejecuta `fh tui codex` o `fh tui claude` desde la carpeta del proyecto. En [Linear Workbench](https://linear.app/docs/workbench) selecciona el agente local **foreman** una vez registrado. En ambos casos Foreman recibe el pedido antes de llamar al cliente. Los comandos `claude` y `codex` siguen abriendo sus interfaces normales, con sus propios permisos.
+
+## Interfaz de terminal
+
+Abre `fh` en la raíz del repositorio. La interfaz de [Ratatui](https://ratatui.rs/) viene integrada en el binario. También puedes usar `fh tui codex` o `fh tui claude`. El chat de texto `fh chat` y Linear usan la misma sesión de motor, las mismas políticas y el mismo registro local de encargos. Cada conversación se inicia por separado.
+
+| Acción | Tecla o comando |
+| --- | --- |
+| Enviar, insertar otra línea o borrar el borrador | Enter, Alt+Enter o Ctrl+U |
+| Cambiar de cliente | Ctrl+K, flechas y Enter |
+| Retomar un encargo de esta carpeta | Ctrl+R o `/work ID` |
+| Consultar accesos y modelos | `/permisos` y `/models` |
+| Leer el último diagnóstico semanal guardado | `/eval` en la interfaz |
+| Revisar el historial o una solicitud larga | PgUp y PgDn |
+| Rechazar un permiso, cerrar un menú o cancelar el turno | Esc |
+| Salir en reposo | Ctrl+D, Ctrl+C o `/exit` |
+
+Cada llamada indica función y modelo. El tiempo incluye la espera de permisos. Para autorizar una operación, revisa el detalle, escribe el código que aparece al final y pulsa Enter. La interfaz ignora los pegados durante la confirmación. Un código incorrecto, Esc o 120 segundos de espera cancelan el permiso. Ctrl+C durante un turno solicita cancelación. Si una escritura ya se publicó, verás el aviso correspondiente.
+
+Para probar el recorrido sin enviar datos al proveedor, abre `fh`, escribe `/new software`, luego `/permisos` y `/models`. Cambia de cliente con Ctrl+K y repite la consulta. Sal con Ctrl+D. Desde un script, usa `fh query '{}'` para consultar los trabajos.
 
 ## Registrar el agente local una vez
 
@@ -61,6 +80,12 @@ Escribe cada línea en un mensaje aparte. Las dos primeras consultas se resuelve
 
 La integración inicial usa las rutas de Arch Linux `/usr/bin/bwrap`, `/usr/lib/openai-codex/bin/codex` y `/usr/lib/claude-code/claude`. Se necesita el cliente elegido, con sesión iniciada en `~/.codex/auth.json` o `~/.claude/.credentials.json` y archivos privados del usuario. Si la sesión caducó, vuelve a iniciar sesión desde el cliente directo. No pases tokens por el chat. El motor falla si no puede aislar el proceso o si el cliente intenta devolver eventos de herramientas no admitidos. No utiliza ejecutables elegidos por el proyecto.
 
+### Quién concede acceso
+
+El comando local `/permisos` muestra el catálogo del cliente y la etapa actuales. Con `/new software` puedes ver una vista previa sin etapa. El catálogo indica qué puede pedir el modelo. El motor comprueba la ruta, la entrada y el permiso de cada operación cuando se solicita. Elegir «Permitir una vez» en Linear o escribir el código en la terminal autoriza solo esa petición. No cambia `policy.json`.
+
+Cambiar una política requiere acceso al archivo privado en la máquina. El chat gestionado carece de una operación para ello. Un proceso externo con los permisos de tu usuario podría editarlo. Un comando especial o comprobar que hay una terminal no ofrece autenticación exclusiva del propietario. Una administración reservada a una persona requeriría proteger las políticas fuera de esa cuenta y verificar la identidad y el cambio exacto desde un componente independiente.
+
 ### Archivos de software
 
 El permiso `projectTools` es opcional, independiente de `tools` y vacío por defecto. En `domains/software/policy.json` dentro de los datos privados, añade solo los nombres necesarios. Conserva las demás propiedades.
@@ -74,6 +99,24 @@ El permiso `projectTools` es opcional, independiente de `tools` y vacío por def
 `write-file` está disponible en `red`, `implement` e `implementar`. Para reemplazar, el motor exige el hash de una lectura de esa versión en la sesión. Para crear, exige una base nula y un destino libre. Las escrituras externas simultáneas no forman una transacción con Foreman. Evita editores concurrentes y revisa el resultado antes de confirmar la etapa.
 
 En Linux, el reemplazo usa intercambio atómico y conserva la versión desplazada en `recovery/` dentro de los datos privados, fuera de Git. El destino y esa carpeta deben compartir sistema de archivos. Si falla la verificación después del intercambio, el chat avisa que hubo una escritura y el historial registra `result = failed` y `effect = applied_unverified` en la operación y en el turno. Revisa ambas versiones antes de volver a editar. No se sobrescribe automáticamente una tercera edición para revertir. El usuario controla cuándo borrar las copias de recuperación. Se rechaza editar archivos con ACL o atributos extendidos que el motor no pueda preservar.
+
+### Índice técnico del proyecto
+
+`memory-read` consulta la memoria propia del dominio. Para reutilizar un índice técnico de la memoria general sin copiarlo, la política de Software permite asociar cada clon de confianza a un identificador. Ejemplo de campos de la política privada, conservando el resto.
+
+```json
+{
+  "projectTools": ["list-files", "read-file", "project-note"],
+  "projectNotes": {
+    "/home/usuario/Projects/demo": "demo",
+    "/home/usuario/.linear/local-coding-worker/repositories/organizacion/demo": "demo"
+  }
+}
+```
+
+Las claves son rutas absolutas canónicas. Registra por separado los clones que uses en la terminal y en Linear. Los worktrees se reconocen por los enlaces de Git en ambos sentidos. Un nombre de carpeta o un remoto coincidente por sí solos no habilitan la nota. `projectNotes` limita la consulta de notas. Los permisos de archivos se aplican a cualquier repositorio abierto con el dominio Software, solo dentro de su raíz activa.
+
+El modelo solicita `project-note` con `{}`. Solo está disponible si figura en `projectTools`, el cliente puede leer la memoria del dominio y la raíz tiene una asociación. Tras el consentimiento, se lee `proyectos/demo/demo.md` de la memoria configurada. Se omite la cabecera delimitada por `---` y no se siguen enlaces. Se aplican los límites y filtros de contenido de los archivos de texto. Revisa las notas antes de habilitarlas. El contenido autorizado llega al proveedor y puede aparecer en la respuesta.
 
 ## Modelos por tarea
 
