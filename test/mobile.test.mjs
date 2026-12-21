@@ -284,9 +284,11 @@ test('Un token incorrecto, otro usuario, Bearer o el propio código no autentica
   const redeemed = await f.ask(connectPath(code), { headers: jsonAccept });
   assert.deepEqual(restriccionesMobile('canjear', redeemed), []);
   const token = redeemed.body.token;
-  for (const headers of [basic(`${token}-invalido`), basic(token, 'otro'), { authorization: `Bearer ${token}` }, basic(code)]) {
-    const result = await f.ask('/api/info', { headers });
-    assert.deepEqual(restriccionesMobile('denegar', result), []);
+  for (const path of ['/api/info', '/api/session', '/api/event']) {
+    for (const headers of [basic(`${token}-invalido`), basic(token, 'otro'), { authorization: `Bearer ${token}` }, basic(code)]) {
+      const result = await f.ask(path, { headers });
+      assert.deepEqual(restriccionesMobile('denegar', result), [], path);
+    }
   }
   const valid = await f.ask('/api/info', { headers: basic(token) });
   assert.deepEqual(restriccionesMobile('autorizar', valid), []);
@@ -341,7 +343,7 @@ const prohibited = [
   '/api/%69nfo', '/api/session/%73es_abc',
 ];
 
-for (const method of ['GET', 'POST']) {
+for (const method of ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']) {
   test(`${method} de comandos, archivos, terminal, agentes o rutas codificadas nunca llega al upstream`, async (t) => {
     const f = await fixture(t);
     const token = await authorize(f);
@@ -383,7 +385,7 @@ for (const [name, body] of forbiddenPrompts) {
 test('Un upgrade autenticado o anónimo se cierra o rechaza antes de tocar el upstream', async (t) => {
   const f = await fixture(t);
   const token = await authorize(f);
-  for (const path of ['/api/event', '/api/pty/pty_abc', '/api/session/ses_abc']) {
+  for (const path of ['/api/info', '/api/event', '/api/pty/pty_abc', '/api/session/ses_abc']) {
     for (const auth of [{}, basic(token)]) {
       const result = await f.ask(path, {
         upgrade: true,
