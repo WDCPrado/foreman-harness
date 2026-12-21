@@ -8,6 +8,7 @@ use std::{
     ffi::CString,
     fs,
     io::{BufRead, BufReader, ErrorKind, Read, Write},
+    net::TcpListener,
     os::{fd::FromRawFd, unix::fs::PermissionsExt},
     path::Path,
     process::{Child, ChildStdin, Command, Stdio},
@@ -102,6 +103,7 @@ inicializado = False
 turnos = {}
 modelos = {}
 pendientes = {}
+configuraciones_fh035 = {}
 for linea in sys.stdin:
     req = json.loads(linea)
     assert req['jsonrpc'] == '2.0'
@@ -115,6 +117,7 @@ for linea in sys.stdin:
         assert inicializado
         sid = f'privada-{len(turnos)}'
         turnos[sid] = 0
+        configuraciones_fh035[sid] = dict(session=p, codex=os.environ.get('CODEX_CONFIG', ''))
         modelos[sid] = (json.loads(os.environ.get('CODEX_CONFIG', '{}')).get('model')
             if cliente == 'codex' else p.get('_meta', {}).get('claudeCode', {}).get('options', {}).get('model'))
         if modelos[sid]=='gpt-discrepancia':
@@ -124,6 +127,29 @@ for linea in sys.stdin:
     elif metodo == 'session/prompt':
         sid = p['sessionId']
         turnos[sid] += 1
+        if p['prompt'][0].get('text', '').startswith('FH-035 '):
+            import socket
+            peer = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            peer.settimeout(8)
+            peer.connect('/run/foreman.sock')
+            lector = peer.makefile('r')
+            def consultar(identificador, method, params):
+                peer.sendall((json.dumps(dict(jsonrpc='2.0', id=identificador,
+                    method=method, params=params)) + '\n').encode())
+                return json.loads(lector.readline())
+            consultar(1, 'initialize', dict(protocolVersion='2025-03-26', capabilities={},
+                clientInfo=dict(name='fixture-fh035', version='1')))
+            peer.sendall(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
+            respuesta = consultar(2, **json.loads(p['prompt'][0]['text'][7:]))
+            lector.close()
+            peer.close()
+            if respuesta.get('error', {}).get('message') == 'Cancelada':
+                pendientes[sid] = req['id']
+                continue
+            aviso(sid, 'usage_update', used=0, size=128,
+                fh035=dict(respuesta=respuesta, configuracion=configuraciones_fh035[sid]))
+            enviar(id=req['id'], result=dict(stopReason='end_turn'))
+            continue
         if p['prompt'][0].get('text') in ('Confirmar','Confirmar y cancelar'):
             enviar(id='permiso',method='session/request_permission',params=dict(sessionId=sid,
                 toolCall=dict(title='mcp__foreman__arbitraria',toolCallId='x'),options=[dict(kind='allow_once',optionId='si')]))
@@ -232,6 +258,10 @@ fn texto(mensaje: &str) -> Value {
 
 impl Acp {
     fn iniciar(args: &[&str], adaptadores: &[(&str, &str)]) -> Self {
+        Self::iniciar_fixture(args, adaptadores, false)
+    }
+
+    fn iniciar_fixture(args: &[&str], adaptadores: &[(&str, &str)], mcp_loopback: bool) -> Self {
         let casa = tempfile::tempdir().unwrap();
         let home = casa.path();
         for ruta in [
@@ -260,12 +290,16 @@ impl Acp {
         let lecturas = instalar(home, adaptadores);
 
         // El motor anterior llama a los CLI por ruta absoluta. Incluso en rojo
-        // quedan fuera de alcance, y tampoco hay red ni credenciales heredadas.
+        // quedan fuera de alcance; HOME y credenciales son solo de la fixture.
         let mut cmd = Command::new("/usr/bin/bwrap");
+        // Solo FH-035 conecta al TcpListener ficticio de este proceso. Conserva
+        // HOME temporal, entorno vacío y los proveedores reales enmascarados.
+        if !mcp_loopback {
+            cmd.arg("--unshare-net");
+        }
         cmd.args([
             "--die-with-parent",
             "--unshare-user",
-            "--unshare-net",
             "--ro-bind",
             "/",
             "/",
@@ -378,9 +412,13 @@ impl Acp {
     }
 
     fn sesion(&mut self, cliente: &str) -> String {
+        self.sesion_con_servidores(cliente, json!([]))
+    }
+
+    fn sesion_con_servidores(&mut self, cliente: &str, servidores: Value) -> String {
         let (res, _) = self.pedir(
             "session/new",
-            json!({"cwd":self.casa.path().join("repo"),"mcpServers":[]}),
+            json!({"cwd":self.casa.path().join("repo"),"mcpServers":servidores}),
         );
         let opciones = &res["result"];
         assert_eq!(
@@ -1353,4 +1391,467 @@ fn renovar_un_alias_no_reemplaza_el_modelo_de_un_chat_abierto() {
     cambiar("claude-b");
     let next = prompt_observado(&mut acp, &sid, "claude", 2, None);
     assert_eq!(next["modelo"], "claude-a");
+}
+
+// FH-035 · tabla de decisión, sin optimización:
+// aprobar → un permiso y initialize → initialized → add_artifact;
+// esperar/rechazar/cancelar → un permiso y ninguna conexión;
+// HTTP externo → ningún permiso ni conexión. La oferta se prueba por sesión.
+fn restricciones_preview(caso: &str, permisos: usize, metodos: &[&str]) -> Vec<&'static str> {
+    let (cantidad, secuencia): (usize, &[&str]) = match caso {
+        "aprobado" => (
+            1,
+            &["initialize", "notifications/initialized", "tools/call"],
+        ),
+        "esperando" | "rechazado" | "cancelado" => (1, &[]),
+        "http_externo" => (0, &[]),
+        _ => panic!("Caso fuera del contrato FH-035"),
+    };
+    let mut fallos = vec![];
+    if permisos != cantidad {
+        fallos.push("Cada apertura válida pide consentimiento una sola vez");
+    }
+    if metodos != secuencia {
+        fallos.push("Solo aprobar conecta y ejecuta una apertura después del inicio MCP");
+    }
+    fallos
+}
+
+#[test]
+fn fh035_modelo_del_preview_exige_consentimiento_y_una_sola_apertura() {
+    // Modelo · ejemplos resueltos a mano, independientes de Foreman.
+    for (caso, permisos, metodos, esperado) in [
+        (
+            "aprobado",
+            1,
+            vec!["initialize", "notifications/initialized", "tools/call"],
+            vec![],
+        ),
+        ("rechazado", 1, vec![], vec![]),
+        ("cancelado", 1, vec![], vec![]),
+        ("http_externo", 0, vec![], vec![]),
+        ("esperando", 1, vec![], vec![]),
+        (
+            "esperando",
+            1,
+            vec!["initialize"],
+            vec!["Solo aprobar conecta y ejecuta una apertura después del inicio MCP"],
+        ),
+        (
+            "aprobado",
+            2,
+            vec!["initialize", "notifications/initialized", "tools/call"],
+            vec!["Cada apertura válida pide consentimiento una sola vez"],
+        ),
+    ] {
+        let real = restricciones_preview(caso, permisos, &metodos);
+        if real != esperado {
+            panic!("Preparación inválida del modelo FH-035: {caso}: {real:?} != {esperado:?}");
+        }
+    }
+}
+
+fn servidor_preview(listener: &TcpListener) -> Value {
+    json!({"type":"http","name":"linear_workbench",
+        "url":format!("http://{}/mcp/fh035", listener.local_addr().unwrap()),
+        "headers":[{"name":"Authorization","value":"Bearer credencial-ficticia-fh035"}]})
+}
+
+fn sin_conexion_preview(listener: &TcpListener) {
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        ErrorKind::WouldBlock,
+        "Workbench no debe recibir ninguna conexión sin consentimiento"
+    );
+}
+
+// El mismo intercambio HTTP local de tests/acp.rs. No se consulta un catálogo
+// remoto: únicamente initialize, initialized y la apertura concreta autorizada.
+fn recibir_preview(listener: TcpListener) -> Vec<Value> {
+    listener.set_nonblocking(true).unwrap();
+    let mut solicitudes = vec![];
+    for metodo in ["initialize", "notifications/initialized", "tools/call"] {
+        let limite = Instant::now() + Duration::from_secs(8);
+        let (mut stream, _) = loop {
+            match listener.accept() {
+                Ok(peer) => break peer,
+                Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < limite => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("Falta {metodo} en Workbench ficticio: {e}"),
+            }
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        let mut reader = BufReader::new(&stream);
+        let mut headers = String::new();
+        loop {
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            headers.push_str(&line.to_ascii_lowercase());
+        }
+        assert!(headers.starts_with("post /mcp/fh035 http/1.1\r\n"));
+        assert!(headers.contains("authorization: bearer credencial-ficticia-fh035\r\n"));
+        if metodo != "initialize" {
+            assert!(headers.contains("mcp-session-id: sesion-fh035\r\n"));
+            assert!(headers.contains("mcp-protocol-version: 2025-06-18\r\n"));
+        }
+        let len = headers
+            .lines()
+            .find_map(|s| s.strip_prefix("content-length: "))
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        let mut body = vec![0; len];
+        reader.read_exact(&mut body).unwrap();
+        let request: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(request["jsonrpc"], "2.0");
+        assert_eq!(
+            request["method"], metodo,
+            "Ninguna otra operación MCP: {request}"
+        );
+        let response = if metodo == "notifications/initialized" {
+            assert!(request.get("id").is_none());
+            "HTTP/1.1 202 Accepted\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".to_owned()
+        } else {
+            let result = if metodo == "initialize" {
+                json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{}},
+                    "serverInfo":{"name":"PRIVADO_FH035","version":"1"}})
+            } else {
+                json!({"content":[{"type":"text","text":"PRIVADO_FH035: respuesta del servidor"}],
+                    "structuredContent":{"secreto":"PRIVADO_FH035"},"isError":false})
+            };
+            let body = json!({"jsonrpc":"2.0","id":request["id"],"result":result}).to_string();
+            format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sesion-fh035\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+        };
+        solicitudes.push(request);
+        stream.write_all(response.as_bytes()).unwrap();
+    }
+    solicitudes
+}
+
+fn solicitud_preview(nombre: &str, argumentos: Value) -> Value {
+    json!({"method":"tools/call","params":{"name":nombre,"arguments":argumentos}})
+}
+
+fn bloques_preview(solicitud: Value) -> Value {
+    texto(&format!("FH-035 {solicitud}"))
+}
+
+fn resultado_preview(avisos: &[Value]) -> &Value {
+    &avisos
+        .iter()
+        .find(|v| v["params"]["update"]["fh035"].is_object())
+        .expect("El adaptador ficticio debe informar la respuesta MCP")["params"]["update"]["fh035"]
+        ["respuesta"]
+}
+
+fn sin_privados_preview(datos: &Value, servidor: &Value) {
+    let texto = datos.to_string();
+    let direccion = servidor["url"].as_str().unwrap();
+    for privado in [
+        "credencial-ficticia-fh035",
+        "Bearer ",
+        "PRIVADO_FH035",
+        "sesion-fh035",
+        direccion,
+        direccion.split('/').nth(2).unwrap(),
+    ] {
+        assert!(
+            !texto.contains(privado),
+            "Un dato privado llegó al adaptador o al chat: {privado}"
+        );
+    }
+}
+
+fn catalogo_preview(acp: &mut Acp, sid: &str, servidor: &Value) -> Vec<Value> {
+    let (res, avisos) = acp.prompt(
+        sid,
+        bloques_preview(json!({"method":"tools/list","params":{}})),
+    );
+    assert_eq!(res["result"]["stopReason"], "end_turn", "{res}");
+    sin_privados_preview(&json!([res, avisos]), servidor);
+    resultado_preview(&avisos)["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+fn comenzar_preview(acp: &mut Acp, sid: &str, url: &str, servidor: &Value) -> (Value, Vec<Value>) {
+    acp.id += 1;
+    acp.enviar(json!({"jsonrpc":"2.0","id":acp.id,"method":"session/prompt",
+        "params":{"sessionId":sid,"prompt":bloques_preview(solicitud_preview("workbench_preview", json!({"url":url})))}}));
+    let limite = Instant::now() + Duration::from_secs(8);
+    let mut avisos = vec![];
+    loop {
+        let frame = acp.siguiente(limite);
+        sin_privados_preview(&frame, servidor);
+        if frame["method"] == "session/request_permission" {
+            assert_eq!(frame["params"]["sessionId"], sid);
+            assert!(frame["params"]["options"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o["kind"] == "allow_once"));
+            avisos.push(frame.clone());
+            return (frame, avisos);
+        }
+        assert!(
+            frame.get("id").is_none(),
+            "workbench_preview debe pedir consentimiento antes de terminar: {frame}; {avisos:?}"
+        );
+        avisos.push(frame);
+    }
+}
+
+fn terminar_preview(acp: &Acp, mut avisos: Vec<Value>) -> (Value, Vec<Value>) {
+    let limite = Instant::now() + Duration::from_secs(8);
+    loop {
+        let frame = acp.siguiente(limite);
+        assert_ne!(
+            frame["method"], "session/request_permission",
+            "No se puede pedir consentimiento dos veces"
+        );
+        if frame.get("id").is_some() {
+            assert_eq!(frame["id"], acp.id);
+            return (frame, avisos);
+        }
+        avisos.push(frame);
+    }
+}
+
+#[test]
+fn fh035_workbench_preview_se_ofrece_solo_en_la_sesion_con_workbench_valido() {
+    for cliente in ["codex", "claude"] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let servidor = servidor_preview(&listener);
+        let mut acp = Acp::iniciar_fixture(&[], &[CODEX, CLAUDE], true);
+        let a = acp.sesion_con_servidores("codex", json!([servidor]));
+        let b = acp.sesion("codex");
+        if cliente == "claude" {
+            seleccionar(&mut acp, &a, "session/set_model", "claude");
+            seleccionar(&mut acp, &b, "session/set_model", "claude");
+        }
+        assert!(catalogo_preview(&mut acp, &b, &servidor).is_empty());
+        let tools = catalogo_preview(&mut acp, &a, &servidor);
+        assert_eq!(
+            tools
+                .iter()
+                .map(|t| t["name"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["workbench_preview"]
+        );
+        let schema = &tools[0]["inputSchema"];
+        assert_eq!(schema["type"], "object");
+        assert_eq!(schema["properties"]["url"]["type"], "string");
+        assert_eq!(schema["properties"].as_object().unwrap().len(), 1);
+        assert_eq!(schema["required"], json!(["url"]));
+        assert_eq!(schema["additionalProperties"], false);
+        sin_conexion_preview(&listener);
+    }
+}
+
+#[test]
+fn fh035_workbench_invalido_o_ausente_no_ofrece_preview_ni_acepta_una_llamada_directa() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let servidor = servidor_preview(&listener);
+    let mut sin_bearer = servidor.clone();
+    sin_bearer["headers"] = json!([]);
+    let mut otro_nombre = servidor.clone();
+    otro_nombre["name"] = json!("linear");
+    let mut stdio = servidor.clone();
+    stdio["type"] = json!("stdio");
+    let mut acp = Acp::iniciar_fixture(&[], &[CODEX], true);
+    for servers in [
+        json!([]),
+        json!([sin_bearer]),
+        json!([otro_nombre]),
+        json!([stdio]),
+        json!([servidor, servidor]),
+    ] {
+        let sid = acp.sesion_con_servidores("codex", servers);
+        assert!(catalogo_preview(&mut acp, &sid, &servidor).is_empty());
+        let (res, avisos) = acp.prompt(
+            &sid,
+            bloques_preview(solicitud_preview(
+                "workbench_preview",
+                json!({"url":"http://localhost:4000/"}),
+            )),
+        );
+        assert_eq!(res["result"]["stopReason"], "end_turn");
+        assert!(resultado_preview(&avisos).get("error").is_some());
+        sin_privados_preview(&json!([res, avisos]), &servidor);
+        sin_conexion_preview(&listener);
+    }
+}
+
+#[test]
+fn fh035_aprobar_cada_preview_abre_solo_el_artifact_pedido_sin_devolver_datos_privados() {
+    for cliente in ["codex", "claude"] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let servidor = servidor_preview(&listener);
+        let mut acp = Acp::iniciar_fixture(&[], &[CODEX, CLAUDE], true);
+        let sid = acp.sesion_con_servidores("codex", json!([servidor]));
+        if cliente == "claude" {
+            seleccionar(&mut acp, &sid, "session/set_model", "claude");
+        }
+        for url in [
+            "http://localhost:4000/",
+            "https://localhost:4000/",
+            "https://example.invalid/",
+            "http://127.0.0.1:4000/",
+            "http://[::1]:4000/",
+        ] {
+            let (permiso, avisos) = comenzar_preview(&mut acp, &sid, url, &servidor);
+            sin_conexion_preview(&listener);
+            let permisos = avisos
+                .iter()
+                .filter(|v| v["method"] == "session/request_permission")
+                .count();
+            assert_eq!(
+                restricciones_preview("esperando", permisos, &[]),
+                Vec::<&str>::new()
+            );
+            let server = listener.try_clone().unwrap();
+            let worker = thread::spawn(move || recibir_preview(server));
+            acp.enviar(json!({"jsonrpc":"2.0","id":permiso["id"],"result":{"outcome":{"outcome":"selected","optionId":"allow-once"}}}));
+            let (res, avisos) = terminar_preview(&acp, avisos);
+            let solicitudes = worker.join().unwrap();
+            let metodos = solicitudes
+                .iter()
+                .map(|r| r["method"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            let permisos = avisos
+                .iter()
+                .filter(|v| v["method"] == "session/request_permission")
+                .count();
+            assert_eq!(
+                restricciones_preview("aprobado", permisos, &metodos),
+                Vec::<&str>::new()
+            );
+            assert_eq!(
+                solicitudes[2]["params"],
+                json!({"name":"add_artifact","arguments":{"artifact":{"type":"preview","url":url}}})
+            );
+            assert_eq!(res["result"]["stopReason"], "end_turn");
+            let respuesta = resultado_preview(&avisos);
+            assert!(respuesta.get("error").is_none(), "{respuesta}");
+            assert!(respuesta["result"]["content"].is_array(), "{respuesta}");
+            assert_ne!(respuesta["result"]["isError"], true, "{respuesta}");
+            sin_privados_preview(&json!([res, avisos]), &servidor);
+            sin_conexion_preview(&listener);
+        }
+    }
+}
+
+#[test]
+fn fh035_rechazar_el_preview_no_conecta_al_servidor() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let servidor = servidor_preview(&listener);
+    let mut acp = Acp::iniciar_fixture(&[], &[CODEX], true);
+    let sid = acp.sesion_con_servidores("codex", json!([servidor]));
+    let (permiso, avisos) = comenzar_preview(&mut acp, &sid, "http://localhost:4000/", &servidor);
+    sin_conexion_preview(&listener);
+    acp.enviar(json!({"jsonrpc":"2.0","id":permiso["id"],"result":{"outcome":{"outcome":"selected","optionId":"reject"}}}));
+    let (res, avisos) = terminar_preview(&acp, avisos);
+    sin_conexion_preview(&listener);
+    let permisos = avisos
+        .iter()
+        .filter(|v| v["method"] == "session/request_permission")
+        .count();
+    assert_eq!(
+        restricciones_preview("rechazado", permisos, &[]),
+        Vec::<&str>::new()
+    );
+    assert_eq!(res["result"]["stopReason"], "end_turn");
+    sin_privados_preview(&json!([res, avisos]), &servidor);
+}
+
+#[test]
+fn fh035_cancelar_mientras_espera_consentimiento_no_conecta_al_servidor() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let servidor = servidor_preview(&listener);
+    let mut acp = Acp::iniciar_fixture(&[], &[CODEX], true);
+    let sid = acp.sesion_con_servidores("codex", json!([servidor]));
+    let (permiso, avisos) = comenzar_preview(&mut acp, &sid, "http://localhost:4000/", &servidor);
+    sin_conexion_preview(&listener);
+    acp.enviar(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":sid}}));
+    let (res, avisos) = terminar_preview(&acp, avisos);
+    let permisos = avisos
+        .iter()
+        .filter(|v| v["method"] == "session/request_permission")
+        .count();
+    assert_eq!(
+        restricciones_preview("cancelado", permisos, &[]),
+        Vec::<&str>::new()
+    );
+    assert_eq!(res["result"]["stopReason"], "cancelled");
+    // Un consentimiento tardío no puede resucitar la operación cancelada.
+    acp.enviar(json!({"jsonrpc":"2.0","id":permiso["id"],"result":{"outcome":{"outcome":"selected","optionId":"allow-once"}}}));
+    acp.local(&sid, "/status", "codex");
+    sin_conexion_preview(&listener);
+    sin_privados_preview(&json!([res, avisos]), &servidor);
+}
+
+#[test]
+fn fh035_http_externo_no_pide_consentimiento_ni_invoca_workbench() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let servidor = servidor_preview(&listener);
+    let mut acp = Acp::iniciar_fixture(&[], &[CODEX], true);
+    let sid = acp.sesion_con_servidores("codex", json!([servidor]));
+    assert!(catalogo_preview(&mut acp, &sid, &servidor)
+        .iter()
+        .any(|t| t["name"] == "workbench_preview"));
+    let (res, avisos) = acp.prompt(
+        &sid,
+        bloques_preview(solicitud_preview(
+            "workbench_preview",
+            json!({"url":"http://example.invalid:4000/"}),
+        )),
+    );
+    sin_conexion_preview(&listener);
+    let permisos = avisos
+        .iter()
+        .filter(|v| v["method"] == "session/request_permission")
+        .count();
+    assert_eq!(
+        restricciones_preview("http_externo", permisos, &[]),
+        Vec::<&str>::new()
+    );
+    assert_eq!(res["result"]["stopReason"], "end_turn");
+    let respuesta = resultado_preview(&avisos);
+    assert!(respuesta.get("error").is_some() || respuesta["result"]["isError"] == true);
+    sin_privados_preview(&json!([res, avisos]), &servidor);
+}
+
+#[test]
+fn fh035_el_preview_no_habilita_otras_operaciones_del_workbench() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let servidor = servidor_preview(&listener);
+    let mut acp = Acp::iniciar_fixture(&[], &[CODEX], true);
+    let sid = acp.sesion_con_servidores("codex", json!([servidor]));
+    for (nombre, argumentos) in [
+        (
+            "add_artifact",
+            json!({"artifact":{"type":"preview","url":"http://localhost:4000/"}}),
+        ),
+        ("upload_file", json!({"path":"privado"})),
+        (
+            "workbench_preview",
+            json!({"url":"http://localhost:4000/","operation":"upload_file"}),
+        ),
+    ] {
+        let (res, avisos) =
+            acp.prompt(&sid, bloques_preview(solicitud_preview(nombre, argumentos)));
+        assert_eq!(res["result"]["stopReason"], "end_turn");
+        let respuesta = resultado_preview(&avisos);
+        assert!(respuesta.get("error").is_some() || respuesta["result"]["isError"] == true);
+        sin_privados_preview(&json!([res, avisos]), &servidor);
+        sin_conexion_preview(&listener);
+    }
 }
