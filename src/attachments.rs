@@ -110,6 +110,18 @@ pub fn redact_links(text: &mut String) {
     }
 }
 
+// El Markdown indica una imagen con «![» o con la extensión en su nombre.
+fn picture(before: &str) -> bool {
+    let Some((start, name)) = before.strip_suffix("](").and_then(|s| s.rsplit_once('[')) else {
+        return false;
+    };
+    let name = name.to_ascii_lowercase();
+    start.ends_with('!')
+        || [".png", ".jpg", ".jpeg", ".gif", ".webp"]
+            .iter()
+            .any(|ext| name.ends_with(ext))
+}
+
 pub enum Reference<'a> {
     Linear(&'a str),
     Project(&'a str),
@@ -248,6 +260,26 @@ pub fn prepare(
             Failure
         );
     }
+    // Linear ya descarga las imágenes del mensaje y las añade como bloques. Pedir
+    // permiso para bajarlas otra vez detenía el turno. Si falta alguna, se piden.
+    let mut pictures: Vec<&str> = normalized
+        .iter()
+        .filter(|b| b["type"] == "text")
+        .filter_map(|b| b["text"].as_str())
+        .flat_map(|text| {
+            LINKS
+                .find_iter(text)
+                .filter(|m| picture(&text[..m.start()]))
+                .map(|m| m.as_str())
+        })
+        .collect();
+    pictures.sort_unstable();
+    pictures.dedup();
+    let delivered = normalized
+        .iter()
+        .filter(|b| b["type"] == "image" && b["data"].is_string())
+        .count()
+        >= pictures.len();
     for block in &normalized {
         match block["type"].as_str() {
             Some("image") => output.push(block.clone()),
@@ -265,8 +297,14 @@ pub fn prepare(
                         if !url.contains("signature=") {
                             continue;
                         }
-                        ensure!(SIGNED.is_match(url), Failure);
                         let before = &text[..link.start()];
+                        if delivered && picture(before) {
+                            clean.push_str(&text[end..link.start()]);
+                            clean.push_str("foreman://image");
+                            end = link.end();
+                            continue;
+                        }
+                        ensure!(SIGNED.is_match(url), Failure);
                         let name = before
                             .strip_suffix("](")
                             .and_then(|s| s.rsplit_once('['))

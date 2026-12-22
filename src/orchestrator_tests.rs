@@ -19,6 +19,8 @@ pub(super) fn fixture() -> (TempDir, Session) {
     fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
     let session = Session {
         bridge: None,
+        conversation: None,
+        chat: None,
         primary: None,
         effort: None,
         resolved_alias: None,

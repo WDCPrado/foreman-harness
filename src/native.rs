@@ -2,6 +2,7 @@
 //! Cada CLI conserva sus herramientas. El socket añade los servicios de Foreman.
 use super::*;
 use crate::attachments::{self, Reference};
+use regex::Regex;
 use std::{
     io::{BufRead, BufReader, ErrorKind, Read},
     os::{
@@ -9,6 +10,7 @@ use std::{
         unix::net::{UnixListener, UnixStream},
     },
     process::{Child, ChildStdin, ChildStdout, Stdio},
+    sync::LazyLock,
     time::Duration,
 };
 
@@ -170,6 +172,18 @@ pub(super) struct Bridge {
     session_id: String,
     embedded_context: bool,
     effort: Option<Effort>,
+    // Llamadas anunciadas sin argumentos, a la espera de que el CLI los envíe.
+    announced: HashMap<String, Value>,
+    // Sesiones de los subagentes que anunció el CLI.
+    children: BTreeSet<String>,
+    // Los que siguen trabajando. Pueden continuar cuando termina el turno.
+    running: BTreeSet<String>,
+    // Tramas recibidas durante una espera y solicitudes llegadas entre turnos,
+    // que se atienden con el próximo mensaje.
+    deferred: Vec<Value>,
+    // Ya se avisó que hay una solicitud esperando el próximo mensaje.
+    noticed: bool,
+    resumed: bool,
     pub(super) usage: Option<(u64, u64)>,
     context: InferenceContext,
     revision: Value,
@@ -180,6 +194,125 @@ impl Drop for Bridge {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+pub(super) struct Conversation {
+    id: String,
+    // Huella de las guías y permisos con que se creó. Si cambian no se retoma.
+    seal: String,
+    effort: Option<String>,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct Saved {
+    root: PathBuf,
+    model: String,
+    primary: Option<String>,
+    effort: Option<String>,
+    resolved_alias: Option<String>,
+    work: Option<String>,
+    selected: Option<Value>,
+    disabled: BTreeSet<String>,
+    conversation: Option<Conversation>,
+}
+
+fn seal(context: &InferenceContext, job: &Value) -> String {
+    use sha2::{Digest, Sha256};
+    let text = format!("{context:?} {} {}", job["work"], job["revision"]);
+    format!("{:x}", Sha256::digest(text))
+}
+
+fn chat_file(home: &std::path::Path, chat: &str) -> Result<PathBuf> {
+    ensure!(
+        chat.len() == 32 && chat.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Sesión inválida"
+    );
+    Ok(home.join("chats").join(format!("{chat}.json")))
+}
+
+impl Session {
+    pub(crate) fn restore(root: PathBuf, chat: &str) -> Result<Self> {
+        let mut session = Self::new(root)?;
+        let saved: Saved =
+            serde_json::from_str(&crate::safe::read(&chat_file(&session.home, chat)?)?)?;
+        ensure!(saved.root == session.root, "La sesión es de otra carpeta");
+        session.model = saved.model;
+        session.primary = saved.primary;
+        session.effort = saved.effort;
+        session.resolved_alias = saved.resolved_alias;
+        session.work = saved.work;
+        session.selected = saved.selected;
+        session.disabled = saved.disabled;
+        session.conversation = saved.conversation;
+        Ok(session)
+    }
+
+    // Solo identificadores y ajustes, sin mensajes. Un registro atrasado podría
+    // devolver un permiso retirado: si no se puede actualizar, se elimina.
+    // ponytail: no se purgan (menos de 1 KiB por chat); añadir caducidad si estorban.
+    pub(crate) fn save(&self) {
+        let Some(chat) = &self.chat else { return };
+        let Ok(path) = chat_file(&self.home, chat) else {
+            return;
+        };
+        let write = || -> Result<()> {
+            let dir = path.parent().unwrap();
+            crate::safe::dir(dir, true)?;
+            let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+            serde_json::to_writer(
+                &mut tmp,
+                &Saved {
+                    root: self.root.clone(),
+                    model: self.model.clone(),
+                    primary: self.primary.clone(),
+                    effort: self.effort.clone(),
+                    resolved_alias: self.resolved_alias.clone(),
+                    work: self.work.clone(),
+                    selected: self.selected.clone(),
+                    disabled: self.disabled.clone(),
+                    conversation: self.conversation.clone(),
+                },
+            )?;
+            tmp.persist(&path)?;
+            Ok(())
+        };
+        if write().is_err() {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ClientFailure {
+    code: i32,
+    cause: String,
+}
+impl std::fmt::Display for ClientFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.cause)
+    }
+}
+impl std::error::Error for ClientFailure {}
+
+// La causa llega a la interfaz salvo que parezca incluir una credencial.
+pub(crate) fn public_failure(error: &anyhow::Error) -> (i32, String) {
+    // -32000 permite a la interfaz ofrecer el inicio de sesión del CLI.
+    let code = match error.downcast_ref::<ClientFailure>() {
+        Some(failure) if failure.code == -32000 => -32000,
+        _ => -32603,
+    };
+    let mut text = visible_controls(&error.to_string()).replace('\n', " ");
+    attachments::redact_links(&mut text);
+    hide_secrets(&mut text);
+    if text.trim().is_empty() {
+        return (code, String::new());
+    }
+    let end = text.floor_char_boundary(300);
+    (
+        code,
+        format!(" Causa: {}.", text[..end].trim().trim_end_matches('.')),
+    )
 }
 
 struct Turn<'a> {
@@ -405,6 +538,47 @@ fn private_field(name: &str) -> bool {
         .any(|suffix| name.ends_with(suffix))
 }
 
+// Lo mismo que muestra el CLI, sin credenciales, entorno ni enlaces firmados.
+fn public_input(value: &mut Value) {
+    match value {
+        Value::Object(fields) => {
+            fields.retain(|name, _| !private_field(name));
+            fields.values_mut().for_each(public_input);
+        }
+        Value::Array(values) => values.iter_mut().for_each(public_input),
+        Value::String(text) => {
+            attachments::redact_links(text);
+            hide_secrets(text);
+        }
+        _ => (),
+    }
+}
+
+// ponytail: reconoce formas habituales de credencial. Una clave sin nombre ni
+// prefijo conocido se ve igual que en el CLI.
+fn hide_secrets(text: &mut String) {
+    static SECRETS: LazyLock<[Regex; 7]> = LazyLock::new(|| {
+        let name = r"[a-z0-9_-]*(?:token|secret|passw(?:or)?d|api[_-]?key|access[_-]?key|signature)[a-z0-9_-]*";
+        let value = r#"(?:\\?"[^"]*"?|'[^']*'?|[^\s"'&;$][^\s"'&;]*)"#;
+        [
+            r#"(?i)(\b(?:authorization|cookie)\\?["']?\s*[:=]\s*)\\?["']?[^"'\r\n]+"#.into(),
+            r"(?i)(\bbearer\s+)[a-z0-9._~+/=-]+".into(),
+            format!(r#"(?i)({name}\\?["']?\s*[=:]\s*|--{name}\s+){value}"#),
+            r#"(\s(?:-u|--user)[\s=]+["']?[^\s:"']+:)[^\s"']+"#.into(),
+            r"(://[^\s/:@]*:)[^\s/@]+(?P<fin>@)".into(),
+            r"()\b(?:sk-|gh[pousr]_|github_pat_|xox[a-z]-|AKIA|lin_api_|glpat-)[A-Za-z0-9_-]{8,}"
+                .into(),
+            r"()-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*".into(),
+        ]
+        .map(|rule: String| Regex::new(&rule).unwrap())
+    });
+    for rule in SECRETS.iter() {
+        if rule.is_match(text) {
+            *text = rule.replace_all(text, "${1}[oculto]${fin}").into_owned();
+        }
+    }
+}
+
 fn has_private_input(value: &Value) -> bool {
     match value {
         Value::Object(fields) => fields
@@ -598,18 +772,29 @@ impl Bridge {
             session_id: String::new(),
             embedded_context: false,
             effort: None,
+            announced: HashMap::new(),
+            children: BTreeSet::new(),
+            running: BTreeSet::new(),
+            deferred: Vec::new(),
+            noticed: false,
+            resumed: false,
             usage: None,
             context,
             revision: turn.job["revision"].clone(),
         };
         nonblocking(&bridge.input)?;
         nonblocking(bridge.output.socket.get_ref())?;
+        let mut capabilities = json!({});
+        if acp::ClientUi::supports_form(turn.ui.as_ref()) {
+            capabilities["elicitation"] = json!({"form":{}});
+        }
+        if turn.session.chat.is_some() && turn.ui.as_ref().is_some_and(|ui| ui.subagents) {
+            capabilities["subagents"] = json!({});
+        }
         let hello = bridge.request(
             turn,
             "initialize",
-            json!({"protocolVersion":1,"clientCapabilities":if acp::ClientUi::supports_form(turn.ui.as_ref()) {
-                json!({"elicitation":{"form":{}}})
-            } else { json!({}) },
+            json!({"protocolVersion":1,"clientCapabilities":capabilities,
             "clientInfo":{"name":"foreman","version":env!("CARGO_PKG_VERSION")}}),
         )?;
         ensure!(hello["protocolVersion"] == 1, "Versión ACP incompatible");
@@ -619,6 +804,34 @@ impl Bridge {
         if turn.session.model == "claude" {
             new["_meta"] = json!({"claudeCode":{"options":{"model":model}}});
         }
+        let seal = seal(&bridge.context, turn.job);
+        let previous = turn.session.conversation.clone();
+        if let Some(saved) = previous.as_ref().filter(|saved| {
+            saved.seal == seal
+                && hello["agentCapabilities"]["sessionCapabilities"]["resume"].is_object()
+        }) {
+            let mut params = new.clone();
+            params["sessionId"] = json!(saved.id);
+            let resumed = bridge
+                .request(turn, "session/resume", params)
+                .and_then(|reply| {
+                    check_selected_model(&reply, &turn.session.model, &model)?;
+                    Ok(reply)
+                });
+            if let Ok(reply) = resumed {
+                bridge.effort = Effort::read(&reply);
+                // El valor actual puede ser el que se eligió antes de retomar.
+                if let (Some(effort), Some(initial)) = (&mut bridge.effort, &saved.effort) {
+                    if initial == "default" || effort.levels.contains(initial) {
+                        effort.initial.clone_from(initial);
+                    }
+                }
+                bridge.session_id.clone_from(&saved.id);
+                bridge.resumed = true;
+                return Ok(bridge);
+            }
+            turn.current(&bridge.context)?;
+        }
         let started = bridge.request(turn, "session/new", new)?;
         bridge.effort = Effort::read(&started);
         check_selected_model(&started, &turn.session.model, &model)?;
@@ -627,10 +840,24 @@ impl Bridge {
             .filter(|s| !s.is_empty())
             .context("Falta sesión")?
             .into();
+        if previous.is_some() {
+            (turn.event)(
+                json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text",
+                "text":"No pude retomar la conversación anterior del CLI o cambiaron sus guías y permisos. Empecé una nueva y puede faltar parte del historial.\n\n"}}),
+            )?;
+        }
+        turn.session.conversation = Some(Conversation {
+            id: bridge.session_id.clone(),
+            seal,
+            effort: bridge.effort.as_ref().map(|e| e.initial.clone()),
+        });
+        // Guardar antes del mensaje: el proceso puede terminar a mitad del turno.
+        turn.session.save();
         Ok(bridge)
     }
 
-    fn service(&mut self, turn: &mut Turn<'_>, active: bool) -> Result<bool> {
+    // `remote` permite contactar a los servidores de la sesión por HTTP.
+    fn service(&mut self, turn: &mut Turn<'_>, active: bool, remote: bool) -> Result<bool> {
         let mut busy = false;
         for channel in &mut self.channels {
             match channel.listener.accept() {
@@ -651,10 +878,21 @@ impl Bridge {
                 match peer.read() {
                     Ok(Some(req)) => {
                         busy = true;
-                        ensure!(
-                            active || req["method"] != "tools/call",
-                            "Operación fuera de turno"
-                        );
+                        // Un subagente puede seguir trabajando al terminar el turno.
+                        // Se le responde sin ejecutar nada, y el chat continúa.
+                        let refused = !active && req["method"] == "tools/call"
+                            || !remote && channel.server.is_some();
+                        if refused && req.get("id").is_none() {
+                            continue;
+                        }
+                        if refused {
+                            let reply = json!({"jsonrpc":"2.0","id":req["id"],"error":{"code":-32000,
+                                "message":"Las herramientas de Foreman solo se ejecutan durante un turno. Pide continuar con un nuevo mensaje."}});
+                            if send(peer.socket.get_mut(), &reply, turn.cancel).is_err() {
+                                channel.peers.swap_remove(index);
+                            }
+                            continue;
+                        }
                         let reply = turn.mcp(
                             channel.server.as_deref(),
                             &mut channel.http,
@@ -689,12 +927,284 @@ impl Bridge {
         Ok(busy)
     }
 
+    fn knows(&self, session: &Value) -> bool {
+        session
+            .as_str()
+            .is_some_and(|id| id == self.session_id || self.children.contains(id))
+    }
+
+    fn relay(&mut self, turn: &mut Turn<'_>, params: &mut Value) -> Result<()> {
+        let child = params["sessionId"]
+            .as_str()
+            .filter(|id| *id != self.session_id)
+            .map(str::to_owned);
+        let mut update = params["update"].take();
+        let kind = update["sessionUpdate"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let shared = matches!(
+            kind.as_str(),
+            "agent_message_chunk"
+                | "agent_thought_chunk"
+                | "tool_call"
+                | "tool_call_update"
+                | "plan"
+                | "subagent_update"
+                | "session_message"
+                | "session_message_chunk"
+        );
+        // El uso y los comandos de un subagente no son los del chat.
+        let own = matches!(
+            kind.as_str(),
+            "usage_update" | "session_info_update" | "available_commands_update"
+        );
+        if !shared && (child.is_some() || !own) {
+            return Ok(());
+        }
+        // El uso corresponde a esta sesión del adaptador. Se descarta
+        // junto con el proceso al cambiar de modelo o de encargo.
+        if kind == "usage_update" {
+            self.usage = update["used"]
+                .as_u64()
+                .zip(update["size"].as_u64())
+                .filter(|(_, size)| *size > 0);
+        }
+        let Some(fields) = update.as_object_mut() else {
+            return Ok(());
+        };
+        fields.remove("_meta");
+        match kind.as_str() {
+            "tool_call" | "tool_call_update" => {
+                fields.retain(|key, _| {
+                    matches!(
+                        key.as_str(),
+                        "sessionUpdate"
+                            | "toolCallId"
+                            | "kind"
+                            | "title"
+                            | "status"
+                            | "name"
+                            | "rawInput"
+                            | "locations"
+                    )
+                });
+                // El contenido de los archivos queda en el CLI. La acción muestra su ruta.
+                if let Some(input) = fields.get_mut("rawInput").and_then(Value::as_object_mut) {
+                    for body in [
+                        "content",
+                        "old_string",
+                        "new_string",
+                        "new_source",
+                        "edits",
+                        "unified_diff",
+                    ] {
+                        input.remove(body);
+                    }
+                }
+                for key in ["title", "rawInput", "locations"] {
+                    if let Some(value) = fields.get_mut(key) {
+                        public_input(value);
+                    }
+                }
+            }
+            "subagent_update" => {
+                if let Some(id) = fields.get("sessionId").and_then(Value::as_str) {
+                    self.children.insert(id.to_owned());
+                    match fields.get("state").and_then(|s| s["state"].as_str()) {
+                        Some("idle") => self.running.remove(id),
+                        Some(_) => self.running.insert(id.to_owned()),
+                        None => false,
+                    };
+                }
+                // Detener el chat detiene a sus subagentes. No ofrecer por
+                // separado una cancelación que Foreman no reenvía.
+                fields.remove("capabilities");
+                fields.values_mut().for_each(public_input);
+            }
+            "plan" => fields.values_mut().for_each(public_input),
+            "session_message" | "session_message_chunk" => {
+                // La interfaz conoce el chat por su ID de Foreman.
+                for key in ["senderSessionId", "recipientSessionId"] {
+                    if fields.get(key).is_some_and(|id| *id == self.session_id) {
+                        fields.insert(key.into(), json!(turn.session.chat));
+                    }
+                }
+                if let Some(content) = fields.get_mut("content") {
+                    public_input(content);
+                }
+            }
+            _ => (),
+        }
+        let Some(mut update) = self.complete_call(update) else {
+            return Ok(());
+        };
+        if let Some(child) = child {
+            update[acp::CHILD] = json!(child);
+        }
+        (turn.event)(update)
+    }
+
+    // Sin actividad no hay nada que leer ni autorización que comprobar.
+    fn ready(&self) -> bool {
+        let channels = self.channels.iter().flat_map(|channel| {
+            let peers = channel.peers.iter().map(|p| p.socket.get_ref().as_raw_fd());
+            peers.chain([channel.listener.as_raw_fd()])
+        });
+        let mut fds: Vec<_> = channels
+            .chain([self.output.socket.get_ref().as_raw_fd()])
+            .map(|fd| libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            })
+            .collect();
+        // SAFETY: `fds` vive durante la llamada, que no espera.
+        self.deferred
+            .iter()
+            .any(|frame| !self.noticed || frame.get("id").is_none())
+            || !self.output.socket.buffer().is_empty()
+            || self
+                .channels
+                .iter()
+                .flat_map(|channel| &channel.peers)
+                .any(|peer| !peer.socket.buffer().is_empty())
+            || unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 0) } != 0
+    }
+
+    // Detiene el turno y los subagentes que el CLI deja trabajando aparte.
+    fn stop(&mut self) -> Result<()> {
+        let (requests, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.deferred)
+            .into_iter()
+            .partition(|frame| frame["method"].is_string() && frame.get("id").is_some());
+        self.deferred = rest;
+        for request in &requests {
+            self.refuse(request)?;
+        }
+        for id in self.running.iter().chain([&self.session_id]) {
+            writeln!(
+                self.input,
+                "{}",
+                json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":id}})
+            )?;
+        }
+        Ok(())
+    }
+
+    fn refuse(&mut self, request: &Value) -> Result<()> {
+        let result = if request["method"] == "elicitation/create" {
+            json!({"action":"cancel"})
+        } else {
+            json!({"outcome":{"outcome":"cancelled"}})
+        };
+        writeln!(
+            self.input,
+            "{}",
+            json!({"jsonrpc":"2.0","id":request["id"],"result":result})
+        )?;
+        Ok(())
+    }
+
+    // Durante una espera, el CLI puede retirar su solicitud. El resto de las
+    // tramas se conserva en orden.
+    fn withdrawn(&mut self, id: &Value) -> bool {
+        while self.deferred.len() < 1024 {
+            match self.output.read() {
+                Ok(Some(frame)) if frame["method"] == "$/cancel_request" => {
+                    if frame["params"]["requestId"] == *id {
+                        return true;
+                    }
+                    self.forget(&frame);
+                }
+                Ok(Some(frame)) => self.deferred.push(frame),
+                Ok(None) => return false,
+                Err(_) => return true,
+            }
+        }
+        false
+    }
+
+    fn forget(&mut self, cancel: &Value) {
+        let id = &cancel["params"]["requestId"];
+        self.deferred
+            .retain(|frame| frame["method"].is_null() || frame.get("id") != Some(id));
+    }
+
+    // Lo que el CLI sigue haciendo al terminar el turno (subagentes o tareas en
+    // segundo plano). No espera ni autoriza nada.
+    fn background(&mut self, turn: &mut Turn<'_>) -> Result<()> {
+        turn.current(&self.context)?;
+        // La sesión está bloqueada: no esperar a un servidor por HTTP.
+        let drain = Instant::now();
+        while self.service(turn, false, false)? && drain.elapsed() < Duration::from_secs(1) {}
+        let (requests, early): (Vec<_>, Vec<_>) = std::mem::take(&mut self.deferred)
+            .into_iter()
+            .partition(|frame| frame.get("id").is_some());
+        self.deferred = requests;
+        let mut early = early.into_iter();
+        while let Some(mut frame) = match early.next() {
+            Some(frame) => Some(frame),
+            None => self.output.read()?,
+        } {
+            ensure!(frame["jsonrpc"] == "2.0", "Trama no válida");
+            if frame["method"] == "$/cancel_request" {
+                self.forget(&frame);
+            } else if frame.get("id").is_some() {
+                if frame["method"].is_string() {
+                    self.deferred.push(frame);
+                }
+            } else if frame["method"] == "session/update"
+                && self.knows(&frame["params"]["sessionId"])
+            {
+                if frame["params"]["update"]["sessionUpdate"] == "config_option_update" {
+                    if frame["params"]["sessionId"] == self.session_id {
+                        self.observe_effort(&frame["params"]["update"]);
+                    }
+                } else {
+                    self.relay(turn, &mut frame["params"])?;
+                }
+            }
+        }
+        if self.deferred.is_empty() {
+            self.noticed = false;
+        } else if !self.noticed {
+            self.noticed = true;
+            (turn.event)(
+                json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text",
+                "text":"Una tarea en segundo plano necesita tu respuesta. Escribe un mensaje para verla.\n\n"}}),
+            )?;
+        }
+        Ok(())
+    }
+
+    // Claude anuncia la herramienta con argumentos vacíos y los envía después.
+    // Publicar ambos avisos duplica la acción en Linear («Run Terminal»).
+    fn complete_call(&mut self, mut update: Value) -> Option<Value> {
+        let Some(id) = update["toolCallId"].as_str().map(str::to_owned) else {
+            return Some(update);
+        };
+        if let Some(mut call) = self.announced.remove(&id) {
+            if let (Some(call), Some(fields)) = (call.as_object_mut(), update.as_object_mut()) {
+                fields.remove("sessionUpdate");
+                call.append(fields);
+            }
+            update = call;
+        } else if update["sessionUpdate"] != "tool_call" {
+            return Some(update);
+        }
+        if update["status"] == "pending" && update["rawInput"] == json!({}) {
+            self.announced.insert(id, update);
+            return None;
+        }
+        Some(update)
+    }
+
     fn request(&mut self, turn: &mut Turn<'_>, method: &str, params: Value) -> Result<Value> {
         self.id += 1;
         let mut req = json!({"jsonrpc":"2.0","id":self.id,"method":method,"params":params});
         // No arrastrar llamadas MCP enviadas entre dos turnos al siguiente.
         let drain = Instant::now();
-        while self.service(turn, false)? {
+        while self.service(turn, false, true)? {
             ensure!(
                 drain.elapsed() < Duration::from_secs(2),
                 "Actividad entre turnos"
@@ -710,6 +1220,9 @@ impl Bridge {
         turn.current(&self.context)?;
         let active = method == "session/prompt";
         if active {
+            self.noticed = false;
+        }
+        if active {
             turn.attach_history(&mut req["params"]["prompt"], self.embedded_context)?;
         }
         send(&mut self.input, &req, turn.cancel)?;
@@ -720,20 +1233,31 @@ impl Bridge {
                 // Una cancelación reconocida conserva la sesión. Si el adaptador
                 // no confirma el cierre, Drop elimina el proceso completo.
                 ensure!(active, "Inicio cancelado");
-                writeln!(
-                    self.input,
-                    "{}",
-                    json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":self.session_id}})
-                )?;
+                self.stop()?;
                 let sent = Instant::now();
                 while sent.elapsed() < Duration::from_secs(2) {
-                    if let Some(mut reply) = self.output.read()? {
+                    let next = if self.deferred.is_empty() {
+                        self.output.read()?
+                    } else {
+                        Some(self.deferred.remove(0))
+                    };
+                    if let Some(mut reply) = next {
+                        // El turno pudo terminar justo antes de la cancelación.
                         if reply["jsonrpc"] == "2.0"
                             && reply["id"] == self.id
                             && reply.get("method").is_none()
-                            && reply["result"]["stopReason"] == "cancelled"
+                            && reply["result"].is_object()
                         {
-                            return Ok(reply["result"].take());
+                            return Ok(json!({"stopReason":"cancelled"}));
+                        }
+                        if reply["method"].is_string() && reply.get("id").is_some() {
+                            self.refuse(&reply)?;
+                        }
+                        // La interfaz debe saber que el subagente se detuvo.
+                        if reply["params"]["update"]["sessionUpdate"] == "subagent_update"
+                            && self.knows(&reply["params"]["sessionId"])
+                        {
+                            self.relay(turn, &mut reply["params"])?;
                         }
                     } else {
                         std::thread::sleep(PAUSE);
@@ -749,25 +1273,41 @@ impl Bridge {
                 turn.current(&self.context)?;
                 last_check = Instant::now();
             }
-            let busy = self.service(turn, active)?;
+            let busy = self.service(turn, active, true)?;
             if turn.cancel.load(Ordering::Acquire) {
                 continue;
             }
-            let Some(mut frame) = self.output.read()? else {
+            let waiting = active && !self.deferred.is_empty();
+            let next = if waiting {
+                Some(self.deferred.remove(0))
+            } else {
+                self.output.read()?
+            };
+            let Some(mut frame) = next else {
                 if !busy {
                     std::thread::sleep(PAUSE);
                 }
                 continue;
             };
             ensure!(frame["jsonrpc"] == "2.0", "Trama no válida");
-            let ours = active && frame["params"]["sessionId"] == self.session_id;
+            let ours = active && self.knows(&frame["params"]["sessionId"]);
             match frame.get("method").and_then(Value::as_str) {
                 None => {
+                    if frame["id"] == self.id && frame["error"].is_object() {
+                        let failure = &frame["error"];
+                        let mut cause = failure["message"].as_str().unwrap_or("").to_owned();
+                        if let Some(detail) = failure["data"]["details"].as_str() {
+                            cause.push_str(&format!(" ({detail})"));
+                        }
+                        return Err(ClientFailure {
+                            code: failure["code"].as_i64().unwrap_or(0) as i32,
+                            cause,
+                        }
+                        .into());
+                    }
                     ensure!(
-                        frame["id"] == self.id
-                            && frame.get("error").is_none()
-                            && frame["result"].is_object(),
-                        "Fallo del cliente"
+                        frame["id"] == self.id && frame["result"].is_object(),
+                        "Respuesta inválida del adaptador"
                     );
                     return Ok(frame["result"].take());
                 }
@@ -779,49 +1319,13 @@ impl Bridge {
                     self.observe_effort(&frame["params"]["update"]);
                 }
                 Some("session/update") if ours => {
-                    let mut update = frame["params"]["update"].take();
-                    // El uso corresponde a esta sesión del adaptador. Se descarta
-                    // junto con el proceso al cambiar de modelo o de encargo.
-                    if update["sessionUpdate"] == "usage_update" {
-                        self.usage = update["used"]
-                            .as_u64()
-                            .zip(update["size"].as_u64())
-                            .filter(|(_, size)| *size > 0);
-                    }
-                    if let Some(fields) = update.as_object_mut() {
-                        fields.remove("_meta");
-                        if matches!(
-                            fields.get("sessionUpdate").and_then(Value::as_str),
-                            Some("tool_call" | "tool_call_update")
-                        ) {
-                            if let Some(Value::String(title)) = fields.get_mut("title") {
-                                attachments::redact_links(title);
-                            }
-                            fields.retain(|key, _| {
-                                matches!(
-                                    key.as_str(),
-                                    "sessionUpdate" | "toolCallId" | "kind" | "title" | "status"
-                                )
-                            });
-                        }
-                    }
-                    if matches!(
-                        update["sessionUpdate"].as_str(),
-                        Some(
-                            "agent_message_chunk"
-                                | "tool_call"
-                                | "tool_call_update"
-                                | "plan"
-                                | "usage_update"
-                                | "session_info_update"
-                        )
-                    ) {
-                        (turn.event)(update)?;
-                    }
+                    self.relay(turn, &mut frame["params"])?;
                 }
                 Some("elicitation/create") => {
                     let result = if ours {
-                        acp::ClientUi::question(turn.ui.as_ref(), &frame["params"])?
+                        acp::ClientUi::question(turn.ui.as_ref(), &frame["params"], &mut || {
+                            self.withdrawn(&frame["id"])
+                        })?
                     } else {
                         json!({"action":"cancel"})
                     };
@@ -845,7 +1349,9 @@ impl Bridge {
                 Some("session/request_permission") if ours => {
                     let p = &frame["params"];
                     let selected = if let Some(detail) = permission_detail(&p["toolCall"]) {
-                        acp::ClientUi::choose(turn.ui.as_ref(), p, &detail)?
+                        acp::ClientUi::choose(turn.ui.as_ref(), p, &detail, &mut || {
+                            self.withdrawn(&frame["id"])
+                        })?
                     } else {
                         None
                     };
@@ -871,6 +1377,7 @@ impl Bridge {
                         )?;
                     }
                 }
+                Some("$/cancel_request") => self.forget(&frame),
                 _ if frame.get("id").is_some() => {
                     send(
                         &mut self.input,
@@ -1004,6 +1511,49 @@ impl Session {
         }
     }
 
+    pub(crate) fn background(
+        &mut self,
+        stop: bool,
+        ui: acp::ClientUi<'_>,
+        mut event: impl FnMut(Value) -> Result<()>,
+    ) {
+        let Some(mut bridge) = self.bridge.take() else {
+            return;
+        };
+        let result = (|| -> Result<()> {
+            if stop {
+                bridge.stop()?;
+            }
+            if !bridge.ready() {
+                return Ok(());
+            }
+            let job = self.active()?;
+            bridge.background(&mut Turn {
+                pending: None,
+                session: self,
+                job: &job,
+                cancel: &AtomicBool::new(false),
+                ui: Some(ui),
+                permit: &mut |_, _, _| Ok(false),
+                event: &mut event,
+            })
+        })();
+        // Si el proceso terminó o cambió la autorización, el próximo mensaje
+        // retoma la conversación con las comprobaciones habituales.
+        if result.is_ok() {
+            self.bridge = Some(bridge);
+        } else if !bridge.running.is_empty() {
+            for id in &bridge.running {
+                let _ = event(json!({"sessionUpdate":"subagent_update","sessionId":id,
+                    "state":{"state":"idle","stopReason":"cancelled"}}));
+            }
+            let _ = event(
+                json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text",
+                "text":"Se detuvo el trabajo en segundo plano del CLI. Escribe un mensaje para continuar.\n\n"}}),
+            );
+        }
+    }
+
     pub(crate) fn native_prompt(
         &mut self,
         blocks: &Value,
@@ -1092,7 +1642,9 @@ impl Session {
             }
             let mut answer = String::new();
             let mut forward = |update: Value| {
-                if update["sessionUpdate"] == "agent_message_chunk" && answer.len() < EXCERPT_BYTES
+                if update["sessionUpdate"] == "agent_message_chunk"
+                    && update.get(acp::CHILD).is_none()
+                    && answer.len() < EXCERPT_BYTES
                 {
                     if let Some(text) = visible_text(&update["content"]) {
                         answer.push_str(
@@ -1135,7 +1687,8 @@ impl Session {
             if turn.session.effort.as_deref() == Some("default") {
                 turn.session.effort = None;
             }
-            if switched {
+            // Una conversación retomada ya tiene su historial.
+            if switched && !bridge.resumed {
                 turn.pending = recent.take();
             }
             let response = bridge.request(
@@ -1194,6 +1747,59 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn la_accion_visible_oculta_credenciales_y_conserva_el_comando() {
+        for (original, visible) in [
+            (
+                "rg -n token src && cargo test",
+                "rg -n token src && cargo test",
+            ),
+            ("API_TOKEN=$TOKEN pnpm dev", "API_TOKEN=$TOKEN pnpm dev"),
+            (
+                "PGPASSWORD=PRIVADO psql -h db",
+                "PGPASSWORD=[oculto] psql -h db",
+            ),
+            (
+                "curl -H 'Authorization: Basic PRIVADO==' http://localhost:3000",
+                "curl -H 'Authorization: [oculto]' http://localhost:3000",
+            ),
+            (
+                "curl -H \"Authorization: Bearer PRIVADO\"",
+                "curl -H \"Authorization: [oculto]\"",
+            ),
+            (
+                "app --password PRIVADO --port 1",
+                "app --password [oculto] --port 1",
+            ),
+            (
+                "psql postgres://ana:PRIVADO@db/x",
+                "psql postgres://ana:[oculto]@db/x",
+            ),
+            ("echo ghp_PRIVADO123456 | sort", "echo [oculto] | sort"),
+            (
+                "curl -u ana:PRIVADO http://localhost:3000",
+                "curl -u ana:[oculto] http://localhost:3000",
+            ),
+            (
+                "app --password \"mi PRIVADO\" -v",
+                "app --password [oculto] -v",
+            ),
+            ("DB_PASSWORD='$PRIVADO' app", "DB_PASSWORD=[oculto] app"),
+            (
+                "curl -H 'Cookie: sid=PRIVADO; b=2' x",
+                "curl -H 'Cookie: [oculto]' x",
+            ),
+            (
+                r#"curl -d "{\"password\":\"PRIVADO\"}" x"#,
+                r#"curl -d "{\"password\":[oculto]}" x"#,
+            ),
+        ] {
+            let mut input = json!({"command":original,"access_token":"PRIVADO"});
+            public_input(&mut input);
+            assert_eq!(input, json!({"command":visible}));
+        }
+    }
 
     #[test]
     #[cfg(target_os = "linux")]

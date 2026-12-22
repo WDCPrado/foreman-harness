@@ -104,6 +104,8 @@ def aviso(sid, tipo, **datos):
 inicializado = False
 capacidades_pregunta_fh045 = {}
 turnos = {}
+# Opt-in: el CLI conserva sus conversaciones entre procesos.
+conversaciones = host / '.conversaciones'
 modelos = {}
 pendientes = {}
 configuraciones_fh035 = {}
@@ -129,13 +131,25 @@ def socket_foreman(sid):
 for linea in sys.stdin:
     req = json.loads(linea)
     assert req['jsonrpc'] == '2.0'
-    metodo, p = req['method'], req['params']
+    metodo, p = req.get('method'), req.get('params')
     if metodo == 'initialize':
         assert p['protocolVersion'] == 1 and not inicializado
         inicializado = True
         capacidades_pregunta_fh045 = p.get('clientCapabilities', {})
         enviar(id=req['id'], result=dict(protocolVersion=1, authMethods=[],
-            agentCapabilities=dict(promptCapabilities=dict(image=True, embeddedContext=True))))
+            agentCapabilities=dict(promptCapabilities=dict(image=True, embeddedContext=True),
+                sessionCapabilities=dict(resume={}) if conversaciones.exists() else {})))
+    elif metodo == 'session/resume' and conversaciones.exists():
+        sid = p['sessionId']
+        guardadas = json.loads(conversaciones.read_text())
+        if sid not in guardadas:
+            enviar(id=req['id'], error=dict(code=-32002, message='Resource not found'))
+            continue
+        turnos[sid] = guardadas[sid]
+        configuraciones_fh035[sid] = dict(session=p, codex=os.environ.get('CODEX_CONFIG', ''),
+            home=str(Path.home()), cwd=os.getcwd(), argv=sys.argv[1:])
+        modelos[sid] = None
+        enviar(id=req['id'], result={})
     elif metodo == 'session/new':
         assert inicializado
         sid = f'privada-{len(turnos)}'
@@ -166,6 +180,75 @@ for linea in sys.stdin:
     elif metodo == 'session/prompt':
         sid = p['sessionId']
         turnos[sid] += 1
+        if conversaciones.exists():
+            conversaciones.write_text(json.dumps(turnos))
+        if p['prompt'][0].get('text') == 'Cerrar el proceso':
+            os._exit(1)
+        if p['prompt'][0].get('text', '').startswith('Fallar con '):
+            enviar(id=req['id'], error=json.loads(p['prompt'][0]['text'][11:]))
+            continue
+        if p['prompt'][0].get('text') == 'Subagente sin terminar':
+            aviso(sid, 'subagent_update', sessionId='hija', state=dict(state='running'))
+            enviar(id=req['id'], result=dict(stopReason='end_turn'))
+            continue
+        if p['prompt'][0].get('text') == 'Subagente en segundo plano':
+            import time
+            capaz = 'subagents' in capacidades_pregunta_fh045
+            if capaz:
+                aviso(sid, 'subagent_update', sessionId='hija', title='Revisar', capabilities=dict(cancel={}), state=dict(state='running'))
+                aviso(sid, 'session_message', messageId='m1', senderSessionId=sid, recipientSessionId='hija')
+                aviso('desconocida', 'agent_message_chunk', content=dict(type='text', text='ajeno'))
+            aviso(sid, 'agent_message_chunk', content=dict(type='text', text='Sigue en curso'))
+            enviar(id=req['id'], result=dict(stopReason='end_turn'))
+            if capaz:
+                time.sleep(.3)
+                aviso('hija', 'tool_call', toolCallId='h1', kind='execute', title='ls', status='in_progress', rawInput=dict(command='ls'))
+                aviso(sid, 'subagent_update', sessionId='hija', state=dict(state='idle'))
+            continue
+        if p['prompt'][0].get('text') in ('Permiso retirado', 'Permiso tardío', 'Dos permisos y fin'):
+            import time
+            def permiso(rid):
+                enviar(id=rid, method='session/request_permission', params=dict(sessionId=sid,
+                    toolCall=dict(title='Bash', toolCallId=rid, rawInput=dict(command='echo ' + rid)),
+                    options=[dict(kind='allow_once', optionId='si')]))
+            def retirar(rid):
+                enviar(method='$/cancel_request', params=dict(requestId=rid))
+            if p['prompt'][0]['text'] == 'Permiso retirado':
+                permiso('r1')
+                time.sleep(.2)
+                aviso(sid, 'agent_message_chunk', content=dict(type='text', text='Sin permiso'))
+                retirar('r1')
+                sys.stdin.readline()
+                enviar(id=req['id'], result=dict(stopReason='end_turn'))
+            elif p['prompt'][0]['text'] == 'Dos permisos y fin':
+                permiso('r4')
+                enviar(id=req['id'], result=dict(stopReason='end_turn'))
+                permiso('r5')
+            else:
+                enviar(id=req['id'], result=dict(stopReason='end_turn'))
+                time.sleep(.2)
+                permiso('r2')
+                permiso('r3')
+                retirar('r2')
+            continue
+        if p['prompt'][0].get('text') == 'Publicar comandos':
+            aviso(sid, 'available_commands_update', availableCommands=[
+                dict(name='compact', description='Resumir'), dict(name='status', description='Del CLI')])
+            enviar(id=req['id'], result=dict(stopReason='end_turn'))
+            continue
+        if p['prompt'][0].get('text') == 'Comando en dos pasos':
+            meta = dict(claudeCode=dict(toolName='Bash'))
+            aviso(sid, 'tool_call', toolCallId='c1', name='Bash', kind='execute', title='Terminal',
+                status='pending', rawInput={}, content=[], _meta=meta)
+            aviso(sid, 'tool_call_update', toolCallId='c1', _meta=meta)
+            aviso(sid, 'tool_call_update', toolCallId='c1', title='ls -la', _meta=meta,
+                rawInput=dict(command='ls -la', env=dict(CLAVE='PRIVADO_STREAM')))
+            aviso(sid, 'tool_call_update', toolCallId='c1', status='completed', rawOutput='PRIVADO_STREAM')
+            aviso(sid, 'tool_call', toolCallId='c2', name='SinArgumentos', kind='other', title='Tareas',
+                status='pending', rawInput={})
+            aviso(sid, 'tool_call_update', toolCallId='c2', status='completed')
+            enviar(id=req['id'], result=dict(stopReason='end_turn'))
+            continue
         if p['prompt'][0].get('text', '').startswith('FH045-PREGUNTA '):
             caso = p['prompt'][0]['text'].split(' ', 1)[1]
             observacion = dict(capabilities=capacidades_pregunta_fh045, privateSession=sid)
@@ -308,7 +391,7 @@ for linea in sys.stdin:
         aviso(sid, 'agent_thought_chunk', content=dict(type='text', text='interno'))
         if p["prompt"][0].get("text") == "HISTORIA_CODEX_A con anotación":
             aviso(sid,"agent_message_chunk",content=dict(type="text",text="privado",annotations=dict(audience=["assistant"])))
-        aviso(sid, 'tool_call', toolCallId='t17', kind='read', title='Lectura', status='in_progress',rawInput=dict(note='privado'),_meta=dict(secret='privado'))
+        aviso(sid, 'tool_call', toolCallId='t17', kind='read', title='Lectura', status='in_progress',rawInput=dict(path='nota.txt',access_token='privado'),_meta=dict(secret='privado'))
         aviso(sid, 'tool_call_update', toolCallId='t17', status='completed',rawOutput='privado',content=[dict(type='content',content=dict(type='text',text='privado'))])
         # Un recurso recibido nunca se convierte en respuesta pública ni en eco.
         originales = [b for b in p['prompt'] if b.get('type') != 'resource']
@@ -352,12 +435,21 @@ for linea in sys.stdin:
         enviar(id=req['id'], result=dict(stopReason='end_turn'))
         if p['prompt']==[dict(type='text',text='Petición tardía')]:
             import socket, time
-            time.sleep(.05)
+            time.sleep(.3)
             peer=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
             peer.connect(socket_foreman(sid))
-            peer.sendall(b'{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"software_guide"}}\n')
+            # Dos peticiones en una sola escritura: ninguna puede quedar esperando.
+            peer.sendall(b''.join(b'{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"software_guide"}}\n' % i for i in (8, 9)))
+            peer.settimeout(5)
+            lector=peer.makefile()
+            (host/'.tardia').write_text('[' + lector.readline() + ',' + lector.readline() + ']\n')
     elif metodo == 'session/cancel':
-        enviar(id=pendientes.pop(p['sessionId']), result=dict(stopReason='cancelled'))
+        with (host/'.cancelados').open('a') as registro:
+            registro.write('hija ' if p['sessionId'] == 'hija' else 'chat ')
+        if p['sessionId'] in pendientes:
+            enviar(id=pendientes.pop(p['sessionId']), result=dict(stopReason='cancelled'))
+    elif metodo is None:
+        (host/'.respuesta').write_text(json.dumps(req))
     else:
         enviar(id=req['id'], error=dict(code=-32601, message='Método desconocido'))
 "#;
@@ -446,7 +538,57 @@ impl Acp {
             "steps":[{"id":"entrega","label":"Entrega","tools":[]}]});
         archivo(&home.join("data/profile.json"), &perfil.to_string(), 0o600);
         let lecturas = instalar(home, adaptadores);
+        let (child, entrada, salida) = Self::abrir(home, args, mcp_loopback);
+        let mut acp = Self {
+            casa,
+            child,
+            entrada,
+            salida,
+            lecturas,
+            id: 0,
+            terminal: !args.is_empty(),
+            inicializacion: Value::Null,
+        };
+        acp.presentar(capacidades);
+        acp
+    }
 
+    fn presentar(&mut self, capacidades: Value) {
+        let (res, _) = self.pedir(
+            "initialize",
+            json!({"protocolVersion":1,"clientCapabilities":capacidades}),
+        );
+        assert_eq!(res["result"]["protocolVersion"], 1, "{res}");
+        self.inicializacion = res;
+    }
+
+    // Mismo HOME y datos con otro proceso, como cuando Linear reinicia el agente.
+    fn reiniciar(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let home = self.casa.path().to_owned();
+        (self.child, self.entrada, self.salida) = Self::abrir(&home, &[], false);
+        self.presentar(json!({}));
+    }
+
+    // Lo que anotó el adaptador simulado en su carpeta.
+    fn registro(&self, nombre: &str, final_: &str) -> String {
+        let limite = Instant::now() + Duration::from_secs(5);
+        loop {
+            let texto = fs::read_to_string(self.casa.path().join(nombre)).unwrap_or_default();
+            if texto.ends_with(final_) && !texto.is_empty() {
+                return texto;
+            }
+            assert!(Instant::now() < limite, "Falta {nombre}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn abrir(
+        home: &Path,
+        args: &[&str],
+        mcp_loopback: bool,
+    ) -> (Child, ChildStdin, mpsc::Receiver<Value>) {
         // El motor anterior llama a los CLI por ruta absoluta. Incluso en rojo
         // quedan fuera de alcance; HOME y credenciales son solo de la fixture.
         let mut cmd = Command::new("/usr/bin/bwrap");
@@ -518,23 +660,7 @@ impl Acp {
                 }
             }
         });
-        let mut acp = Self {
-            casa,
-            child,
-            entrada,
-            salida,
-            lecturas,
-            id: 0,
-            terminal: !args.is_empty(),
-            inicializacion: Value::Null,
-        };
-        let (res, _) = acp.pedir(
-            "initialize",
-            json!({"protocolVersion":1,"clientCapabilities":capacidades}),
-        );
-        assert_eq!(res["result"]["protocolVersion"], 1, "{res}");
-        acp.inicializacion = res;
-        acp
+        (child, entrada, salida)
     }
 
     fn leyo_adaptador(&self) -> bool {
@@ -605,14 +731,16 @@ impl Acp {
             "Los nombres de cliente solo son alias de entrada: {res}"
         );
         let sid = res["result"]["sessionId"].as_str().unwrap().to_owned();
+        let limite = Instant::now() + Duration::from_secs(5);
+        let mut tipos = vec!["available_commands_update"];
         if self.terminal {
-            let limite = Instant::now() + Duration::from_secs(5);
-            for tipo in ["available_commands_update", "agent_message_chunk"] {
-                assert_eq!(
-                    self.siguiente(limite)["params"]["update"]["sessionUpdate"],
-                    tipo
-                );
-            }
+            tipos.push("agent_message_chunk");
+        }
+        for tipo in tipos {
+            assert_eq!(
+                self.siguiente(limite)["params"]["update"]["sessionUpdate"],
+                tipo
+            );
         }
         sid
     }
@@ -637,7 +765,8 @@ impl Acp {
     fn turno(&mut self, sid: &str, cliente: &str, numero: usize, bloques: Value) {
         let esperados = [
             json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":format!("Respuesta libre de {cliente} · {numero}.\n")}}),
-            json!({"sessionUpdate":"tool_call","toolCallId":"t17","kind":"read","title":"Lectura","status":"in_progress"}),
+            json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"interno"}}),
+            json!({"sessionUpdate":"tool_call","toolCallId":"t17","kind":"read","title":"Lectura","status":"in_progress","rawInput":{"path":"nota.txt"}}),
             json!({"sessionUpdate":"tool_call_update","toolCallId":"t17","status":"completed"}),
             json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":format!("Recibí {bloques}")}}),
             json!({"sessionUpdate":"usage_update","used":17,"size":128}),
@@ -777,14 +906,17 @@ fn un_titulo_aparente_de_foreman_no_autoriza_una_operacion_del_adaptador() {
 }
 
 #[test]
-fn una_llamada_mcp_entre_turnos_no_se_ejecuta_con_el_siguiente_mensaje() {
+fn una_llamada_mcp_entre_turnos_se_rechaza_y_el_chat_continua() {
     let mut acp = Acp::iniciar(&[], &[CODEX]);
     let sid = acp.sesion("codex");
     acp.turno(&sid, "codex", 1, texto("Petición tardía"));
-    thread::sleep(Duration::from_millis(220));
-    let (res, avisos) = acp.prompt(&sid, texto("Otra pregunta"));
-    assert!(res.get("error").is_some());
-    assert!(!json!(avisos).to_string().contains("Respuesta libre"));
+    let respuestas: Value = serde_json::from_str(&acp.registro(".tardia", "]\n")).unwrap();
+    for (respuesta, id) in respuestas.as_array().unwrap().iter().zip([8, 9]) {
+        assert_eq!(respuesta["id"], id);
+        assert_eq!(respuesta["error"]["code"], -32000, "{respuesta}");
+        assert!(respuesta.get("result").is_none());
+    }
+    acp.turno(&sid, "codex", 2, texto("Otra pregunta"));
 }
 
 #[test]
@@ -1138,7 +1270,8 @@ fn prompt_observado(
     );
     let esperados = [
         json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":format!("Respuesta libre de {cliente} · {numero}.\n")}}),
-        json!({"sessionUpdate":"tool_call","toolCallId":"t17","kind":"read","title":"Lectura","status":"in_progress"}),
+        json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"interno"}}),
+        json!({"sessionUpdate":"tool_call","toolCallId":"t17","kind":"read","title":"Lectura","status":"in_progress","rawInput":{"path":"nota.txt"}}),
         json!({"sessionUpdate":"tool_call_update","toolCallId":"t17","status":"completed"}),
         json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":format!("Recibí {bloques}")}}),
         uso.clone(),
@@ -2411,3 +2544,6 @@ include!("cases/effort_fh043.rs");
 include!("cases/commands_fh045.rs");
 
 include!("cases/questions_fh045.rs");
+
+#[path = "cases/continuidad.rs"]
+mod continuidad;

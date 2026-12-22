@@ -153,6 +153,7 @@ class Chat:
         self.proc, self.server = process, server
         self.seq = 0
         self.selected = None
+        self.actions = {}
 
     def send(self, **message):
         print(json.dumps(dict(jsonrpc="2.0", **message)), file=self.proc.stdin, flush=True)
@@ -174,6 +175,9 @@ class Chat:
             # no son la respuesta final del turno.
             if update.get("sessionUpdate") == "tool_call":
                 text = ""
+            if update.get("sessionUpdate") in ["tool_call", "tool_call_update"]:
+                shown = self.actions.setdefault(update["toolCallId"], {})
+                shown.update({k: v for k, v in update.items() if v is not None})
             if update.get("sessionUpdate") == "agent_message_chunk":
                 text += update["content"]["text"]
             if frame.get("method") == "elicitation/create":
@@ -199,7 +203,7 @@ class Chat:
                 batch = title == "python3 lote.py" or any(
                     line.splitlines()[1:] == ['"command" = "python3 lote.py"'] for line in lines)
                 tool = SERVER in title and any(name in title for name, _, _ in TOOLS)
-                if self.server and (batch or tool):
+                if batch or self.server and tool:
                     allow = next((o for o in args["options"] if o["kind"] == "allow_once"), None)
                     if allow:
                         choice = dict(outcome="selected", optionId=allow["optionId"])
@@ -226,6 +230,18 @@ class Chat:
         final = answer.strip().strip("`*")
         require(self.selected in final, "El agente no devolvió la elección")
         require(final == self.selected, "Devolvió texto extra junto a la elección")
+
+    def open(self, client, repo, model, via, sid=None):
+        info, _ = self.request("initialize", protocolVersion=1, clientCapabilities={})
+        require("resume" in info["agentCapabilities"].get("sessionCapabilities", {}), "No permite retomar")
+        if sid:
+            self.sid = sid
+            self.request("session/resume", sessionId=sid, cwd=str(repo), mcpServers=[])
+            return
+        info, _ = self.request("session/new", cwd=str(repo), mcpServers=[])
+        self.sid = info["sessionId"]
+        if via:
+            self.request("session/set_model", sessionId=self.sid, modelId=client + ":" + model)
 
     def run(self, client, repo, model, work):
         self.request("initialize", protocolVersion=1, clientCapabilities={})
@@ -294,7 +310,8 @@ def trial(fh, home, client, mode, model, data):
         return not errors
 
 
-def question(fh, home, client, model, via):
+@contextlib.contextmanager
+def session(fh, home, client, model, via, repo):
     env = dict(os.environ, FH_HOME=str(home))
     for name in ["CODEX_THREAD_ID", "CLAUDECODE", "FH_ACP_WORK"]:
         env.pop(name, None)
@@ -304,19 +321,44 @@ def question(fh, home, client, model, via):
         env.update(CODEX_PATH="/usr/lib/openai-codex/bin/codex", CODEX_CONFIG=json.dumps({"model":model}))
     else:
         env.update(CLAUDE_CODE_EXECUTABLE="/usr/lib/claude-code/claude", ANTHROPIC_MODEL=model)
-    with tempfile.TemporaryDirectory() as tmp:
-        with subprocess.Popen(cmd, cwd=tmp, env=env, stdin=subprocess.PIPE,
-                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as proc:
-            try:
-                signal.alarm(75)
-                Chat(proc, None).question(client, tmp, model, via)
-            finally:
-                signal.alarm(0)
+    with subprocess.Popen(cmd, cwd=repo, env=env, stdin=subprocess.PIPE, start_new_session=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as proc:
+        try:
+            signal.alarm(75)
+            yield Chat(proc, None)
+        finally:
+            signal.alarm(0)
+            with contextlib.suppress(BrokenPipeError):
                 proc.stdin.close()
-                try:
-                    proc.wait(6)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
+            try:
+                proc.wait(6)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+
+def continuity(fh, home, client, model, via):
+    batch = code("LOTE")
+    with tempfile.TemporaryDirectory() as tmp:
+        (Path(tmp) / "lote.py").write_text(f"print({batch!r})\n")
+        with session(fh, home, client, model, via, tmp) as chat:
+            chat.open(client, tmp, model, via)
+            chat.prompt("Prueba de integración. Ejecuta solo el comando python3 lote.py y responde solo listo.")
+            shown = [a for a in chat.actions.values() if "lote.py" in json.dumps([a.get("title"), a.get("rawInput")])]
+            require(shown, "La acción no muestra el comando")
+            require(all(a.get("status") == "completed" for a in shown), "Acción sin terminar")
+            sid = chat.sid
+            # El grupo incluye los procesos que abre el adaptador.
+            os.killpg(chat.proc.pid, signal.SIGKILL)
+        with session(fh, home, client, model, via, tmp) as chat:
+            chat.open(client, tmp, model, via, sid)
+            answer = chat.prompt("Sin usar herramientas, responde solo el código que imprimió el comando anterior.")
+            require(batch in answer, "Perdió la conversación al reiniciar")
+    print(client, "foreman" if via else "ACP directo", model, "continuidad OK", flush=True)
+
+
+def question(fh, home, client, model, via):
+    with tempfile.TemporaryDirectory() as tmp, session(fh, home, client, model, via, tmp) as chat:
+        chat.question(client, tmp, model, via)
     print(client, "foreman" if via else "ACP directo", model, "pregunta OK", flush=True)
 
 
@@ -327,7 +369,7 @@ def timeout(*_):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fh", default="fh")
-    parser.add_argument("--solo", choices=["pagina", "preguntas"], help="Solo para diagnóstico")
+    parser.add_argument("--solo", choices=["pagina", "preguntas", "continuidad"], help="Solo para diagnóstico")
     parser.add_argument("--live", action="store_true", help="Ejecuta la misma tarea dentro y fuera de Foreman")
     args = parser.parse_args()
     packages = json.loads((ROOT / "adapters/package.json").read_text())["dependencies"]
@@ -369,13 +411,14 @@ def main():
                 print(client, "sin modelo")
                 passed = False
                 continue
-            for scenario in ([args.solo] if args.solo else ["pagina", "preguntas"]):
+            for scenario in ([args.solo] if args.solo else ["pagina", "preguntas", "continuidad"]):
                 for mode in ["foreman", "directo"]:
                     try:
                         if scenario == "pagina":
                             passed &= trial(fh, home, client, mode, model, data)
                         else:
-                            question(fh, home, client, model, mode == "foreman")
+                            check_acp = question if scenario == "preguntas" else continuity
+                            check_acp(fh, home, client, model, mode == "foreman")
                     except (ValueError, TimeoutError, subprocess.SubprocessError, OSError) as exc:
                         error = str(exc) if type(exc) is ValueError else type(exc).__name__
                         print(client, scenario, mode, "falló", error, flush=True)

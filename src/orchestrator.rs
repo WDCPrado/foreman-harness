@@ -119,7 +119,7 @@ impl Decision {
 
 // La identidad del índice nunca se serializa en el prompt. Forma parte de
 // las comprobaciones al volver de una autorización o de una inferencia.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct ProjectNote {
     vault: PathBuf,
     id: String,
@@ -141,7 +141,7 @@ impl ProjectNote {
         Ok(name)
     }
 }
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Access {
     mode: crate::permission_mode::Mode,
     tools: Value,
@@ -151,7 +151,7 @@ struct Access {
     autonomous: bool,
     automatic: BTreeSet<(String, String)>,
 }
-#[derive(PartialEq)]
+#[derive(Debug, PartialEq)]
 struct InferenceContext {
     scope: Value,
     access: Access,
@@ -241,6 +241,9 @@ impl std::error::Error for ModelUnavailable {}
 
 pub struct Session {
     bridge: Option<native::Bridge>,
+    // Conversación que guarda el CLI. Permite retomarla si su proceso termina.
+    conversation: Option<native::Conversation>,
+    pub(crate) chat: Option<String>,
     handoff: Option<History>,
     pub(crate) on_call: Option<Box<CallObserver>>,
     home: PathBuf,
@@ -309,6 +312,8 @@ impl Session {
         let model = clients(&home)?.into_iter().next().unwrap_or_default();
         let mut session = Self {
             bridge: None,
+            conversation: None,
+            chat: None,
             handoff: None,
             on_call: None,
             home,
@@ -455,6 +460,7 @@ impl Session {
     fn clear(&mut self) {
         self.resolved_alias = None;
         self.bridge = None;
+        self.conversation = None;
         self.handoff = None;
         self.previous = None;
         self.reads.clear();

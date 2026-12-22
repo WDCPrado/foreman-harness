@@ -44,6 +44,8 @@ pub fn token() -> Result<String> {
     Ok(format!("{:032x}", u128::from_le_bytes(bytes)))
 }
 
+const IDLE: Duration = Duration::from_millis(100);
+
 type Pending = Mutex<Option<(String, mpsc::Sender<Option<String>>)>>;
 
 #[derive(Default)]
@@ -53,7 +55,6 @@ struct Turn {
     question: Mutex<Option<(String, mpsc::Sender<Option<Value>>)>>,
     activity: Mutex<Option<Progress>>,
     coordinator: AtomicBool,
-    terminal: bool,
 }
 
 fn tool_kind(tool: &str) -> &'static str {
@@ -124,13 +125,6 @@ fn model_title(role: &str, model: &str, step: &str) -> String {
 }
 
 impl Turn {
-    fn new(terminal: bool) -> Arc<Self> {
-        Arc::new(Self {
-            terminal,
-            ..Self::default()
-        })
-    }
-
     // Una llamada a la vez; el permiso siempre lleva su propio ID JSON-RPC.
     fn progress(&self, event: Activity<'_>) -> Result<Option<Value>> {
         let mut active = self.activity.lock().unwrap();
@@ -260,7 +254,10 @@ impl Turn {
             {"optionId":"allow-once","kind":"allow_once","name":allow},
             {"optionId":"reject","kind":"reject_once","name":"Rechazar"}
         ]);
-        Ok(self.ask(session, id, call, &options)?.as_deref() == Some("allow-once"))
+        Ok(self
+            .ask(session, id, call, &options, &mut || false)?
+            .as_deref()
+            == Some("allow-once"))
     }
 
     fn ask(
@@ -269,6 +266,7 @@ impl Turn {
         id: String,
         call: Value,
         options: &Value,
+        withdrawn: &mut dyn FnMut() -> bool,
     ) -> Result<Option<String>> {
         let (tx, rx) = mpsc::channel();
         *self.pending.lock().unwrap() = Some((id.clone(), tx));
@@ -277,17 +275,34 @@ impl Turn {
             return Ok(None);
         }
         send(
-            json!({"jsonrpc":"2.0","id":id,"method":"session/request_permission",
+            json!({"jsonrpc":"2.0","id":&id,"method":"session/request_permission",
             "params":{"sessionId":session,"toolCall":call,"options":options}}),
         )?;
-        let choice = if self.terminal {
-            rx.recv().ok()
-        } else {
-            rx.recv_timeout(Duration::from_secs(120)).ok()
-        }
-        .flatten();
+        // Cancelar el turno o cerrar la conexión libera la espera.
+        let choice = wait(&rx, &id, withdrawn);
         self.resolve(None, None);
         Ok(choice.filter(|_| !self.cancel.load(Ordering::Acquire)))
+    }
+}
+
+// La espera dura hasta que respondan, cancelen el turno, cierren la conexión o
+// el CLI retire la solicitud.
+fn wait<T>(
+    rx: &mpsc::Receiver<Option<T>>,
+    id: &str,
+    withdrawn: &mut dyn FnMut() -> bool,
+) -> Option<T> {
+    loop {
+        match rx.recv_timeout(IDLE) {
+            Ok(choice) => return choice,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+            Err(mpsc::RecvTimeoutError::Timeout) if withdrawn() => {
+                let _ = send(json!({"jsonrpc":"2.0","method":"$/cancel_request",
+                    "params":{"requestId":id}}));
+                return None;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => (),
+        }
     }
 }
 
@@ -329,13 +344,18 @@ pub(crate) struct ClientUi<'a> {
     turn: &'a Turn,
     sid: &'a str,
     form: bool,
+    pub subagents: bool,
 }
 impl ClientUi<'_> {
     pub fn supports_form(ui: Option<&Self>) -> bool {
         ui.is_some_and(|ui| ui.form)
     }
 
-    pub fn question(ui: Option<&Self>, params: &Value) -> Result<Value> {
+    pub fn question(
+        ui: Option<&Self>,
+        params: &Value,
+        withdrawn: &mut dyn FnMut() -> bool,
+    ) -> Result<Value> {
         let cancelled = || json!({"action":"cancel"});
         let Some(ui) = ui.filter(|ui| ui.form) else {
             return Ok(cancelled());
@@ -367,18 +387,13 @@ impl ClientUi<'_> {
             ui.turn.resolve_question(None, None);
             return Ok(cancelled());
         }
-        if let Err(error) = send(json!({"jsonrpc":"2.0","id":id,
+        if let Err(error) = send(json!({"jsonrpc":"2.0","id":&id,
             "method":"elicitation/create","params":params}))
         {
             ui.turn.resolve_question(None, None);
             return Err(error);
         }
-        let result = if ui.turn.terminal {
-            rx.recv().ok()
-        } else {
-            rx.recv_timeout(Duration::from_secs(120)).ok()
-        }
-        .flatten();
+        let result = wait(&rx, &id, withdrawn);
         ui.turn.resolve_question(None, None);
         if ui.turn.cancel.load(Ordering::Acquire) {
             return Ok(cancelled());
@@ -392,7 +407,12 @@ impl ClientUi<'_> {
         })
     }
 
-    pub fn choose(ui: Option<&Self>, params: &Value, detail: &str) -> Result<Option<String>> {
+    pub fn choose(
+        ui: Option<&Self>,
+        params: &Value,
+        detail: &str,
+        withdrawn: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<String>> {
         let mut options = Vec::new();
         let mut ids = Vec::new();
         for option in params["options"].as_array().into_iter().flatten() {
@@ -425,7 +445,7 @@ impl ClientUi<'_> {
             let call = json!({"toolCallId":id,"title":title,"kind":"other","status":"pending",
                 "content":[{"type":"content","content":{"type":"text","text":detail}}]});
             let options = Value::Array(options);
-            let Some(choice) = ui.turn.ask(ui.sid, id, call, &options)? else {
+            let Some(choice) = ui.turn.ask(ui.sid, id, call, &options, withdrawn)? else {
                 return Ok(None);
             };
             options
@@ -450,6 +470,8 @@ fn message(session: &str, text: &str) -> Result<()> {
 const QUEUE_LIMIT: usize = 16;
 
 struct QueuedPrompt {
+    // Se pidió detener el trabajo en segundo plano justo antes del mensaje.
+    interrupted: bool,
     blocks: Value,
     id: Value,
     text: String,
@@ -475,7 +497,7 @@ impl ChatState {
         Ok(())
     }
 
-    fn finish(&mut self, id: Value, reason: &'static str, terminal: bool) -> Option<QueuedPrompt> {
+    fn finish(&mut self, id: Value, reason: &'static str) -> Option<QueuedPrompt> {
         self.completed.push_back((id, reason));
         if matches!(reason, "cancelled" | "failed") {
             while let Some(pending) = self.queue.pop_front() {
@@ -483,13 +505,14 @@ impl ChatState {
             }
         }
         let next = self.queue.pop_front()?;
-        self.turn = Turn::new(terminal);
+        self.turn = Arc::new(Turn::default());
         Some(next)
     }
 }
 
 struct Chat {
     form: bool,
+    subagents: bool,
     models_only: bool,
     native: bool,
     mcp: Arc<crate::mcp_http::Servers>,
@@ -503,6 +526,15 @@ fn update(sid: &str, update: Value) -> Result<()> {
     send(
         json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":update}}),
     )
+}
+
+// Marca interna de un evento que pertenece a un subagente.
+pub(crate) const CHILD: &str = "foremanChildSession";
+
+fn relay(sid: &str, event: Value) -> Result<()> {
+    let mut event = with_foreman_commands(event);
+    let child = event.as_object_mut().and_then(|e| e.remove(CHILD));
+    update(child.as_ref().and_then(Value::as_str).unwrap_or(sid), event)
 }
 
 fn modes(options: &mut Value) {
@@ -524,6 +556,26 @@ fn selection_changed(sid: &str, options: &Value, models_only: bool) -> Result<()
         sid,
         json!({"sessionUpdate":"config_option_update","configOptions":options["configOptions"]}),
     )
+}
+
+// Los comandos del CLI siguen disponibles. Los de Foreman tienen prioridad
+// porque los intercepta antes de enviar el mensaje.
+fn with_foreman_commands(mut event: Value) -> Value {
+    if event["sessionUpdate"] != "available_commands_update" {
+        return event;
+    }
+    let mut all = commands(true);
+    if let (Some(all), Some(own)) = (
+        all["availableCommands"].as_array_mut(),
+        event["availableCommands"].as_array_mut(),
+    ) {
+        all.extend(own.drain(..).filter(|command| {
+            command["name"]
+                .as_str()
+                .is_some_and(|name| !Session::local_command(&format!("/{name}")))
+        }));
+    }
+    all
 }
 
 fn commands(native: bool) -> Value {
@@ -617,6 +669,7 @@ impl Chat {
                 };
                 session.select(value.as_str().context("Modelo ausente")?)
             };
+            session.save();
             let options = session.options()?;
             state.publish(&sid, &options, self.models_only)?;
             if let Some(notice) = change? {
@@ -660,6 +713,7 @@ impl Chat {
             "Mensaje vacío o demasiado largo"
         );
         let queued = QueuedPrompt {
+            interrupted: state.turn.cancel.load(Ordering::Acquire),
             blocks: if self.native {
                 params["prompt"].clone()
             } else {
@@ -681,7 +735,7 @@ impl Chat {
             return Ok(());
         }
         let session = state.idle.take().unwrap();
-        state.turn = Turn::new(self.terminal);
+        state.turn = Arc::new(Turn::default());
         let task = (session, state.turn.clone(), queued);
         if let Some(tx) = &self.sender {
             return tx
@@ -697,14 +751,51 @@ impl Chat {
         let terminal = self.terminal;
         let models_only = self.models_only;
         let form = self.form;
+        let subagents = self.subagents;
         let mcp = self.mcp.clone();
         self.thread = Some(thread::spawn(move || {
-            for (mut session, mut turn, mut queued) in rx {
+            loop {
+                let task = if terminal {
+                    rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+                } else {
+                    rx.recv_timeout(IDLE)
+                };
+                let (mut session, mut turn, mut queued) = match task {
+                    Ok(task) => task,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        let mut state = shared.lock().unwrap();
+                        let turn = state.turn.clone();
+                        if let Some(session) = state.idle.as_mut() {
+                            let ui = ClientUi {
+                                servers: &mcp,
+                                turn: &turn,
+                                sid: &sid,
+                                form,
+                                subagents,
+                            };
+                            let stop = turn.cancel.swap(false, Ordering::AcqRel);
+                            session.background(stop, ui, |event| relay(&sid, event));
+                        }
+                        continue;
+                    }
+                };
+                let mut failures: Vec<(Value, i32, String)> = Vec::new();
                 loop {
                     let text = queued.text.trim();
                     let streamed = Arc::new(Mutex::new(StreamedAnswer::default()));
                     let mut stop = None;
                     let native = queued.blocks.is_array();
+                    if native && queued.interrupted {
+                        let ui = ClientUi {
+                            servers: &mcp,
+                            turn: &turn,
+                            sid: &sid,
+                            form,
+                            subagents,
+                        };
+                        session.background(true, ui, |event| relay(&sid, event));
+                    }
                     let local = !native || Session::local_command(text);
                     let (answer, changes) = if !local {
                         let result = session.native_prompt(
@@ -716,9 +807,10 @@ impl Chat {
                                 turn: &turn,
                                 sid: &sid,
                                 form,
+                                subagents,
                             }),
                             |tool, title, detail| turn.permission(&sid, tool, title, detail),
-                            |event| update(&sid, event),
+                            |event| relay(&sid, event),
                         );
                         let changes = session.change_notice();
                         let answer = match result {
@@ -733,14 +825,19 @@ impl Chat {
                                     || err.is::<crate::attachments::Failure>() =>
                             {
                                 stop = Some("failed");
+                                failures.push((queued.id.clone(), -32603, err.to_string()));
                                 err.to_string()
                             }
-                            Err(_) => {
+                            Err(err) => {
                                 stop = Some("failed");
                                 let notice = changes
                                     .as_ref()
                                     .map_or_else(String::new, |s| format!("{s} "));
-                                format!("\n\n{notice}Se interrumpió la sesión nativa de {}. Revisa el adaptador, la cuenta y /permisos. No se reintentó el mensaje.",session.model)
+                                let (code, cause) =
+                                    crate::orchestrator::native::public_failure(&err);
+                                let text = format!("{notice}Se interrumpió la sesión nativa de {}.{cause} Revisa el adaptador, la cuenta y /permisos. No se reintentó el mensaje.",session.model);
+                                failures.push((queued.id.clone(), code, text.clone()));
+                                format!("\n\n{text}")
                             }
                         };
                         (Ok(answer), changes)
@@ -809,6 +906,9 @@ impl Chat {
                         (answer, session.change_notice())
                     };
                     let options = session.options();
+                    // Antes de responder: un permiso retirado no puede volver
+                    // aunque el proceso termine enseguida.
+                    session.save();
                     let mut state = shared.lock().unwrap();
                     if let Ok(options) = options {
                         let _ = state.publish(&sid, &options, models_only);
@@ -832,7 +932,7 @@ impl Chat {
                     }
                     // Toad termina visualmente TODO el turno ante cualquier respuesta.
                     // Retener solo IDs y motivos (también cuentan contra QUEUE_LIMIT).
-                    if let Some(next) = state.finish(queued.id, reason, terminal) {
+                    if let Some(next) = state.finish(queued.id, reason) {
                         if terminal {
                             let _ = message(&sid, "\n\n");
                         }
@@ -841,11 +941,12 @@ impl Chat {
                     } else {
                         for (id, reason) in state.completed.drain(..) {
                             if reason == "failed" {
-                                let _ = error(
-                                    &id,
-                                    -32603,
-                                    "Falló la sesión nativa del cliente seleccionado",
+                                // Linear muestra este texto, no los fragmentos previos.
+                                let (code, text) = failures.iter().find(|f| f.0 == id).map_or(
+                                    (-32603, "Falló la sesión nativa del cliente seleccionado"),
+                                    |f| (f.1, f.2.as_str()),
                                 );
+                                let _ = error(&id, code, text);
                             } else {
                                 let _ = reply(&id, json!({"stopReason":reason}));
                             }
@@ -853,6 +954,8 @@ impl Chat {
                         for id in state.rejected.drain(..) {
                             let _ = invalid_params(&id);
                         }
+                        // Una cancelación posterior se dirige al trabajo en segundo plano.
+                        state.turn = Arc::new(Turn::default());
                         state.idle = Some(session);
                         break;
                     }
@@ -883,6 +986,7 @@ pub(crate) fn turn_response(
 #[derive(Default)]
 struct Server {
     form: bool,
+    subagents: bool,
     models_only: bool,
     native: bool,
     initialized: bool,
@@ -892,6 +996,11 @@ struct Server {
 }
 
 impl Server {
+    // Las interfaces de terminal ya guardan su historial y abren un chat nuevo.
+    fn resumable(&self) -> bool {
+        self.native && !self.terminal
+    }
+
     fn handle(&mut self, request: &Value) -> Result<()> {
         let method = request["method"].as_str();
         let id = &request["id"];
@@ -937,19 +1046,38 @@ impl Server {
                     "Protocolo inválido"
                 );
                 self.form = params["clientCapabilities"]["elicitation"]["form"].is_object();
+                self.subagents = params["clientCapabilities"]["subagents"].is_object();
                 self.initialized = true;
+                let mut sessions = json!({});
+                if self.resumable() {
+                    sessions["resume"] = json!({});
+                }
                 reply(
                     id,
                     json!({"protocolVersion":1,"agentInfo":{"name":"foreman","title":"Foreman","version":env!("CARGO_PKG_VERSION")},
-                    "agentCapabilities":{"loadSession":false,"promptCapabilities":if self.native {json!({"image":true,"embeddedContext":true})}else{json!({})},"mcpCapabilities":{"http":true}},"authMethods":[]}),
+                    "agentCapabilities":{"loadSession":false,"sessionCapabilities":sessions,"promptCapabilities":if self.native {json!({"image":true,"embeddedContext":true})}else{json!({})},"mcpCapabilities":{"http":true}},"authMethods":[]}),
                 )
             }
             _ if !self.initialized => error(id, -32002, "Inicializa ACP primero"),
-            Some("session/new") => {
+            Some(method @ ("session/new" | "session/resume")) => {
+                let resume = method == "session/resume";
+                if resume && !self.resumable() {
+                    return error(id, -32601, "Método no disponible");
+                }
                 ensure!(self.chats.len() < 32, "Límite de sesiones");
                 let cwd = Path::new(params["cwd"].as_str().context("Carpeta ausente")?);
                 ensure!(cwd.is_absolute() && cwd.is_dir(), "Carpeta inválida");
-                let mut session = Session::new(cwd.canonicalize()?)?;
+                let cwd = cwd.canonicalize()?;
+                let mut session = if resume {
+                    ensure!(!self.chats.contains_key(sid), "La sesión ya está abierta");
+                    match Session::restore(cwd, sid) {
+                        Ok(session) => session,
+                        // Código con el que ACP distingue una sesión inexistente.
+                        Err(_) => return error(id, -32002, "Session not found"),
+                    }
+                } else {
+                    Session::new(cwd)?
+                };
                 if self.terminal {
                     session.channel = "terminal";
                     if let Some(client) = &self.initial_client {
@@ -965,12 +1093,21 @@ impl Server {
                 } else {
                     None
                 };
-                let sid = token()?;
-                options["sessionId"] = json!(sid);
+                let sid = if resume {
+                    sid.to_owned()
+                } else {
+                    let sid = token()?;
+                    options["sessionId"] = json!(sid);
+                    sid
+                };
+                if self.resumable() {
+                    session.chat = Some(sid.clone());
+                }
                 self.chats.insert(
                     sid.clone(),
                     Chat {
                         form: self.form,
+                        subagents: self.subagents,
                         models_only: self.models_only,
                         native: session.native_enabled(),
                         mcp: Arc::new(crate::mcp_http::Servers::from_acp(
@@ -980,7 +1117,7 @@ impl Server {
                         state: Arc::new(Mutex::new(ChatState {
                             published: options["configOptions"].clone(),
                             idle: Some(session),
-                            turn: Turn::new(self.terminal),
+                            turn: Arc::new(Turn::default()),
                             queue: VecDeque::new(),
                             completed: VecDeque::new(),
                             rejected: Vec::new(),
@@ -991,8 +1128,10 @@ impl Server {
                     },
                 );
                 reply(id, options)?;
-                if let Some(welcome) = welcome {
+                if self.terminal || self.native {
                     update(&sid, commands(self.native))?;
+                }
+                if let Some(welcome) = welcome {
                     message(&sid, &welcome)?;
                 }
                 Ok(())
@@ -1286,7 +1425,7 @@ mod tests {
         let state = || ChatState {
             published: Value::Null,
             idle: None,
-            turn: Turn::new(true),
+            turn: Arc::new(Turn::default()),
             queue: VecDeque::new(),
             completed: VecDeque::new(),
             rejected: Vec::new(),
@@ -1294,17 +1433,19 @@ mod tests {
         let mut first = state();
         let second = state();
         first.queue.push_back(QueuedPrompt {
+            interrupted: false,
             blocks: Value::Null,
             id: json!(2),
             text: "B".into(),
         });
         first.queue.push_back(QueuedPrompt {
+            interrupted: false,
             blocks: Value::Null,
             id: json!(3),
             text: "C".into(),
         });
         let old = first.turn.clone();
-        let b = first.finish(json!(1), "end_turn", true).unwrap();
+        let b = first.finish(json!(1), "end_turn").unwrap();
         assert_eq!(b.text, "B");
         assert_eq!(
             first.completed.iter().cloned().collect::<Vec<_>>(),
@@ -1315,7 +1456,7 @@ mod tests {
         first.turn.cancel();
         assert!(!old.cancel.load(Ordering::Acquire));
         assert!(!second.turn.cancel.load(Ordering::Acquire));
-        assert!(first.finish(b.id, "cancelled", true).is_none());
+        assert!(first.finish(b.id, "cancelled").is_none());
         assert_eq!(
             first.completed.into_iter().collect::<Vec<_>>(),
             vec![
@@ -1330,6 +1471,7 @@ mod tests {
     #[test]
     fn respuestas_diferidas_cuentan_contra_el_limite_de_admision() {
         let mut chat = Chat {
+            subagents: false,
             form: false,
             models_only: false,
             native: false,
@@ -1340,7 +1482,7 @@ mod tests {
             state: Arc::new(Mutex::new(ChatState {
                 published: Value::Null,
                 idle: None,
-                turn: Turn::new(true),
+                turn: Arc::new(Turn::default()),
                 queue: VecDeque::new(),
                 completed: (0..QUEUE_LIMIT - 1)
                     .map(|id| (json!(id), "end_turn"))
