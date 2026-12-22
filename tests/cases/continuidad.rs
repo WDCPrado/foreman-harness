@@ -409,3 +409,44 @@ fn el_permiso_que_queda_al_terminar_el_turno_se_avisa_y_detener_conserva_el_chat
         }
     }
 }
+
+#[test]
+fn el_cli_que_abre_en_manual_pasa_a_automatico_y_se_respetan_los_demas_modos() {
+    for (cliente, inicial, esperado) in [
+        ("claude", "default", "auto "),
+        ("codex", "workspace-write", "agent "),
+        ("claude", "auto", ""),
+        ("claude", "plan", ""),
+        ("codex", "agent", ""),
+        ("codex", "read-only", ""),
+        ("codex", "agent-full-access", ""),
+    ] {
+        let mut acp = Acp::iniciar(&[], &[CODEX, CLAUDE]);
+        guardar_conversaciones(&acp);
+        archivo(&acp.casa.path().join(".modo"), inicial, 0o600);
+        let sid = acp.sesion("codex");
+        if cliente == "claude" {
+            seleccionar(&mut acp, &sid, "session/set_model", "claude");
+        }
+        mensaje(&mut acp, &sid, "Primero");
+        let modos =
+            |acp: &Acp| fs::read_to_string(acp.casa.path().join(".modos")).unwrap_or_default();
+        assert_eq!(modos(&acp), esperado, "{cliente} {inicial}");
+        // También al retomar el chat en otro proceso.
+        acp.reiniciar();
+        retomar(&mut acp, &sid);
+        assert_eq!(mensaje(&mut acp, &sid, "Segundo"), (2, false));
+        assert_eq!(modos(&acp), esperado.repeat(2), "{cliente} {inicial}");
+    }
+}
+
+#[test]
+fn un_modelo_sin_modo_automatico_se_queda_en_manual() {
+    let mut acp = Acp::iniciar(&[], &[CODEX, CLAUDE]);
+    archivo(&acp.casa.path().join(".modo"), "default", 0o600);
+    archivo(&acp.casa.path().join(".sin-auto"), "", 0o600);
+    let sid = acp.sesion("codex");
+    seleccionar(&mut acp, &sid, "session/set_model", "claude");
+    mensaje(&mut acp, &sid, "Primero");
+    assert_eq!(acp.registro(".modos", " "), "auto default ");
+}

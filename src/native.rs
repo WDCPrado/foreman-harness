@@ -184,6 +184,8 @@ pub(super) struct Bridge {
     // Ya se avisó que hay una solicitud esperando el próximo mensaje.
     noticed: bool,
     resumed: bool,
+    // Último modo que confirmó el CLI.
+    mode: Option<String>,
     pub(super) usage: Option<(u64, u64)>,
     context: InferenceContext,
     revision: Value,
@@ -778,6 +780,7 @@ impl Bridge {
             deferred: Vec::new(),
             noticed: false,
             resumed: false,
+            mode: None,
             usage: None,
             context,
             revision: turn.job["revision"].clone(),
@@ -828,6 +831,7 @@ impl Bridge {
                 }
                 bridge.session_id.clone_from(&saved.id);
                 bridge.resumed = true;
+                bridge.automatic(turn, &reply)?;
                 return Ok(bridge);
             }
             turn.current(&bridge.context)?;
@@ -840,6 +844,7 @@ impl Bridge {
             .filter(|s| !s.is_empty())
             .context("Falta sesión")?
             .into();
+        bridge.automatic(turn, &started)?;
         if previous.is_some() {
             (turn.event)(
                 json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text",
@@ -1043,6 +1048,33 @@ impl Bridge {
             update[acp::CHILD] = json!(child);
         }
         (turn.event)(update)
+    }
+
+    // Las interfaces no muestran los modos del CLI. Si abre en el manual, usar
+    // su modo automático. Respetar los que restringen o amplían a propósito.
+    fn automatic(&mut self, turn: &mut Turn<'_>, session: &Value) -> Result<()> {
+        let (manual, automatic) = match turn.session.model.as_str() {
+            "claude" => ("default", "auto"),
+            "codex" => ("workspace-write", "agent"),
+            _ => return Ok(()),
+        };
+        let modes = &session["modes"];
+        if modes["currentModeId"] == manual
+            && modes["availableModes"]
+                .as_array()
+                .is_some_and(|all| all.iter().any(|mode| mode["id"] == automatic))
+        {
+            let params = json!({"sessionId":self.session_id,"modeId":automatic});
+            // Si el CLI lo rechaza, continúa en su modo manual.
+            let _ = self.request(turn, "session/set_mode", params);
+            // Claude no rechaza un modelo sin modo automático: acepta las
+            // ediciones sin revisarlas. En ese caso volver al manual.
+            if self.mode.as_deref().is_some_and(|mode| mode != automatic) {
+                let params = json!({"sessionId":self.session_id,"modeId":manual});
+                self.request(turn, "session/set_mode", params)?;
+            }
+        }
+        Ok(())
     }
 
     // Sin actividad no hay nada que leer ni autorización que comprobar.
@@ -1317,6 +1349,14 @@ impl Bridge {
                         && frame["params"]["update"]["sessionUpdate"] == "config_option_update" =>
                 {
                     self.observe_effort(&frame["params"]["update"]);
+                }
+                Some("session/update")
+                    if frame["params"]["sessionId"] == self.session_id
+                        && frame["params"]["update"]["sessionUpdate"] == "current_mode_update" =>
+                {
+                    self.mode = frame["params"]["update"]["currentModeId"]
+                        .as_str()
+                        .map(str::to_owned);
                 }
                 Some("session/update") if ours => {
                     self.relay(turn, &mut frame["params"])?;

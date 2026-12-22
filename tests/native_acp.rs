@@ -128,6 +128,13 @@ def socket_foreman(sid):
     assert len(servidor['args']) == 2 and servidor['args'][0] == 'STDIO'
     assert servidor['args'][1].startswith('UNIX-CONNECT:/tmp/')
     return servidor['args'][1].removeprefix('UNIX-CONNECT:')
+def modos_cli():
+    # Opt-in: el modo en que abre el CLI según la configuración del usuario.
+    if not (host/'.modo').exists():
+        return {}
+    return dict(modes=dict(currentModeId=(host/'.modo').read_text(), availableModes=[dict(id=m)
+        for m in ['default', 'plan', 'auto', 'read-only', 'workspace-write', 'agent', 'agent-full-access']]))
+
 for linea in sys.stdin:
     req = json.loads(linea)
     assert req['jsonrpc'] == '2.0'
@@ -149,7 +156,7 @@ for linea in sys.stdin:
         configuraciones_fh035[sid] = dict(session=p, codex=os.environ.get('CODEX_CONFIG', ''),
             home=str(Path.home()), cwd=os.getcwd(), argv=sys.argv[1:])
         modelos[sid] = None
-        enviar(id=req['id'], result={})
+        enviar(id=req['id'], result=modos_cli())
     elif metodo == 'session/new':
         assert inicializado
         sid = f'privada-{len(turnos)}'
@@ -166,7 +173,14 @@ for linea in sys.stdin:
         elif modelos[sid]=='gpt-discrepancia':
             enviar(id=req['id'], result=dict(sessionId=sid,configOptions=[dict(id='model',currentValue='gpt-otro')]))
         else:
-            enviar(id=req['id'], result=dict(sessionId=sid))
+            enviar(id=req['id'], result=dict(sessionId=sid, **modos_cli()))
+    elif metodo == 'session/set_mode':
+        with (host/'.modos').open('a') as registro:
+            registro.write(p['modeId'] + ' ')
+        # Claude sustituye «auto» por otro modo si el modelo no lo admite.
+        real = 'acceptEdits' if p['modeId'] == 'auto' and (host/'.sin-auto').exists() else p['modeId']
+        aviso(p['sessionId'], 'current_mode_update', currentModeId=real)
+        enviar(id=req['id'], result={})
     elif metodo == 'session/set_config_option' and fh043:
         sid = p['sessionId']
         assert p['configId'] == ('reasoning_effort' if cliente == 'codex' else 'effort')
