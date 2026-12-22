@@ -216,7 +216,7 @@ impl Session {
                 .collect::<Vec<_>>()
                 .join(", ");
             let native = if self.disabled.contains("session-mcp") && !next.contains("session-mcp") {
-                "Se reactivan los MCP de sesión y los adjuntos de Linear con confirmación por operación. "
+                "Se reactivan los MCP de sesión con los permisos del cliente y los adjuntos de Linear con confirmación. "
             } else {
                 ""
             };

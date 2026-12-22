@@ -4,6 +4,7 @@ mod agent_panel;
 mod attachments;
 mod brain;
 mod calculations;
+mod client_commands;
 mod domain_memory;
 mod domains;
 mod evaluation;

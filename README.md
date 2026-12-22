@@ -73,6 +73,8 @@ Registra una vez [Foreman como agente ACP](docs/linear-acp.md) en la máquina co
 
 En [una sesión nativa](docs/linear-acp.md#sesiones-nativas), Codex o Claude recibe tu mensaje tal cual, lleva la conversación y gestiona sus subagentes. El cliente trabaja en la carpeta elegida con su perfil, sandbox, herramientas y servidores MCP. Foreman aporta las guías y comprueba los permisos de sus propios servicios. Para [elegir el modelo principal](docs/linear-acp.md#cambiar-el-modelo-principal-en-el-mismo-chat), usa el selector de Linear o `/models` en Foreman OpenCode. Foreman avisa y comparte un extracto del mismo chat con el siguiente cliente. Usa `/new` antes del cambio para empezar sin historial y `/status` para consultar el cliente y el modelo configurado. La [guía de uso](docs/linear-acp.md) explica qué datos llegan al proveedor y cómo revisar cada operación.
 
+Usa `/mcp` para ver las conexiones de la interfaz, `/mcp local` para ver las del CLI y `/hooks` para revisar las adaptaciones. Consulta la [guía de conexiones](docs/linear-acp.md#conexiones-y-preguntas-del-cliente) y la [prueba de paridad obligatoria para cada nuevo adaptador](docs/adapters.md).
+
 Consulta la [guía de NVIDIA OpenShell](docs/openshell.md) para instalar el aislamiento opcional, verificar el gateway local y probar una herramienta permitida y una denegada.
 
 ## Instalación

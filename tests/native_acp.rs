@@ -102,6 +102,7 @@ def aviso(sid, tipo, **datos):
     enviar(method='session/update', params=dict(sessionId=sid, update=dict(sessionUpdate=tipo, **datos)))
 
 inicializado = False
+capacidades_pregunta_fh045 = {}
 turnos = {}
 modelos = {}
 pendientes = {}
@@ -132,6 +133,7 @@ for linea in sys.stdin:
     if metodo == 'initialize':
         assert p['protocolVersion'] == 1 and not inicializado
         inicializado = True
+        capacidades_pregunta_fh045 = p.get('clientCapabilities', {})
         enviar(id=req['id'], result=dict(protocolVersion=1, authMethods=[],
             agentCapabilities=dict(promptCapabilities=dict(image=True, embeddedContext=True))))
     elif metodo == 'session/new':
@@ -164,6 +166,34 @@ for linea in sys.stdin:
     elif metodo == 'session/prompt':
         sid = p['sessionId']
         turnos[sid] += 1
+        if p['prompt'][0].get('text', '').startswith('FH045-PREGUNTA '):
+            caso = p['prompt'][0]['text'].split(' ', 1)[1]
+            observacion = dict(capabilities=capacidades_pregunta_fh045, privateSession=sid)
+            if caso != 'sin-capacidad':
+                parametros = dict(sessionId=sid, mode='form', message='¿Qué sucursal usamos?',
+                    requestedSchema=dict(type='object', properties=dict(sucursal=dict(type='string', enum=['norte', 'sur'])), required=['sucursal']),
+                    toolCallId='herramienta-fh045', _meta=dict(token='PRIVADO_PREGUNTA_FH045'))
+                if caso == 'url':
+                    parametros = dict(sessionId=sid, mode='url', message='Inicia sesión',
+                        url='https://login.invalid/fh045', elicitationId='login-fh045')
+                enviar(id='privada-pregunta-fh045', method='elicitation/create', params=parametros)
+                cancelada = False
+                while True:
+                    respuesta = json.loads(sys.stdin.readline())
+                    if respuesta.get('method') == 'session/cancel':
+                        cancelada = True
+                        continue
+                    observacion['reply'] = respuesta
+                    break
+                if caso == 'cancelar' and not cancelada and 'result' in respuesta:
+                    cancelacion = json.loads(sys.stdin.readline())
+                    assert cancelacion['method'] == 'session/cancel'
+                    cancelada = True
+                observacion['cancelled'] = cancelada
+            (host / 'pregunta-fh045.json').write_text(json.dumps(observacion))
+            aviso(sid, 'usage_update', used=0, size=128, pregunta_fh045=observacion)
+            enviar(id=req['id'], result=dict(stopReason='cancelled' if caso == 'cancelar' else 'end_turn'))
+            continue
         if fh043:
             prompts_fh043[sid].append(p['prompt'])
             aviso(sid, 'usage_update', used=0, size=128, fh043=dict(
@@ -189,7 +219,7 @@ for linea in sys.stdin:
             enviar(id='futuro-fh039', method='session/request_permission', params=dict(sessionId=sid,
                 toolCall=dict(title='Herramienta futura FH039', toolCallId='futuro',
                     rawInput=dict(formatoDesconocido=[dict(nuevo=True)])),
-                options=[dict(kind='allow_always', optionId='siempre'),
+                options=[dict(kind='allow_always', optionId='siempre',name='access_token=PRIVADO_FH045'),
                     dict(kind='allow_once', optionId='una-vez'),
                     dict(kind='reject_once', optionId='rechazar')]))
             res=json.loads(sys.stdin.readline())
@@ -381,6 +411,15 @@ impl Acp {
     }
 
     fn iniciar_fixture(args: &[&str], adaptadores: &[(&str, &str)], mcp_loopback: bool) -> Self {
+        Self::iniciar_capacidades_fh045(args, adaptadores, mcp_loopback, json!({}))
+    }
+
+    fn iniciar_capacidades_fh045(
+        args: &[&str],
+        adaptadores: &[(&str, &str)],
+        mcp_loopback: bool,
+        capacidades: Value,
+    ) -> Self {
         let casa = tempfile::tempdir().unwrap();
         let home = casa.path();
         for ruta in [
@@ -491,7 +530,7 @@ impl Acp {
         };
         let (res, _) = acp.pedir(
             "initialize",
-            json!({"protocolVersion":1,"clientCapabilities":{}}),
+            json!({"protocolVersion":1,"clientCapabilities":capacidades}),
         );
         assert_eq!(res["result"]["protocolVersion"], 1, "{res}");
         acp.inicializacion = res;
@@ -2370,3 +2409,5 @@ include!("cases/folders_fh041.rs");
 include!("cases/effort_fh043.rs");
 
 include!("cases/commands_fh045.rs");
+
+include!("cases/questions_fh045.rs");

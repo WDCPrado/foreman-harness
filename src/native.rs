@@ -82,13 +82,90 @@ fn send(writer: &mut impl Write, message: &Value, cancel: &AtomicBool) -> Result
     Ok(())
 }
 
+// Un directorio 0700 no distingue dos chats del mismo usuario. El conector
+// debe descender del lanzador de este adaptador, también cuando usa bwrap.
+#[cfg(target_os = "linux")]
+fn adapter_peer(stream: &UnixStream, launcher: u32, client: &str) -> bool {
+    let mut peer = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of_val(&peer) as libc::socklen_t;
+    // SAFETY: el socket sigue abierto y peer es un ucred inicializado de len bytes.
+    let result = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            std::ptr::addr_of_mut!(peer).cast(),
+            &mut len,
+        )
+    };
+    if result != 0 || peer.uid != unsafe { libc::geteuid() } {
+        return false;
+    }
+    let mut pid = peer.pid;
+    let executable = |pid| std::fs::read_link(format!("/proc/{pid}/exe")).ok();
+    // Un conector de producción es socat lanzado directamente por el CLI
+    // o por su adaptador. En pruebas el adaptador puede conectar por sí mismo.
+    let connector = executable(pid)
+        .is_some_and(|exe| std::fs::canonicalize("/usr/bin/socat").is_ok_and(|bin| exe == bin));
+    let Ok(client) = crate::inference::Client::from_name(client) else {
+        return false;
+    };
+    let allowed = ["/usr/bin/node", client.executable()];
+    let mut in_launcher = false;
+    while pid > 1 {
+        if pid as u32 == launcher {
+            return true;
+        }
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            break;
+        };
+        let Some(parent) = stat
+            .rsplit_once(") ")
+            .and_then(|(_, s)| s.split_whitespace().nth(1))
+            .and_then(|p| p.parse::<i32>().ok())
+        else {
+            break;
+        };
+        let Some(exe) = executable(parent) else {
+            return false;
+        };
+        if exe == std::path::Path::new("/usr/bin/bwrap") {
+            in_launcher = true;
+        } else if in_launcher
+            || !connector
+            || !allowed.iter().any(|path| exe == std::path::Path::new(path))
+        {
+            return false;
+        }
+        pid = parent;
+    }
+    false
+}
+
+#[cfg(not(target_os = "linux"))]
+fn adapter_peer(_: &UnixStream, _: u32, _: &str) -> bool {
+    false
+}
+
+// Un socket por servidor. El adaptador ve las herramientas reales y decide
+// su autorización sin recibir las cabeceras privadas del transporte HTTP.
+struct McpChannel {
+    server: Option<String>,
+    listener: UnixListener,
+    peers: Vec<Lines<UnixStream>>,
+    http: Option<crate::mcp_http::HttpSession>,
+}
+
 pub(super) struct Bridge {
     child: Child,
     input: ChildStdin,
     output: Lines<ChildStdout>,
     _dir: tempfile::TempDir,
-    listener: UnixListener,
-    peers: Vec<Lines<UnixStream>>,
+    channels: Vec<McpChannel>,
     id: u64,
     session_id: String,
     embedded_context: bool,
@@ -110,7 +187,7 @@ struct Turn<'a> {
     session: &'a mut Session,
     job: &'a Value,
     cancel: &'a AtomicBool,
-    mcp: Option<&'a crate::mcp_http::Servers>,
+    ui: Option<acp::ClientUi<'a>>,
     permit: &'a mut Permission<'a>,
     event: &'a mut dyn FnMut(Value) -> Result<()>,
 }
@@ -170,18 +247,53 @@ impl Turn<'_> {
         ensure!(!self.cancel.load(Ordering::Acquire), "Turno cancelado");
         Ok(())
     }
-    fn mcp(&mut self, request: &Value, context: &InferenceContext) -> Result<Option<Value>> {
+    fn mcp(
+        &mut self,
+        server: Option<&str>,
+        http: &mut Option<crate::mcp_http::HttpSession>,
+        request: &Value,
+        context: &InferenceContext,
+    ) -> Result<Option<Value>> {
         self.current(context)?;
         let mut stop = false;
-        let mcp = self.mcp.filter(|_| self.session.session_connections());
-        let servers = mcp.map(|mcp| mcp.session_names()).unwrap_or_default();
-        let response = native_tools::respond_with_servers(
+        let mcp = self
+            .ui
+            .as_ref()
+            .map(|ui| ui.servers)
+            .filter(|_| self.session.session_connections());
+        let response = native_tools::respond_to(
             request,
             context,
             mcp.is_some_and(|mcp| mcp.has_preview()),
-            &servers,
+            server,
             self.session.session_connections() && crate::agent_panel::installed(),
             |domain, tool, input| {
+                if let Some(name) = server {
+                    let started = Instant::now();
+                    let result = mcp
+                        .context("Sin servidor")?
+                        .session_operation(name, tool, &input, http, self.cancel, || {
+                            self.current(context)
+                        })
+                        .and_then(|data| {
+                            self.current(context)?;
+                            Ok(data)
+                        });
+                    flow::audit(
+                        &self.session.home,
+                        self.job,
+                        &self.session.model,
+                        "session_mcp",
+                        None,
+                        started,
+                        if result.as_ref().is_ok_and(|v| v["isError"] != true) {
+                            "ok"
+                        } else {
+                            "failed"
+                        },
+                    )?;
+                    return result;
+                }
                 if domain == "agents" {
                     self.current(context)?;
                     if !(self.permit)(
@@ -214,41 +326,6 @@ impl Turn<'_> {
                     self.current(context)?;
                     return Ok(scope["guides"][0].take());
                 }
-                if domain == "session_mcp" {
-                    let started = Instant::now();
-                    let mut status = "blocked";
-                    let output = (|| {
-                        self.current(context)?;
-                        let allowed = (self.permit)(
-                            "session_mcp",
-                            "Operación MCP externa",
-                            &visible_controls(&json!({"operation":tool,"input":input}).to_string()),
-                        )?;
-                        self.current(context)?;
-                        ensure!(allowed, "Operación rechazada");
-                        status = "failed";
-                        mcp.context("Sin servidor")?.session_operation(
-                            tool,
-                            &input,
-                            self.cancel,
-                            || self.current(context),
-                        )
-                    })();
-                    flow::audit(
-                        &self.session.home,
-                        self.job,
-                        &self.session.model,
-                        "session_mcp",
-                        None,
-                        started,
-                        if output.as_ref().is_ok_and(|v| v["data"]["isError"] != true) {
-                            "ok"
-                        } else {
-                            status
-                        },
-                    )?;
-                    return output;
-                }
                 if domain == "workbench" && tool == "preview" {
                     let url = input["url"].as_str().context("Falta URL")?;
                     let allowed =
@@ -257,8 +334,7 @@ impl Turn<'_> {
                     if !allowed {
                         return Ok(json!({"status":"blocked"}));
                     }
-                    self.mcp
-                        .context("Sin Workbench")?
+                    mcp.context("Sin Workbench")?
                         .preview(url, self.cancel, || self.current(context))?;
                     return Ok(json!({"status":"ok"}));
                 }
@@ -473,9 +549,29 @@ impl Bridge {
             .prefix("fh-acp-")
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir()?;
-        let socket = dir.path().join("mcp.sock");
-        let listener = UnixListener::bind(&socket)?;
-        listener.set_nonblocking(true)?;
+        let names = turn
+            .ui
+            .as_ref()
+            .filter(|_| turn.session.session_connections())
+            .map(|ui| ui.servers.session_names())
+            .unwrap_or_default();
+        let mut channels = Vec::new();
+        let mut servers = Vec::new();
+        for server in std::iter::once(None).chain(names.into_iter().map(Some)) {
+            let socket = dir.path().join(format!("mcp-{}.sock", channels.len()));
+            let listener = UnixListener::bind(&socket)?;
+            listener.set_nonblocking(true)?;
+            servers.push(
+                json!({"name":server.as_deref().unwrap_or("foreman"), "command":"/usr/bin/socat",
+                "args":["STDIO",format!("UNIX-CONNECT:{}",socket.display())],"env":[]}),
+            );
+            channels.push(McpChannel {
+                server,
+                listener,
+                peers: vec![],
+                http: None,
+            });
+        }
         let model = context.scope["models"]["coordinator"]
             .as_str()
             .context("Falta el modelo")?
@@ -496,8 +592,7 @@ impl Bridge {
             input: child.stdin.take().unwrap(),
             output: Lines::new(child.stdout.take().unwrap()),
             child,
-            listener,
-            peers: vec![],
+            channels,
             _dir: dir,
             id: 0,
             session_id: String::new(),
@@ -512,16 +607,15 @@ impl Bridge {
         let hello = bridge.request(
             turn,
             "initialize",
-            json!({"protocolVersion":1,"clientCapabilities":{},
+            json!({"protocolVersion":1,"clientCapabilities":if acp::ClientUi::supports_form(turn.ui.as_ref()) {
+                json!({"elicitation":{"form":{}}})
+            } else { json!({}) },
             "clientInfo":{"name":"foreman","version":env!("CARGO_PKG_VERSION")}}),
         )?;
         ensure!(hello["protocolVersion"] == 1, "Versión ACP incompatible");
         bridge.embedded_context =
             hello["agentCapabilities"]["promptCapabilities"]["embeddedContext"] == true;
-        let mut new = json!({"cwd":turn.session.root,"mcpServers":[
-            {"name":"foreman","command":"/usr/bin/socat",
-             "args":["STDIO",format!("UNIX-CONNECT:{}",socket.display())],"env":[]}
-        ]});
+        let mut new = json!({"cwd":turn.session.root,"mcpServers":servers});
         if turn.session.model == "claude" {
             new["_meta"] = json!({"claudeCode":{"options":{"model":model}}});
         }
@@ -538,45 +632,57 @@ impl Bridge {
 
     fn service(&mut self, turn: &mut Turn<'_>, active: bool) -> Result<bool> {
         let mut busy = false;
-        match self.listener.accept() {
-            Ok((stream, _)) if self.peers.len() < 8 => {
-                busy = true;
-                stream.set_nonblocking(true)?;
-                self.peers.push(Lines::new(stream));
-            }
-            Ok(_) => (),
-            Err(e) if e.kind() == ErrorKind::WouldBlock => (),
-            Err(e) => return Err(e.into()),
-        }
-        for index in (0..self.peers.len()).rev() {
-            let peer = &mut self.peers[index];
-            match peer.read() {
-                Ok(Some(req)) => {
+        for channel in &mut self.channels {
+            match channel.listener.accept() {
+                Ok((stream, _))
+                    if channel.peers.len() < 8
+                        && adapter_peer(&stream, self.child.id(), &turn.session.model) =>
+                {
                     busy = true;
-                    ensure!(
-                        active || req["method"] != "tools/call",
-                        "Operación fuera de turno"
-                    );
-                    let reply = turn.mcp(&req, &self.context);
-                    if turn.cancel.load(Ordering::Acquire) {
-                        // Desbloquear el cliente sin reenviar el resultado privado.
-                        if let Some(id) = req.get("id") {
-                            writeln!(
-                                peer.socket.get_mut(),
-                                "{}",
-                                json!({"jsonrpc":"2.0","id":id,
-                                "error":{"code":-32000,"message":"Cancelada"}})
-                            )?;
-                        }
-                        break;
-                    }
-                    if let Some(reply) = reply? {
-                        send(peer.socket.get_mut(), &reply, turn.cancel)?;
-                    }
+                    stream.set_nonblocking(true)?;
+                    channel.peers.push(Lines::new(stream));
                 }
-                Ok(None) => (),
-                Err(_) => {
-                    self.peers.swap_remove(index);
+                Ok(_) => (),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => (),
+                Err(e) => return Err(e.into()),
+            }
+            for index in (0..channel.peers.len()).rev() {
+                let peer = &mut channel.peers[index];
+                match peer.read() {
+                    Ok(Some(req)) => {
+                        busy = true;
+                        ensure!(
+                            active || req["method"] != "tools/call",
+                            "Operación fuera de turno"
+                        );
+                        let reply = turn.mcp(
+                            channel.server.as_deref(),
+                            &mut channel.http,
+                            &req,
+                            &self.context,
+                        );
+                        if turn.cancel.load(Ordering::Acquire) {
+                            // Desbloquear el cliente sin reenviar el resultado privado.
+                            if let Some(id) = req.get("id") {
+                                let _ = writeln!(
+                                    peer.socket.get_mut(),
+                                    "{}",
+                                    json!({"jsonrpc":"2.0","id":id,
+                                "error":{"code":-32000,"message":"Cancelada"}})
+                                );
+                            }
+                            break;
+                        }
+                        if let Some(reply) = reply? {
+                            if send(peer.socket.get_mut(), &reply, turn.cancel).is_err() {
+                                channel.peers.swap_remove(index);
+                            }
+                        }
+                    }
+                    Ok(None) => (),
+                    Err(_) => {
+                        channel.peers.swap_remove(index);
+                    }
                 }
             }
         }
@@ -595,7 +701,10 @@ impl Bridge {
             );
         }
         ensure!(
-            self.peers.iter().all(|peer| peer.buffer.is_empty()),
+            self.channels
+                .iter()
+                .flat_map(|channel| &channel.peers)
+                .all(|peer| peer.buffer.is_empty()),
             "Petición parcial entre turnos"
         );
         turn.current(&self.context)?;
@@ -710,19 +819,40 @@ impl Bridge {
                         (turn.event)(update)?;
                     }
                 }
+                Some("elicitation/create") => {
+                    let result = if ours {
+                        acp::ClientUi::question(turn.ui.as_ref(), &frame["params"])?
+                    } else {
+                        json!({"action":"cancel"})
+                    };
+                    // Cerrar la pregunta permite que el CLI confirme la cancelación.
+                    if turn.cancel.load(Ordering::Acquire) {
+                        writeln!(
+                            self.input,
+                            "{}",
+                            json!({"jsonrpc":"2.0","id":frame["id"],
+                            "result":{"action":"cancel"}})
+                        )?;
+                    } else {
+                        turn.current(&self.context)?;
+                        send(
+                            &mut self.input,
+                            &json!({"jsonrpc":"2.0","id":frame["id"],"result":result}),
+                            turn.cancel,
+                        )?;
+                    }
+                }
                 Some("session/request_permission") if ours => {
                     let p = &frame["params"];
-                    let detail = permission_detail(&p["toolCall"]);
-                    let once = p["options"]
-                        .as_array()
-                        .and_then(|opts| opts.iter().find(|o| o["kind"] == "allow_once"))
-                        .and_then(|o| o["optionId"].as_str());
-                    let mut outcome = json!({"outcome":"cancelled"});
-                    if let (Some(id), Some(detail)) = (once, detail) {
-                        if (turn.permit)("native", "Permitir una vez en el cliente", &detail)? {
-                            outcome = json!({"outcome":"selected","optionId":id});
-                        }
-                    }
+                    let selected = if let Some(detail) = permission_detail(&p["toolCall"]) {
+                        acp::ClientUi::choose(turn.ui.as_ref(), p, &detail)?
+                    } else {
+                        None
+                    };
+                    let outcome = match selected {
+                        Some(id) => json!({"outcome":"selected","optionId":id}),
+                        None => json!({"outcome":"cancelled"}),
+                    };
                     // El cliente espera el cierre del permiso antes de poder
                     // confirmar session/cancel. Nunca autorizar al cancelar.
                     if turn.cancel.load(Ordering::Acquire) {
@@ -761,7 +891,7 @@ pub(crate) fn enabled(home: &std::path::Path) -> bool {
 const EXCERPT_BYTES: usize = 2048;
 
 // Solo texto visible. Nunca se copian imágenes, adjuntos ni eventos de herramientas.
-fn visible_text(block: &Value) -> Option<&str> {
+pub(crate) fn visible_text(block: &Value) -> Option<&str> {
     if block["type"] != "text" {
         return None;
     }
@@ -879,7 +1009,7 @@ impl Session {
         blocks: &Value,
         text: &str,
         cancel: &AtomicBool,
-        mcp: Option<&crate::mcp_http::Servers>,
+        ui: Option<acp::ClientUi<'_>>,
         mut permit: impl FnMut(&str, &str, &str) -> Result<bool>,
         mut event: impl FnMut(Value) -> Result<()>,
     ) -> Result<&'static str> {
@@ -977,7 +1107,7 @@ impl Session {
                 session: self,
                 job: &job,
                 cancel,
-                mcp,
+                ui,
                 permit: &mut permit,
                 event: &mut forward,
             };
@@ -1064,6 +1194,17 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn fh045_un_conector_del_mismo_usuario_no_pertenece_a_otro_chat() {
+        let (stream, _other) = UnixStream::pair().unwrap();
+        assert!(adapter_peer(&stream, std::process::id(), "codex"));
+        let mut other = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        assert!(!adapter_peer(&stream, other.id(), "codex"));
+        other.wait().unwrap();
+    }
+
     #[test]
     fn la_confirmacion_identifica_el_comando_sin_publicar_el_entorno() {
         let signed = json!({"title":"Bash","rawInput":{"command":

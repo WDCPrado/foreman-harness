@@ -44,12 +44,13 @@ pub fn token() -> Result<String> {
     Ok(format!("{:032x}", u128::from_le_bytes(bytes)))
 }
 
-type Pending = Mutex<Option<(String, mpsc::Sender<bool>)>>;
+type Pending = Mutex<Option<(String, mpsc::Sender<Option<String>>)>>;
 
 #[derive(Default)]
 struct Turn {
     cancel: AtomicBool,
     pending: Pending,
+    question: Mutex<Option<(String, mpsc::Sender<Option<Value>>)>>,
     activity: Mutex<Option<Progress>>,
     coordinator: AtomicBool,
     terminal: bool,
@@ -213,18 +214,29 @@ impl Turn {
         Ok(Some(update))
     }
 
-    fn resolve(&self, id: Option<&str>, allow: bool) {
+    fn resolve(&self, id: Option<&str>, choice: Option<&str>) {
         let mut pending = self.pending.lock().unwrap();
         if pending
             .as_ref()
             .is_some_and(|(key, _)| id.is_none_or(|id| key == id))
         {
-            let _ = pending.take().unwrap().1.send(allow);
+            let _ = pending.take().unwrap().1.send(choice.map(str::to_owned));
         }
     }
     fn cancel(&self) {
         self.cancel.store(true, Ordering::Release);
-        self.resolve(None, false);
+        self.resolve(None, None);
+        self.resolve_question(None, None);
+    }
+
+    fn resolve_question(&self, id: Option<&str>, result: Option<&Value>) {
+        let mut pending = self.question.lock().unwrap();
+        if pending
+            .as_ref()
+            .is_some_and(|(key, _)| id.is_none_or(|id| key == id))
+        {
+            let _ = pending.take().unwrap().1.send(result.cloned());
+        }
     }
 
     fn permission(&self, session: &str, tool: &str, title: &str, detail: &str) -> Result<bool> {
@@ -244,28 +256,187 @@ impl Turn {
         };
         let call = json!({"toolCallId":call_id,"title":title,"kind":kind,"status":"pending",
             "content":[{"type":"content","content":{"type":"text","text":detail}}]});
+        let options = json!([
+            {"optionId":"allow-once","kind":"allow_once","name":allow},
+            {"optionId":"reject","kind":"reject_once","name":"Rechazar"}
+        ]);
+        Ok(self.ask(session, id, call, &options)?.as_deref() == Some("allow-once"))
+    }
+
+    fn ask(
+        &self,
+        session: &str,
+        id: String,
+        call: Value,
+        options: &Value,
+    ) -> Result<Option<String>> {
         let (tx, rx) = mpsc::channel();
         *self.pending.lock().unwrap() = Some((id.clone(), tx));
         if self.cancel.load(Ordering::Acquire) {
-            self.resolve(None, false);
-            return Ok(false);
+            self.resolve(None, None);
+            return Ok(None);
         }
         send(
             json!({"jsonrpc":"2.0","id":id,"method":"session/request_permission",
-            "params":{"sessionId":session,"toolCall":call,"options":[
-                {"optionId":"allow-once","kind":"allow_once","name":allow},
-                {"optionId":"reject","kind":"reject_once","name":"Rechazar"}
-            ]}}),
+            "params":{"sessionId":session,"toolCall":call,"options":options}}),
         )?;
-        // Toad no tiene una notificación ACP para retirar su pregunta. En terminal
-        // no caduca a espaldas del usuario; cancelar siempre desbloquea recv.
-        let permitted = if self.terminal {
-            rx.recv().unwrap_or(false)
+        let choice = if self.terminal {
+            rx.recv().ok()
         } else {
-            rx.recv_timeout(Duration::from_secs(120)).unwrap_or(false)
+            rx.recv_timeout(Duration::from_secs(120)).ok()
+        }
+        .flatten();
+        self.resolve(None, None);
+        Ok(choice.filter(|_| !self.cancel.load(Ordering::Acquire)))
+    }
+}
+
+// No sustituir el valor de una opción: el adaptador necesita la misma
+// respuesta que ofreció. Los enlaces con credenciales no son formularios.
+fn public_form(value: &mut Value) -> bool {
+    match value {
+        Value::Object(fields) => {
+            if fields
+                .get("_meta")
+                .is_some_and(|v| v["codex"]["isSecret"] == true)
+            {
+                return false;
+            }
+            fields.remove("_meta");
+            // No confundir una propiedad llamada «default» con el valor
+            // inicial de una pregunta.
+            if fields.get("type").is_some_and(Value::is_string) {
+                fields.remove("default");
+            }
+            fields.values_mut().all(public_form)
+        }
+        Value::Array(values) => values.iter_mut().all(public_form),
+        Value::String(text) => {
+            let text = text.to_ascii_lowercase();
+            !(text.contains("https://") || text.contains("http://"))
+                || !text
+                    .split_whitespace()
+                    .any(|word| word.contains("://") && word.contains(['?', '#', '@']))
+        }
+        _ => true,
+    }
+}
+
+// En una pregunta del propio CLI conservamos las opciones que ofreció.
+// Solo se intercambian identificadores locales con la interfaz.
+pub(crate) struct ClientUi<'a> {
+    pub servers: &'a crate::mcp_http::Servers,
+    turn: &'a Turn,
+    sid: &'a str,
+    form: bool,
+}
+impl ClientUi<'_> {
+    pub fn supports_form(ui: Option<&Self>) -> bool {
+        ui.is_some_and(|ui| ui.form)
+    }
+
+    pub fn question(ui: Option<&Self>, params: &Value) -> Result<Value> {
+        let cancelled = || json!({"action":"cancel"});
+        let Some(ui) = ui.filter(|ui| ui.form) else {
+            return Ok(cancelled());
         };
-        self.resolve(None, false);
-        Ok(permitted && !self.cancel.load(Ordering::Acquire))
+        if params["mode"] != "form"
+            || params.get("url").is_some()
+            || !params["message"].is_string()
+            || !params["requestedSchema"].is_object()
+            || ui.turn.cancel.load(Ordering::Acquire)
+        {
+            return Ok(cancelled());
+        }
+        let tool_call_id = params
+            .get("toolCallId")
+            .filter(|id| id.is_string())
+            .cloned();
+        let mut params = json!({"mode":"form","sessionId":ui.sid,
+            "message":params["message"],"requestedSchema":params["requestedSchema"]});
+        if let Some(id) = tool_call_id {
+            params["toolCallId"] = id;
+        }
+        if !public_form(&mut params) {
+            return Ok(cancelled());
+        }
+        let id = token()?;
+        let (tx, rx) = mpsc::channel();
+        *ui.turn.question.lock().unwrap() = Some((id.clone(), tx));
+        if ui.turn.cancel.load(Ordering::Acquire) {
+            ui.turn.resolve_question(None, None);
+            return Ok(cancelled());
+        }
+        if let Err(error) = send(json!({"jsonrpc":"2.0","id":id,
+            "method":"elicitation/create","params":params}))
+        {
+            ui.turn.resolve_question(None, None);
+            return Err(error);
+        }
+        let result = if ui.turn.terminal {
+            rx.recv().ok()
+        } else {
+            rx.recv_timeout(Duration::from_secs(120)).ok()
+        }
+        .flatten();
+        ui.turn.resolve_question(None, None);
+        if ui.turn.cancel.load(Ordering::Acquire) {
+            return Ok(cancelled());
+        }
+        Ok(match result.as_ref() {
+            Some(result) if result["action"] == "accept" && result["content"].is_object() => {
+                json!({"action":"accept","content":result["content"]})
+            }
+            Some(result) if result["action"] == "decline" => json!({"action":"decline"}),
+            _ => cancelled(),
+        })
+    }
+
+    pub fn choose(ui: Option<&Self>, params: &Value, detail: &str) -> Result<Option<String>> {
+        let mut options = Vec::new();
+        let mut ids = Vec::new();
+        for option in params["options"].as_array().into_iter().flatten() {
+            let Some(id) = option["optionId"].as_str() else {
+                continue;
+            };
+            let kind = &option["kind"];
+            let fallback = match kind.as_str() {
+                Some("allow_once") => "Permitir una vez",
+                Some("allow_always") => "Permitir siempre",
+                Some("reject_once") => "Rechazar",
+                Some("reject_always") => "Rechazar siempre",
+                _ => continue,
+            };
+            if id.is_empty() || ids.contains(&id) {
+                return Ok(None);
+            }
+            // No publicar texto libre del adaptador (puede incluir secretos).
+            options.push(
+                json!({"kind":kind,"name":fallback,"optionId":format!("client-{}",ids.len())}),
+            );
+            ids.push(id);
+        }
+        if options.is_empty() {
+            return Ok(None);
+        }
+        let index = if let Some(ui) = ui {
+            let id = token()?;
+            let title = detail.lines().next().unwrap_or("Permiso del cliente");
+            let call = json!({"toolCallId":id,"title":title,"kind":"other","status":"pending",
+                "content":[{"type":"content","content":{"type":"text","text":detail}}]});
+            let options = Value::Array(options);
+            let Some(choice) = ui.turn.ask(ui.sid, id, call, &options)? else {
+                return Ok(None);
+            };
+            options
+                .as_array()
+                .unwrap()
+                .iter()
+                .position(|o| o["optionId"] == choice)
+        } else {
+            crate::orchestrator::terminal_choice(detail, &options)?
+        };
+        Ok(index.map(|i| ids[i].to_owned()))
     }
 }
 
@@ -318,6 +489,7 @@ impl ChatState {
 }
 
 struct Chat {
+    form: bool,
     models_only: bool,
     native: bool,
     mcp: Arc<crate::mcp_http::Servers>,
@@ -366,6 +538,8 @@ fn commands(native: bool) -> Value {
     ];
     if native {
         commands.extend([
+            ("mcp", "Ver conexiones o iniciar sesión en el cliente"),
+            ("hooks", "Comprobar los hooks de los clientes"),
             ("agentes", "Configurar subagentes de Foreman"),
             ("esfuerzo", "Ver o cambiar el esfuerzo del chat"),
         ]);
@@ -522,6 +696,7 @@ impl Chat {
         let shared = self.state.clone();
         let terminal = self.terminal;
         let models_only = self.models_only;
+        let form = self.form;
         let mcp = self.mcp.clone();
         self.thread = Some(thread::spawn(move || {
             for (mut session, mut turn, mut queued) in rx {
@@ -536,7 +711,12 @@ impl Chat {
                             &queued.blocks,
                             &queued.text,
                             &turn.cancel,
-                            Some(&mcp),
+                            Some(ClientUi {
+                                servers: &mcp,
+                                turn: &turn,
+                                sid: &sid,
+                                form,
+                            }),
                             |tool, title, detail| turn.permission(&sid, tool, title, detail),
                             |event| update(&sid, event),
                         );
@@ -566,14 +746,25 @@ impl Chat {
                         (Ok(answer), changes)
                     } else if text == "/agentes" {
                         (session.agent_panel(Some(&mcp), &turn.cancel), None)
-                    } else if text == "/mcp" || text.starts_with("/mcp ") {
-                        let answer = if !session.session_connections() {
+                    } else if text.split_whitespace().next() == Some("/mcp") {
+                        let arg = text[4..].trim();
+                        let answer = if native {
+                            // Nunca abrir un proceso por texto armado con adjuntos o bloques privados.
+                            let standalone = matches!(queued.blocks.as_array().map(Vec::as_slice),Some([part])
+                                if crate::orchestrator::native::visible_text(part).is_some_and(|s|s.trim()==text));
+                            if standalone {
+                                session.client_mcp(arg, Some(&mcp), &turn.cancel)
+                            } else {
+                                Ok("Escribe /mcp como un mensaje independiente, sin adjuntos."
+                                    .into())
+                            }
+                        } else if !session.session_connections() {
                             Ok("Conexiones MCP desactivadas en este chat.".to_owned())
                         } else {
-                            mcp.inspect(text[4..].trim(), &turn.cancel, |name| {
-                        turn.permission(&sid, "mcp-list", &format!("Consultar catálogo local de {name}"),
-                            "Contar las herramientas de la primera página. No se ejecutará ninguna.")
-                    })
+                            mcp.inspect(arg, &turn.cancel, |name| {
+                                turn.permission(&sid, "mcp-list", &format!("Consultar catálogo local de {name}"),
+                                    "Contar las herramientas de la primera página. No se ejecutará ninguna.")
+                            })
                         };
                         (answer, None)
                     } else {
@@ -691,6 +882,7 @@ pub(crate) fn turn_response(
 
 #[derive(Default)]
 struct Server {
+    form: bool,
     models_only: bool,
     native: bool,
     initialized: bool,
@@ -709,11 +901,22 @@ impl Server {
         }
         if method.is_none() && request.get("method").is_none() && id.is_string() {
             let outcome = &request["result"]["outcome"];
-            let allow = request.get("error").is_none()
-                && outcome["outcome"] == "selected"
-                && outcome["optionId"] == "allow-once";
+            let choice = if request.get("error").is_none() && outcome["outcome"] == "selected" {
+                outcome["optionId"].as_str()
+            } else {
+                None
+            };
             for chat in self.chats.values() {
-                chat.state.lock().unwrap().turn.resolve(id.as_str(), allow);
+                let state = chat.state.lock().unwrap();
+                state.turn.resolve(id.as_str(), choice);
+                state.turn.resolve_question(
+                    id.as_str(),
+                    if request.get("error").is_none() {
+                        request.get("result")
+                    } else {
+                        None
+                    },
+                );
             }
             return Ok(());
         }
@@ -733,6 +936,7 @@ impl Server {
                     params["protocolVersion"].as_u64().is_some_and(|n| n >= 1),
                     "Protocolo inválido"
                 );
+                self.form = params["clientCapabilities"]["elicitation"]["form"].is_object();
                 self.initialized = true;
                 reply(
                     id,
@@ -766,6 +970,7 @@ impl Server {
                 self.chats.insert(
                     sid.clone(),
                     Chat {
+                        form: self.form,
                         models_only: self.models_only,
                         native: session.native_enabled(),
                         mcp: Arc::new(crate::mcp_http::Servers::from_acp(
@@ -894,6 +1099,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fh045_pregunta_conserva_opciones_publicas_y_descarta_datos_privados() {
+        let choices = json!(["https://example.org/norte", "https://example.org/sur"]);
+        let mut field = json!({"type":"string","enum":choices,"default":"CREDENCIAL_FICTICIA","_meta":{"alias":"PRIVADO"}});
+        assert!(public_form(&mut field));
+        assert_eq!(field, json!({"type":"string","enum":choices}));
+        for mut private in [
+            json!({"enum":["https://example.org/?token=FICTICIO"]}),
+            json!({"_meta":{"codex":{"isSecret":true}}}),
+        ] {
+            assert!(!public_form(&mut private));
+        }
+    }
+
+    #[test]
     fn acp_distingue_solicitar_e_iniciar_y_mantiene_el_identificador() {
         let turn = Turn::default();
         let update = |event| turn.progress(event).unwrap().unwrap();
@@ -939,11 +1158,11 @@ mod tests {
         let turn = Turn::default();
         let (tx, rx) = mpsc::channel();
         *turn.pending.lock().unwrap() = Some(("correcto".into(), tx));
-        turn.resolve(Some("ajeno"), true);
+        turn.resolve(Some("ajeno"), Some("allow-once"));
         assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
-        turn.resolve(Some("correcto"), false);
-        turn.resolve(Some("correcto"), true);
-        assert!(!rx.recv().unwrap());
+        turn.resolve(Some("correcto"), None);
+        turn.resolve(Some("correcto"), Some("allow-once"));
+        assert!(rx.recv().unwrap().is_none());
         assert!(rx.recv().is_err());
     }
 
@@ -953,8 +1172,8 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         *turn.pending.lock().unwrap() = Some(("turno".into(), tx));
         turn.cancel();
-        turn.resolve(Some("turno"), true);
-        assert_eq!(rx.try_recv(), Ok(false));
+        turn.resolve(Some("turno"), Some("allow-once"));
+        assert_eq!(rx.try_recv(), Ok(None));
         assert!(turn.cancel.load(Ordering::Acquire));
     }
     #[test]
@@ -1111,6 +1330,7 @@ mod tests {
     #[test]
     fn respuestas_diferidas_cuentan_contra_el_limite_de_admision() {
         let mut chat = Chat {
+            form: false,
             models_only: false,
             native: false,
             mcp: Arc::new(crate::mcp_http::Servers::from_acp(&json!([]), false)),

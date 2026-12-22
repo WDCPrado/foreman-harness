@@ -87,13 +87,24 @@ fn fh038_http(
     resultado: Value,
     revocar: Option<std::path::PathBuf>,
 ) -> Vec<Value> {
+    let method = if lista { "tools/list" } else { "tools/call" };
+    fh045_http(
+        listener,
+        &["initialize", "notifications/initialized", method],
+        resultado,
+        revocar,
+    )
+}
+
+fn fh045_http(
+    listener: TcpListener,
+    methods: &[&str],
+    resultado: Value,
+    revocar: Option<std::path::PathBuf>,
+) -> Vec<Value> {
     listener.set_nonblocking(true).unwrap();
     let mut solicitudes = vec![];
-    for metodo in [
-        "initialize",
-        "notifications/initialized",
-        if lista { "tools/list" } else { "tools/call" },
-    ] {
+    for &metodo in methods {
         let limite = Instant::now() + Duration::from_secs(5);
         let (mut stream, _) = loop {
             match listener.accept() {
@@ -309,21 +320,24 @@ fn fh045_operacion(cliente: (&str, &str), lista: bool, revocada: bool) {
         ),
         Vec::<&str>::new()
     );
+    if revocada {
+        // Cambió la política del chat. El turno no puede continuar con el acceso anterior.
+        assert!(res["error"].is_object(), "{res}");
+        sin_privados_preview(&json!([res, avisos]), &servidor);
+        sin_conexion_preview(&listener);
+        return;
+    }
     assert_eq!(res["result"]["stopReason"], "end_turn");
     let respuestas = fh045_respuestas(&avisos);
     assert!(
         respuestas[0]["result"]["capabilities"]["tools"].is_object(),
         "initialize MCP válido: {respuestas}"
     );
-    if revocada {
-        assert!(respuestas[1]["error"].is_object() || respuestas[1]["result"]["isError"] == true);
-    } else {
-        assert_eq!(solicitudes[2]["params"], fh045_peticion(lista)["params"]);
-        assert_eq!(
-            respuestas[1]["result"], limpio,
-            "Resultado MCP directo, sin envoltorio ni _meta"
-        );
-    }
+    assert_eq!(solicitudes[2]["params"], fh045_peticion(lista)["params"]);
+    assert_eq!(
+        respuestas[1]["result"], limpio,
+        "Resultado MCP directo, sin envoltorio ni _meta"
+    );
     sin_privados_preview(&json!([res, avisos]), &servidor);
     sin_conexion_preview(&listener);
 }
@@ -389,14 +403,18 @@ fn fh045_quitar_todo_impide_entrega_y_uso_de_sockets_existentes() {
             fh038_restricciones("desactivada", fh038_permisos(&avisos), &[]),
             Vec::<&str>::new()
         );
-        assert!(
-            res["error"].is_object()
-                || fh045_respuestas(&avisos)[1]["error"].is_object()
-                || fh045_respuestas(&avisos)[1]["result"]["isError"] == true
+        assert_eq!(res["result"]["stopReason"], "end_turn");
+        assert_eq!(
+            fh045_respuestas(&avisos)[0]["error"]["message"],
+            "Servidor no entregado al CLI"
         );
         sin_conexion_preview(&listener);
+        fh045_sockets(&fh045_config(&mut acp, &sid), &["foreman"]);
         let nueva = acp.sesion_con_servidores(cliente.1, json!([servidor]));
-        fh045_sockets(&fh045_config(&mut acp, &nueva), &["foreman"]);
+        fh045_sockets(
+            &fh045_config(&mut acp, &nueva),
+            &["foreman", "inventario_ficticio"],
+        );
     }
 }
 
@@ -451,4 +469,26 @@ fn fh038_rechazar_descarga_de_linear_no_manda_enlace_ni_abre_el_adaptador() {
     assert!(!json!(avisos).to_string().contains("PRIVADO_FICTICIO"));
     assert!(!acp.leyo_adaptador());
     acp.local(&sid, "/status", "sin encargo activo");
+}
+
+#[test]
+fn fh045_un_servidor_conserva_su_sesion_entre_catalogo_y_operacion() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = fh038_servidor(&listener, "inventario");
+    let mut acp = Acp::iniciar_fixture(&[], &[CODEX], true);
+    let sid = acp.sesion_con_servidores("codex", json!([server]));
+    let first = listener.try_clone().unwrap();
+    let list = thread::spawn(move || fh038_http(first, true, json!({"tools":[]}), None));
+    let (_, replies) = acp.prompt(&sid, fh045_bloques("inventario", true));
+    assert_eq!(fh045_respuestas(&replies)[1]["result"]["tools"], json!([]));
+    let initial = list.join().unwrap();
+    let call =
+        thread::spawn(move || fh045_http(listener, &["tools/call"], json!({"content":[]}), None));
+    let (_, replies) = acp.prompt(&sid, fh045_bloques("inventario", false));
+    let reqs = call.join().unwrap();
+    assert_ne!(initial[2]["id"], reqs[0]["id"]);
+    assert_eq!(
+        fh045_respuestas(&replies)[1]["result"]["content"],
+        json!([])
+    );
 }

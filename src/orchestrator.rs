@@ -22,7 +22,7 @@ use std::{
     time::Instant,
 };
 
-const HELP:&str="Foreman · /status muestra el cliente y el trabajo. /route <texto> anticipa los dominios sin iniciar un trabajo. /new [dominios separados por espacios] empieza otro encargo con el próximo mensaje. /work <ID> retoma un trabajo de esta carpeta. /permisos muestra los servicios de Foreman. /permisos quitar <nombre|todo> restringe esos servicios en este chat. /permisos permitir <nombre> o /permisos inicial restaura con confirmación. /agentes abre los ajustes de los subagentes. Elige el modelo y el esfuerzo en el selector de tu interfaz. /esfuerzo muestra los niveles y /esfuerzo high elige uno. En fh chat, /models muestra las opciones y /model <cliente:modelo> elige una. /complete <evidencia> confirma el paso actual de un trabajo de chat y guarda la evidencia local. /help muestra esta ayuda.";
+const HELP:&str="Foreman · /status muestra el cliente y el trabajo. /route <texto> anticipa los dominios sin iniciar un trabajo. /new [dominios separados por espacios] empieza otro encargo con el próximo mensaje. /work <ID> retoma un trabajo de esta carpeta. /permisos muestra los servicios de Foreman. /permisos quitar <nombre|todo> restringe esos servicios en este chat. /permisos permitir <nombre> o /permisos inicial restaura con confirmación. /mcp muestra las conexiones de la sesión y cómo iniciar sesión con el cliente. /hooks comprueba los hooks de cada cliente. /agentes abre los ajustes de los subagentes. Elige el modelo y el esfuerzo en el selector de tu interfaz. /esfuerzo muestra los niveles y /esfuerzo high elige uno. En fh chat, /models muestra las opciones y /model <cliente:modelo> elige una. /complete <evidencia> confirma el paso actual de un trabajo de chat y guarda la evidencia local. /help muestra esta ayuda.";
 
 const INSTRUCTION: &str = r#"Trabajas para Foreman. Responde en el idioma del usuario. Respeta la etapa y las guías seleccionadas. Solo puedes devolver un objeto JSON, sin Markdown exterior:
 {"action":"answer","text":"respuesta final"}
@@ -647,6 +647,7 @@ impl Session {
             Some(
                 "/help"
                     | "/mcp"
+                    | "/hooks"
                     | "/status"
                     | "/permisos"
                     | "/agentes"
@@ -679,11 +680,49 @@ impl Session {
         })
     }
 
+    pub(crate) fn client_mcp(
+        &self,
+        arg: &str,
+        servers: Option<&crate::mcp_http::Servers>,
+        cancel: &AtomicBool,
+    ) -> Result<String> {
+        if !self.session_connections() {
+            return Ok("Conexiones MCP desactivadas en este chat.".into());
+        }
+        ensure!(
+            clients(&self.home)?.contains(&self.model) && !cancel.load(Ordering::Acquire),
+            "Cliente no disponible"
+        );
+        let help = || crate::client_commands::help(&self.model);
+        if matches!(arg.split_whitespace().next(), Some("local" | "login")) {
+            ensure!(
+                self.root_id.is_none() || self.root_id == project_files::repository_id(&self.root),
+                "Proyecto distinto"
+            );
+            return crate::client_commands::launch(&self.model, &self.root, arg);
+        }
+        let Some(servers) = servers else {
+            return Ok(help());
+        };
+        // El usuario ya solicitó la consulta explícitamente. Solo se cuenta el catálogo.
+        let status =
+            servers.inspect(arg.strip_prefix("session ").unwrap_or(arg), cancel, |_| {
+                Ok(true)
+            })?;
+        Ok(if arg.is_empty() {
+            format!("{status}\n\n{}", help())
+        } else {
+            status
+        })
+    }
+
     fn local(&mut self, text: &str, cancel: &AtomicBool) -> Result<String> {
         let (command, arg) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
         let arg = arg.trim();
         match command {
             "/help" => return Ok(HELP.to_owned()),
+            "/mcp" if self.native_enabled() => return self.client_mcp(arg, None, cancel),
+            "/hooks" if arg.is_empty() => return crate::client_commands::hooks(&self.home),
             "/status" => (),
             "/permisos" if arg.is_empty() => return self.permissions(),
             "/agentes" if arg.is_empty() => return self.agent_panel(None, cancel),
@@ -1889,6 +1928,25 @@ pub fn tui(args: &[String]) -> Result<()> {
         "No se pudo iniciar Toad. Ejecuta ./install-desktop.sh desde el repositorio o usa fh chat",
     )
 }
+pub(crate) fn terminal_choice(detail: &str, options: &[Value]) -> Result<Option<usize>> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Ok(None);
+    }
+    println!("{}", printable(detail));
+    // Una línea pegada junto al prompt no puede confirmar una acción.
+    let mut keys = Vec::with_capacity(options.len());
+    for option in options {
+        let code = acp::token()?[..6].to_owned();
+        println!("{code} · {}", option["name"].as_str().unwrap_or_default());
+        keys.push(code);
+    }
+    print!("Escribe el código elegido o pulsa Enter para cancelar › ");
+    io::stdout().flush()?;
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    Ok(keys.iter().position(|key| key == line.trim()))
+}
+
 pub fn chat(args: &[String]) -> Result<()> {
     let mut session = terminal_session(args)?;
     let interactive = io::stdin().is_terminal() && io::stdout().is_terminal();

@@ -571,3 +571,12 @@ fn fh039_un_manifiesto_roto_no_impide_renovar_el_informe_semanal() {
         }
     }
 }
+
+#[test]
+fn cada_adaptador_instalado_exige_un_recorrido_directo_y_uno_con_foreman() {
+    let status = Command::new("/usr/bin/python3")
+        .args(["-B", "tests/cli_contract.py"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}

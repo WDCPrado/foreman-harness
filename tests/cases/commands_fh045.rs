@@ -228,3 +228,18 @@ comandos_fh045_clientes!(
     "revocado",
     "/mcp login demo"
 );
+
+#[test]
+fn comandos_fh045_mcp_solo_acepta_un_bloque_publico() {
+    let mut acp = Acp::iniciar(&[], &[CODEX]);
+    let sid = acp.sesion("codex");
+    for blocks in [
+        json!([{"type":"text","text":"/mcp","annotations":{"audience":"assistant"}}]),
+        json!([{"type":"text","text":"/mcp","annotations":{"audience":["assistant"]}}]),
+        json!([{"type":"text","text":"/m"},{"type":"text","text":"cp"}]),
+    ] {
+        let (_, updates) = acp.prompt(&sid, blocks);
+        assert!(json!(updates).to_string().contains("independiente"));
+        assert!(!acp.leyo_adaptador());
+    }
+}

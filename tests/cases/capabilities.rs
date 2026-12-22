@@ -5,7 +5,7 @@ mod fh039_capabilities {
     // CLI × (predeterminado | cliente | full | quitar todo) → mismas capacidades nativas.
     // HOME y cwd elegidos → iguales en proceso y ACP; modelo → canal propio de cada CLI.
     // quitar todo → restringe servicios Foreman; nunca herramientas, sandbox ni aprobación del CLI.
-    // Permiso nativo conocido o futuro → una oferta allow_once con título; rechazo → cancelled.
+    // Permiso nativo conocido o futuro → se conserva cada opción y el ID elegido se devuelve al cliente.
     fn restricciones(cliente: &str, home: &Path, cwd: &Path, config: &Value) -> Vec<&'static str> {
         let mut fallos = vec![];
         if config["home"] != json!(home) {
@@ -217,7 +217,7 @@ mod fh039_capabilities {
     }
 
     #[test]
-    fn fh039_permiso_nativo_futuro_se_ofrece_una_vez_con_titulo_y_rechazo_cancela() {
+    fn fh045_permiso_nativo_conserva_opciones_y_devuelve_la_elegida() {
         for cliente in [CODEX, CLAUDE] {
             for modo in [None, Some("full"), Some("revocado")] {
                 let mut acp = Acp::iniciar(&["--terminal", cliente.1], &[cliente]);
@@ -249,6 +249,7 @@ mod fh039_capabilities {
                     );
                 };
                 assert_eq!(permiso["params"]["sessionId"], sid);
+                assert!(!permiso.to_string().contains("PRIVADO_FH045"));
                 let opciones = permiso["params"]["options"].as_array().unwrap();
                 assert_eq!(
                     opciones
@@ -257,14 +258,25 @@ mod fh039_capabilities {
                         .count(),
                     1
                 );
-                assert!(!opciones.iter().any(|o| o["kind"] == "allow_always"));
+                assert_eq!(
+                    opciones
+                        .iter()
+                        .map(|o| o["kind"].as_str().unwrap())
+                        .collect::<Vec<_>>(),
+                    ["allow_always", "allow_once", "reject_once"]
+                );
+                let (index, expected) = match modo {
+                    None => (2, "rechazar"),
+                    Some("full") => (0, "siempre"),
+                    _ => (1, "una-vez"),
+                };
                 assert!(
                     permiso["params"]["toolCall"]
                         .to_string()
                         .contains("Herramienta futura FH039"),
                     "{permiso}"
                 );
-                acp.enviar(json!({"jsonrpc":"2.0","id":permiso["id"],"result":{"outcome":{"outcome":"selected","optionId":"reject"}}}));
+                acp.enviar(json!({"jsonrpc":"2.0","id":permiso["id"],"result":{"outcome":{"outcome":"selected","optionId":opciones[index]["optionId"]}}}));
                 let (res, avisos) = terminar_preview(&acp, vec![]);
                 assert_eq!(res["result"]["stopReason"], "end_turn");
                 let respuesta = avisos
@@ -273,7 +285,7 @@ mod fh039_capabilities {
                     .expect("El adaptador debe informar qué decisión recibió");
                 assert_eq!(
                     respuesta["params"]["update"]["fh039_permiso"],
-                    json!({"outcome":"cancelled"})
+                    json!({"outcome":"selected","optionId":expected})
                 );
             }
         }

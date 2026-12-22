@@ -1,5 +1,5 @@
 //! MCP HTTP local. La sesión ACP conserva los destinos en memoria.
-//! Cada operación nativa requiere consentimiento; Workbench solo abre previews.
+//! El cliente autoriza sus herramientas. Las credenciales de transporte quedan aquí.
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
@@ -11,6 +11,13 @@ use std::{
 
 const VERSION: &str = "2025-03-26";
 const MAX_BODY: u64 = 1024 * 1024;
+
+// La negociación y los IDs pertenecen a un solo servidor de un solo adaptador.
+pub(crate) struct HttpSession {
+    session: Option<String>,
+    protocol: String,
+    next_id: u64,
+}
 
 pub struct Servers(BTreeMap<String, Endpoint>, bool);
 
@@ -37,7 +44,8 @@ impl Servers {
             let Some(name) = entry["name"].as_str() else {
                 continue;
             };
-            if (!native && !matches!(name, "linear" | "linear_workbench"))
+            if name == "foreman"
+                || (!native && !matches!(name, "linear" | "linear_workbench"))
                 || counts.get(name) != Some(&1)
             {
                 continue;
@@ -63,38 +71,46 @@ impl Servers {
 
     pub fn session_operation(
         &self,
-        tool: &str,
+        name: &str,
+        method: &str,
         input: &Value,
+        state: &mut Option<HttpSession>,
         cancel: &AtomicBool,
         revalidate: impl Fn() -> Result<()>,
     ) -> Result<Value> {
-        let name = input["server"].as_str().context("Falta servidor")?;
+        // El socket determina el destino, nunca un argumento de la herramienta.
         ensure!(
             self.1 && name != "linear_workbench",
             "Servidor no disponible"
         );
         let server = self.0.get(name).context("Servidor no disponible")?;
-        let (method, params) = match tool {
-            "list" => (
-                "tools/list",
-                match input.get("cursor") {
-                    Some(cursor) => json!({"cursor":cursor}),
-                    None => json!({}),
-                },
-            ),
-            "call" => (
-                "tools/call",
-                json!({"name":input["tool"],"arguments":input["arguments"]}),
-            ),
+        let params = match method {
+            "tools/list" => match input.get("cursor") {
+                Some(Value::String(cursor)) => json!({"cursor":cursor}),
+                None => json!({}),
+                _ => bail!("Cursor inválido"),
+            },
+            "tools/call" => {
+                let tool = input["name"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .context("Falta herramienta")?;
+                ensure!(
+                    input.get("arguments").is_none_or(Value::is_object),
+                    "Argumentos inválidos"
+                );
+                json!({"name":tool,"arguments":input.get("arguments").cloned().unwrap_or_else(|| json!({}))})
+            }
             _ => bail!("Operación inválida"),
         };
         let mut reply = server.request(
+            state,
             cancel,
             json!({"jsonrpc":"2.0","method":method,"id":2,"params":params}),
             revalidate,
         )?;
         // Solo los campos públicos del resultado MCP; nunca metadatos de transporte.
-        let fields: &[&str] = if tool == "list" {
+        let fields: &[&str] = if method == "tools/list" {
             &["tools", "nextCursor"]
         } else {
             &["content", "isError", "structuredContent"]
@@ -103,8 +119,7 @@ impl Servers {
             .as_object_mut()
             .context("Resultado inválido")?
             .retain(|key, _| fields.contains(&key.as_str()));
-        strip_metadata(&mut reply);
-        Ok(json!({"source":"session_mcp","server":name,"data":reply}))
+        Ok(reply)
     }
 
     pub fn has_preview(&self) -> bool {
@@ -119,7 +134,7 @@ impl Servers {
     ) -> Result<()> {
         ensure!(valid_preview_url(url), "URL inválida");
         let server = self.0.get("linear_workbench").context("Sin Workbench")?;
-        let reply = server.request(cancel, json!({"jsonrpc":"2.0","method":"tools/call","id":2,
+        let reply = server.request(&mut None,cancel, json!({"jsonrpc":"2.0","method":"tools/call","id":2,
             "params":{"name":"add_artifact","arguments":{"artifact":{"type":"preview","url":url}}}}), revalidate)?;
         ensure!(
             matches!(reply.get("isError"), None | Some(Value::Bool(false)))
@@ -257,6 +272,7 @@ impl Endpoint {
 
     fn count(&self, cancel: &AtomicBool) -> Result<usize> {
         let page = self.request(
+            &mut None,
             cancel,
             json!({"jsonrpc":"2.0","method":"tools/list","id":2,"params":{}}),
             || Ok(()),
@@ -266,8 +282,9 @@ impl Endpoint {
 
     fn request(
         &self,
+        state: &mut Option<HttpSession>,
         cancel: &AtomicBool,
-        operation: Value,
+        mut operation: Value,
         revalidate: impl Fn() -> Result<()>,
     ) -> Result<Value> {
         let agent = ureq::Agent::config_builder()
@@ -277,7 +294,7 @@ impl Endpoint {
             .timeout_global(Some(Duration::from_secs(3)))
             .build()
             .new_agent();
-        let post = |body: Value, session: Option<&str>, protocol: Option<&str>| {
+        let prepare = |session: Option<&str>, protocol: Option<&str>| {
             revalidate()?;
             ensure!(!cancel.load(Ordering::Acquire), "Cancelado");
             let mut request = agent
@@ -291,61 +308,134 @@ impl Endpoint {
             if let Some(version) = protocol {
                 request = request.header("MCP-Protocol-Version", version);
             }
-            Ok::<_, anyhow::Error>(request.send(body.to_string())?)
+            Ok::<_, anyhow::Error>(request)
         };
-        let init = post(
-            json!({"jsonrpc":"2.0","method":"initialize","id":1,"params":{
-                "protocolVersion":VERSION,"capabilities":{},"clientInfo":{"name":"foreman","version":env!("CARGO_PKG_VERSION")}
-            }}),
-            None,
-            None,
-        )?;
-        let session = init
-            .headers()
-            .get("Mcp-Session-Id")
-            .map(|v| v.to_str())
-            .transpose()?
-            .map(str::to_owned);
-        let pong = |id: &Value, version: Option<&str>| {
+        let post = |body: Value, session: Option<&str>, protocol: Option<&str>| {
+            Ok::<_, anyhow::Error>(prepare(session, protocol)?.send(body.to_string())?)
+        };
+        let pong = |id: &Value, session: Option<&str>, version: Option<&str>| {
             let ack = post(
                 json!({"jsonrpc":"2.0","id":id,"result":{}}),
-                session.as_deref(),
+                session,
                 version,
             )?;
             ensure!(ack.status().as_u16() == 202, "Ping rechazado");
             Ok(())
         };
-        let info = result(init, 1, |id| pong(id, None))?;
-        let protocol = info["protocolVersion"].as_str().context("Sin versión")?;
-        ensure!(
-            matches!(protocol, VERSION | "2025-06-18" | "2025-11-25")
-                && info["capabilities"]["tools"].is_object(),
-            "Falta catálogo"
-        );
-        let send = |body| post(body, session.as_deref(), Some(protocol));
-        let ack = send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))?;
-        ensure!(ack.status().as_u16() == 202, "Inicio rechazado");
+        // Ante un error se renegocia en la próxima petición. Nunca repetir
+        // automáticamente una operación que el servidor pudo haber aplicado.
+        let mut current = if let Some(current) = state.take() {
+            current
+        } else {
+            let init = post(
+                json!({"jsonrpc":"2.0","method":"initialize","id":1,"params":{
+                    "protocolVersion":VERSION,"capabilities":{},"clientInfo":{"name":"foreman","version":env!("CARGO_PKG_VERSION")}
+                }}),
+                None,
+                None,
+            )?;
+            let session = init
+                .headers()
+                .get("Mcp-Session-Id")
+                .map(|v| v.to_str())
+                .transpose()?
+                .map(str::to_owned);
+            let info = result(init, 1, |id| pong(id, session.as_deref(), None))?;
+            let protocol = info["protocolVersion"].as_str().context("Sin versión")?;
+            ensure!(
+                matches!(protocol, VERSION | "2025-06-18" | "2025-11-25")
+                    && info["capabilities"]["tools"].is_object(),
+                "Falta catálogo"
+            );
+            let send = |body| post(body, session.as_deref(), Some(protocol));
+            let ack = send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))?;
+            ensure!(ack.status().as_u16() == 202, "Inicio rechazado");
+            HttpSession {
+                session,
+                protocol: protocol.to_owned(),
+                next_id: 2,
+            }
+        };
+        let session = current.session.as_deref();
+        let protocol = Some(current.protocol.as_str());
+        let id = current.next_id;
+        operation["id"] = json!(id);
         // La negociación pudo esperar aunque el consentimiento ya esté resuelto.
         revalidate()?;
         let method = operation["method"]
             .as_str()
             .context("Operación inválida")?
             .to_owned();
-        let mut reply = result(send(operation)?, 2, |id| pong(id, Some(protocol)))?;
+        let mut reply = if method == "tools/call" {
+            let request = prepare(session, protocol)?
+                .config()
+                .timeout_global(Some(Duration::from_secs(60)))
+                .build();
+            wait_for_tool(
+                cancel,
+                move || Ok(request.send(operation.to_string())?),
+                id,
+                |id| pong(id, session, protocol),
+            )?
+        } else {
+            result(post(operation, session, protocol)?, id, |id| {
+                pong(id, session, protocol)
+            })?
+        };
         validate_reply(&method, &reply)?;
         strip_metadata(&mut reply);
         for private in [
             Some(self.url.as_str()),
             Some(self.authorization.as_str()),
             self.authorization.strip_prefix("Bearer "),
-            session.as_deref(),
+            session,
         ]
         .into_iter()
         .flatten()
         {
             ensure!(!contains_private(&reply, private), "Respuesta privada");
         }
+        current.next_id += 1;
+        *state = Some(current);
         Ok(reply)
+    }
+}
+
+// Una operación ya enviada puede completarse aunque el usuario cancele.
+// El lector termina con el plazo HTTP y jamás reenvía la operación. El hilo
+// del chat conserva el control de los pings y de cualquier envío posterior.
+fn wait_for_tool(
+    cancel: &AtomicBool,
+    send: impl FnOnce() -> Result<ureq::http::Response<ureq::Body>> + Send + 'static,
+    id: u64,
+    pong: impl FnOnce(&Value) -> Result<()>,
+) -> Result<Value> {
+    use std::sync::mpsc::{channel, RecvTimeoutError};
+    enum Event {
+        Ping(Value),
+        Done(Result<Value>),
+    }
+    let (tx, rx) = channel();
+    std::thread::Builder::new()
+        .name("fh-mcp".into())
+        .spawn(move || {
+            let reply = send().and_then(|response| {
+                result(response, id, |id| {
+                    tx.send(Event::Ping(id.clone()))
+                        .map_err(|_| anyhow::anyhow!("Cancelado"))
+                })
+            });
+            let _ = tx.send(Event::Done(reply));
+        })?;
+    let mut pong = Some(pong);
+    loop {
+        ensure!(!cancel.load(Ordering::Acquire), "Cancelado");
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(Event::Done(value)) => return value,
+            Ok(Event::Ping(id)) => pong.take().context("Ping duplicado")?(&id)?,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => bail!("Error de transporte"),
+        }
     }
 }
 
@@ -502,6 +592,28 @@ mod tests {
 
     // Tabla manual: un alias del destino Workbench nunca pertenece al catálogo genérico.
     #[test]
+    fn fh045_cancelar_no_espera_a_que_termine_la_escritura() {
+        use std::sync::{mpsc, Arc};
+        let (finish, wait) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let started = std::time::Instant::now();
+        let signal = cancel.clone();
+        let result = wait_for_tool(
+            &cancel,
+            move || {
+                signal.store(true, Ordering::Release);
+                let _ = wait.recv_timeout(Duration::from_secs(3));
+                bail!("Sin respuesta")
+            },
+            2,
+            |_| unreachable!(),
+        );
+        assert!(result.is_err());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let _ = finish.send(());
+    }
+
+    #[test]
     fn alias_del_destino_workbench_se_excluyen_incluso_con_otro_bearer() {
         let mut alias = endpoint("alias", "01234");
         alias["headers"][0]["value"] = json!("Bearer otro-ficticio");
@@ -517,9 +629,14 @@ mod tests {
         assert!(servers.has_preview());
         let cancel = AtomicBool::new(false);
         assert!(servers
-            .session_operation("call", &json!({"server":"alias"}), &cancel, || panic!(
-                "Un alias no puede iniciar HTTP"
-            ))
+            .session_operation(
+                "alias",
+                "tools/call",
+                &json!({"name":"foo"}),
+                &mut None,
+                &cancel,
+                || panic!("Un alias no puede iniciar HTTP")
+            )
             .is_err());
     }
 

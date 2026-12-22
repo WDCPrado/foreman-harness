@@ -8,7 +8,7 @@ Tras `fh setup`, ejecuta `./install-native.sh` desde el clon. Requiere Linux con
 
 - El cliente elegido recibe los bloques de texto e imagen del mensaje original, conserva el hilo y decide cómo responder o delegar. Los comandos propios de Foreman como `/permisos` y `/new software` se resuelven localmente. El límite de texto es de 64 KiB y el de una línea ACP, incluidas las imágenes, de 16 MiB.
 - El proceso y la sesión ACP se abren en el proyecto elegido, con el perfil del usuario. Cada CLI carga sus instrucciones, hooks, skills, MCP y subagentes según su configuración y lo que admita su adaptador. El cliente decide el sandbox, los permisos, la red y las herramientas disponibles. Los cambios que haga en el proyecto son reales. Foreman usa Bubblewrap para que al cerrar la sesión terminen los procesos del adaptador. El sistema de archivos sigue siendo el de tu usuario.
-- Foreman selecciona el modelo y agrega su propio servidor MCP con las guías, memoria, herramientas de dominio y conexiones autorizadas de la sesión. El cliente usa sus propias herramientas para archivos y terminal. Si el adaptador solicita autorización de una acción, el chat permite confirmar una vez o rechazar. Los clientes pueden permitir operaciones por su cuenta, incluida la salida de datos por la red.
+- Foreman selecciona el modelo y agrega su propio servidor MCP con las guías, memoria, herramientas de dominio y conexiones autorizadas de la sesión. El cliente usa sus propias herramientas para archivos y terminal. Cuando el cliente pide permiso, el chat conserva sus opciones de permitir o rechazar, incluidas las persistentes si las ofrece. El cliente determina su alcance. En `fh chat` se elige por el código que aparece junto a la opción. Los clientes pueden permitir operaciones por su cuenta, incluida la salida de datos por la red.
 - Foreman transmite el texto a medida que llega y reenvía planes, estado y título de las herramientas y uso del contexto si el cliente los comunica. La interfaz decide cómo mostrarlos. Omite los eventos de razonamiento privado y los argumentos y resultados internos de las herramientas. El texto de la respuesta puede incluir datos leídos con permiso.
 - Una cancelación confirmada por el cliente conserva la sesión. Si el cliente no responde en dos segundos, Foreman cierra el proceso. Cambiar de modelo cierra el proceso anterior y mantiene el encargo. Cambiar de encargo o de permisos puede iniciar una sesión nueva. Al reiniciar, `/work` recupera el estado local del encargo, sin el historial del proveedor.
 - Con `UserPromptSubmit` registrado, el hook de Foreman aporta la guía del encargo de ese chat. Al abrir `codex` o `claude` directamente usa los encargos de la carpeta cuando sus dominios coinciden. Los hooks dependen de la configuración y la confianza concedida en cada CLI.
@@ -131,11 +131,25 @@ Si seleccionas directamente Codex o Claude en Linear, el agente puede invocar el
 
 El equipo puede figurar como conectado aunque Linear haya omitido un agente. Al iniciar ACP, Linear comprueba que el agente declare soporte para MCP por HTTP (`agentCapabilities.mcpCapabilities.http`). Asegúrate de que el ejecutable registrado sea la versión actual de Foreman y de que el perfil tenga al menos un cliente habilitado. Vuelve a abrir el selector en una sesión nueva tras actualizar el catálogo del trabajador.
 
-Para descubrir modelos, Foreman consulta los catálogos locales sin iniciar inferencias. En una conversación ACP, `/mcp` muestra los servidores locales compatibles que Linear adjuntó a esa sesión. Con `/mcp linear` o `/mcp linear_workbench` puedes comprobar la conexión. Previa autorización por única vez, Foreman inicia MCP y cuenta las herramientas de la primera página de `tools/list`. Rechazar o cancelar la autorización evita la conexión.
+## Conexiones y preguntas del cliente
 
-En ACP nativo, el modelo puede solicitar el catálogo de un servidor de la sesión con `session_mcp_list` y llamar una herramienta con `session_mcp_call`. Foreman pide permiso en cada operación, incluso en `full`. El resultado identifica su origen con `source: session_mcp` y el nombre del servidor. La autorización de una llamada no se transfiere a la siguiente ni a otro modelo.
+El selector de Foreman usa los catálogos locales de los CLI. Los otros agentes de Linear pueden ofrecer una lista distinta. Comprueba el modelo activo con `/status`.
 
-La interfaz debe adjuntar los servidores al crear el chat. Se aceptan nombres únicos, HTTP en `127.0.0.1`, ruta `/mcp` o `/mcp/<id>` y una cabecera de autorización Bearer. Foreman mantiene la conexión y las credenciales en el PC. Descarta destinos remotos y órdenes de inicio. En modo clásico solo se inspeccionan `linear` y `linear_workbench`.
+| Mensaje independiente | Resultado |
+| --- | --- |
+| `/mcp` | Lista los servidores compatibles que la interfaz adjuntó a esta sesión e identifica el cliente activo. |
+| `/mcp linear` | Cuenta la primera página del catálogo sin ejecutar herramientas. Usa `/mcp session local` si un servidor se llama `local`. |
+| `/mcp local` | Pide abrir en el escritorio del PC la lista de servidores configurados en el CLI activo. |
+| `/mcp login <nombre>` | Abre el inicio de sesión de ese CLI en el PC. Si el escritorio no está disponible, muestra el comando de terminal. |
+| `/hooks` | Comprueba la configuración de cada adaptador sin ejecutar hooks. |
+
+En modo nativo cada MCP de la interfaz aparece con su propio nombre junto a `foreman`. El CLI descubre las herramientas y decide los permisos. Foreman no vuelve a pedir «Operación MCP externa». El conector del chat y el plugin instalado en el CLI pueden tener cuentas independientes. El primero se autentica desde la interfaz. Para el segundo, usa el nombre exacto de `/mcp local`, por ejemplo `/mcp login plugin:linear:linear`. Completa el inicio en tu PC. No pegues códigos ni enlaces de acceso en el chat.
+
+Si la interfaz declara `elicitation.form`, Foreman transmite las preguntas estructuradas del cliente y devuelve la elección, el rechazo o la cancelación al mismo turno. Cada chat conserva sus propios identificadores. Se omiten metadatos privados y valores predeterminados. El inicio de sesión por URL se gestiona aparte. Si la interfaz carece de formularios, el CLI puede preguntar mediante texto.
+
+Cada servidor tiene su propio canal local y conserva la sesión HTTP entre el catálogo y las llamadas. Cancelar deja de esperar la respuesta. Si una escritura ya salió, comprueba su resultado antes de repetirla. Foreman no la reintenta automáticamente. En modo clásico la inspección del catálogo sigue pidiendo permiso.
+
+La interfaz debe adjuntar los servidores al crear el chat. Se reservan `foreman` para los servicios locales y `linear_workbench` para la vista previa. Se aceptan nombres únicos, HTTP en `127.0.0.1`, ruta `/mcp` o `/mcp/<id>` y una cabecera de autorización Bearer. Foreman mantiene la conexión y las credenciales en el PC. Descarta destinos remotos y órdenes de inicio. En modo clásico solo se inspeccionan `linear` y `linear_workbench`.
 
 En una sesión nativa que recibe `linear_workbench` válido, Foreman ofrece `workbench_preview` para abrir una vista previa de una URL HTTPS o HTTP local. Muestra el destino y pide autorización en cada apertura, incluso con acceso completo al proyecto. Solo permite `add_artifact` de tipo `preview`. El modelo recibe el estado de la operación. Las demás interfaces necesitan que su cliente adjunte ese servidor para disponer de la misma función.
 
