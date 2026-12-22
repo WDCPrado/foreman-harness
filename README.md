@@ -142,6 +142,7 @@ La entrevista pregunta por tu nombre, profesión, trabajo, herramientas, entrega
 | `fh profile` | Muestra el perfil privado. Cada trabajo conserva las etapas con las que se creó. |
 | `fh doctor` | Comprueba el entorno, el comando, el perfil, la memoria, los clientes y Obsidian sin realizar cambios. |
 | `fh doctor --adapters` | Muestra qué falta por cliente. Termina con error si falta algún hook o, en modo nativo, su adaptador ACP. |
+| `fh parity` | Señala qué [cambió en un solo CLI](docs/linear-acp.md#cambios-hechos-en-un-solo-cli). Se activa con `fh parity --init`. |
 
 El plan marca como `pending` la comprobación de Obsidian cuando lo eliges. El instalador y el diagnóstico informan `ok`, `skipped`, `warning` o `failed` por paso. Ante un fallo, el proceso sale con código 1. Los pasos aplicados quedan en `setup.jsonl` dentro del directorio privado, solo con fecha, paso y estado. Si algo falla, corrige la causa y repite `setup`. Se conservan las notas y los archivos ajenos. Los enlaces de Codex y Claude Code se usan en sesiones nuevas.
 

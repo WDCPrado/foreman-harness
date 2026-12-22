@@ -911,7 +911,7 @@ impl Session {
         }
         if self.work.is_none() {
             let selected = domains;
-            let id = format!("ACP-{}", acp::token()?);
+            let id = acp::work_id()?;
             flow::chat_start(&self.home, &self.scope(cancel), &id, &selected)?;
             self.selected = None;
             self.work = Some(id);

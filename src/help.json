@@ -8,6 +8,7 @@
   "install": "Enlaza el ejecutable en ~/.local/bin/fh",
   "setup": "Instala o repara. --next recibe {answers} por stdin. --plan anticipa cambios. --json lee el perfil. --edit lo cambia. --obsidian none|existing|install",
   "doctor": "Comprueba la instalación sin modificarla. --adapters señala los hooks y adaptadores pendientes por cliente. profile muestra las respuestas privadas",
+  "parity": "Señala qué regla, skill, agente, hook, permiso o MCP global cambió en un solo CLI. --init toma la configuración actual como referencia. --accept registra lo revisado con {\"reviewed\":{\"<id>\":\"<motivo>\"}}",
   "query": "JSON por stdin o argumento. {} lista los trabajos. {\"work\":\"ID\"} indica acciones e historial",
   "execute": {
     "create": "work, title. Opcional domains en lugar de detectar por título y code A–G en software. En repos con linear.json añade card al crear e iniciar casos A–F",

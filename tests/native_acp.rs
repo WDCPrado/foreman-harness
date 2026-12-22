@@ -1895,10 +1895,51 @@ fn catalogo_preview(acp: &mut Acp, sid: &str, servidor: &Value) -> Vec<Value> {
     );
     assert_eq!(res["result"]["stopReason"], "end_turn", "{res}");
     sin_privados_preview(&json!([res, avisos]), servidor);
-    resultado_preview(&avisos)["result"]["tools"]
+    let mut tools = resultado_preview(&avisos)["result"]["tools"]
         .as_array()
         .unwrap()
-        .clone()
+        .clone();
+    // El plan se ofrece en toda sesión con interfaz, con o sin Workbench.
+    let total = tools.len();
+    tools.retain(|t| t["name"] != "update_plan");
+    assert_eq!(tools.len() + 1, total);
+    tools
+}
+
+#[test]
+fn update_plan_dibuja_los_pasos_en_la_interfaz_y_rechaza_una_lista_invalida() {
+    let mut acp = Acp::iniciar_fixture(&[], &[CODEX, CLAUDE], true);
+    let sid = acp.sesion("codex");
+    for cliente in ["codex", "claude"] {
+        if cliente == "claude" {
+            seleccionar(&mut acp, &sid, "session/set_model", "claude");
+        }
+        let paso = |estado: &str| json!({"content":" Leer API_TOKEN=abc123 ","status":estado});
+        for (items, valida) in [
+            (json!([paso("in_progress")]), true),
+            (json!([]), false),
+            (json!([paso("listo")]), false),
+            (json!(vec![paso("pending"); 31]), false),
+        ] {
+            let (_, avisos) = acp.prompt(
+                &sid,
+                bloques_preview(solicitud_preview("update_plan", json!({"items":items}))),
+            );
+            assert_eq!(resultado_preview(&avisos).get("error").is_none(), valida);
+            let planes: Vec<_> = avisos
+                .iter()
+                .map(|v| &v["params"]["update"])
+                .filter(|u| u["sessionUpdate"] == "plan")
+                .collect();
+            assert_eq!(planes.len(), usize::from(valida), "{cliente}");
+            if valida {
+                assert_eq!(
+                    planes[0]["entries"],
+                    json!([{"content":"Leer API_TOKEN=[oculto]","status":"in_progress","priority":"medium"}])
+                );
+            }
+        }
+    }
 }
 
 fn comenzar_preview(acp: &mut Acp, sid: &str, url: &str, servidor: &Value) -> (Value, Vec<Value>) {

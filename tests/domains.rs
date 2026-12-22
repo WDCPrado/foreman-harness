@@ -848,6 +848,16 @@ fn hook_sugiere_sin_trabajo_y_muestra_ids_solo_en_su_carpeta_con_paridad_codex()
         &json!(hook(&f, &indirecta))
     )
     .is_empty());
+    // El chat automático de otra ventana no se anuncia. Un encargo ACP-123 de un equipo sí.
+    let automatico = format!("ACP-{}", "0a".repeat(16));
+    f.crear(&automatico, &["finance"]);
+    f.crear("ACP-123", &["ai-research"]);
+    assert!(restricciones_contenido(
+        &["DOM-HOOK", "ACP-123"],
+        &[&automatico],
+        &json!(hook(&f, &f.cwd))
+    )
+    .is_empty());
     for cwd in [&f.cwd, &child] {
         assert!(
             restricciones_contenido(&["DOM-HOOK", "ai-research"], &[], &json!(hook(&f, cwd)))

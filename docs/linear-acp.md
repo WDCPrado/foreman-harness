@@ -31,7 +31,17 @@ Ejecuta `fh doctor --adapters` para comprobar el hook de Foreman y los adaptador
 }
 ```
 
-Registra cada comando en el archivo de hooks de su cliente. El diagnóstico compara el evento y el comando literal sin ejecutarlos. Una adaptación ausente o distinta aparece como `hook:revision` y hace fallar `fh doctor --adapters`. El informe de `fh eval --weekly` señala la revisión pendiente incluso si el archivo está dañado. Los hooks personales sin declarar quedan fuera del cotejo. Para verificar que ambos aplican la regla, prueba el mismo caso en cada CLI.
+Registra cada comando en el archivo de hooks de su cliente. El diagnóstico compara el evento y el comando literal sin ejecutarlos. Una adaptación ausente o distinta aparece como `hook:revision` y hace fallar `fh doctor --adapters`. El informe de `fh eval --weekly` señala la revisión pendiente incluso si el archivo está dañado. Los hooks personales sin declarar quedan fuera del cotejo y los señala `fh parity`. Para verificar que ambos aplican la regla, prueba el mismo caso en cada CLI.
+
+### Cambios hechos en un solo CLI
+
+`fh parity --init` toma la configuración global actual como referencia. Después, `fh parity` termina con error si una regla, skill, agente, hook, permiso o MCP cambió en un solo cliente. Un cambio se resuelve al quedar igual en ambos o al declarar las dos adaptaciones de un hook en `shared-hooks.json`. En agentes y MCP, cuyo formato difiere, basta con cambiar los dos. Los permisos y lo propio de un cliente se registran con un motivo y el id que muestra el comando. Lo propio puede cambiar después sin otra revisión, salvo los permisos
+
+```sh
+fh parity --accept '{"reviewed":{"claude:permission:allow:Bash:git#1a2b3c4d":"Equivale a la regla git push de Codex"}}'
+```
+
+El comando solo compara huellas y nombres. No copia configuración ni amplía permisos. De un permiso muestra solo el programa, porque sus argumentos pueden llevar credenciales. De un MCP compara la dirección o el comando, sin variables ni cabeceras, y de una skill, su `SKILL.md`. La configuración propia de cada repositorio queda fuera. Para exigirlo al cerrar un turno, ejecútalo desde un hook `Stop` de cada cliente.
 
 ## Cambiar el modelo principal en el mismo chat
 
@@ -153,6 +163,8 @@ Si la interfaz declara `elicitation.form`, Foreman transmite las preguntas estru
 Cada servidor tiene su propio canal local y conserva la sesión HTTP entre el catálogo y las llamadas. Cancelar deja de esperar la respuesta. Si una escritura ya salió, comprueba su resultado antes de repetirla. Foreman no la reintenta automáticamente. En modo clásico la inspección del catálogo sigue pidiendo permiso.
 
 La interfaz debe adjuntar los servidores al crear el chat. Se reservan `foreman` para los servicios locales y `linear_workbench` para la vista previa. Se aceptan nombres únicos, HTTP en `127.0.0.1`, ruta `/mcp` o `/mcp/<id>` y una cabecera de autorización Bearer. Foreman mantiene la conexión y las credenciales en el PC. Descarta destinos remotos y órdenes de inicio. En modo clásico solo se inspeccionan `linear` y `linear_workbench`.
+
+En toda sesión nativa con interfaz, Foreman ofrece `update_plan` a ambos clientes. El modelo envía los pasos y su estado, y la interfaz los muestra como el plan del chat. No requiere permiso porque solo cambia lo que se muestra. Los comandos `claude` y `codex` directos usan la lista que ofrezca su propia interfaz.
 
 En una sesión nativa que recibe `linear_workbench` válido, Foreman ofrece `workbench_preview` para abrir una vista previa de una URL HTTPS o HTTP local. Muestra el destino y pide autorización en cada apertura, incluso con acceso completo al proyecto. Solo permite `add_artifact` de tipo `preview`. El modelo recibe el estado de la operación. Las demás interfaces necesitan que su cliente adjunte ese servidor para disponer de la misma función.
 

@@ -18,6 +18,7 @@ mod native_runtime;
 mod obsidian;
 mod orchestrator;
 mod papers;
+mod parity;
 mod permission_mode;
 mod private;
 mod profile;
@@ -169,6 +170,14 @@ fn run(cmd: &str, mut args: Vec<String>) -> Result<Value> {
         return setup::doctor(&home);
     }
     let profile = private::load_profile(&home)?;
+    if cmd == "parity" {
+        let data = if args.first().is_some_and(|a| a == "--accept") {
+            input(&mut args)?
+        } else {
+            Value::Null
+        };
+        return parity::command(&home, &profile, &args, &data);
+    }
     if cmd == "permisos" {
         return permission_mode::command(&home, &args);
     }
@@ -263,9 +272,15 @@ fn hook(args: &[String]) -> Result<String> {
     let mut jobs = flow::open_jobs(&home, cwd)?;
     if let Ok(work) = env::var("FH_ACP_WORK") {
         jobs.retain(|job| job["work"] == work);
+    } else {
+        // El registro automático de otro chat no es un encargo para esta sesión.
+        jobs.retain(|job| !job["work"].as_str().is_some_and(acp::automatic));
     }
     render_hook(args, &home, &data, &jobs)
 }
+
+// Al chat por ACP lo muestra una interfaz: el avance va en su plan, no en el texto.
+const PLAN: &str = "\nSi tu sesión ofrece update_plan de Foreman, muestra ahí los pasos de un trabajo de varios pasos y actualízalos al avanzar. No repitas ese estado en una tabla.";
 
 fn render_hook(args: &[String], home: &Path, data: &Value, jobs: &[Value]) -> Result<String> {
     let mut text = format!("[foreman] {}\n", domains::folders::RULE);
@@ -298,6 +313,9 @@ fn render_hook(args: &[String], home: &Path, data: &Value, jobs: &[Value]) -> Re
                 ));
             }
         }
+    }
+    if env::var_os("FH_ACP_WORK").is_some() {
+        text.push_str(PLAN);
     }
     let codex = args.iter().any(|a| a == "--codex");
     let client = if codex { "codex" } else { "claude" };

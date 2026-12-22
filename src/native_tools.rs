@@ -17,7 +17,7 @@ pub(super) fn respond_with_preview(
     preview: bool,
     call: impl FnOnce(&str, &str, Value) -> Result<Value>,
 ) -> Option<Value> {
-    respond_to(req, context, preview, None, false, call)
+    respond_to(req, context, preview, None, false, false, call)
 }
 
 pub(super) fn respond_to(
@@ -26,6 +26,7 @@ pub(super) fn respond_to(
     preview: bool,
     server: Option<&str>,
     panel: bool,
+    plan: bool,
     call: impl FnOnce(&str, &str, Value) -> Result<Value>,
 ) -> Option<Value> {
     let error = |id: &Value, code: i32, message: &str| {
@@ -71,6 +72,7 @@ pub(super) fn respond_to(
         "tools/list" => {
             let tools: Vec<_> = catalog_with_panel(context, preview, panel)
                 .into_iter()
+                .chain(plan.then(plan_tool))
                 .map(|(_, _, spec)| spec)
                 .collect();
             json!({"tools":tools})
@@ -78,6 +80,7 @@ pub(super) fn respond_to(
         "tools/call" => {
             let Some((domain, tool, _)) = catalog_with_panel(context, preview, panel)
                 .into_iter()
+                .chain(plan.then(plan_tool))
                 .find(|(_, _, spec)| spec["name"] == params["name"])
             else {
                 return invalid();
@@ -88,6 +91,9 @@ pub(super) fn respond_to(
                 _ => return invalid(),
             };
             if domain == "agents" && args != json!({}) {
+                return invalid();
+            }
+            if domain == "plan" && plan_entries(&args).is_none() {
                 return invalid();
             }
             if domain == "workbench"
@@ -203,6 +209,42 @@ fn catalog_with_panel(
             "inputSchema":object(json!({}),&[])})));
     }
     tools
+}
+
+fn plan_tool() -> (&'static str, &'static str, Value) {
+    let step = object(
+        json!({"content":{"type":"string","minLength":1,"maxLength":200},
+            "status":{"type":"string","enum":["pending","in_progress","completed"]}}),
+        &["content", "status"],
+    );
+    (
+        "plan",
+        "update",
+        json!({"name":"update_plan",
+        "description":"Muestra al usuario la lista de pasos del trabajo y su avance. Úsala en trabajos de varios pasos, al empezar y cada vez que cambie un estado. Envía siempre la lista completa, en palabras del usuario y con un solo paso en curso. Solo la usa el chat principal, no un subagente.",
+        // Claude Code difiere las herramientas MCP salvo que lleven esta marca.
+        "_meta":{"anthropic/alwaysLoad":true},
+        // Solo cambia lo que se muestra: Codex no necesita revisar cada avance.
+        "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false},
+        "inputSchema":object(json!({"items":{"type":"array","minItems":1,"maxItems":30,"items":step}}), &["items"])}),
+    )
+}
+
+pub(super) fn plan_entries(args: &Value) -> Option<Vec<Value>> {
+    let items = args["items"].as_array()?;
+    if !(1..=30).contains(&items.len()) {
+        return None;
+    }
+    items
+        .iter()
+        .map(|item| {
+            let content = item["content"].as_str()?.trim();
+            let status = item["status"].as_str()?;
+            ((1..=200).contains(&content.chars().count())
+                && ["pending", "in_progress", "completed"].contains(&status))
+            .then(|| json!({"content":content,"status":status,"priority":"medium"}))
+        })
+        .collect()
 }
 
 fn object(properties: Value, required: &[&str]) -> Value {

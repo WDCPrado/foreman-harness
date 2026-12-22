@@ -44,6 +44,16 @@ pub fn token() -> Result<String> {
     Ok(format!("{:032x}", u128::from_le_bytes(bytes)))
 }
 
+pub fn work_id() -> Result<String> {
+    Ok(format!("ACP-{}", token()?))
+}
+
+// Un equipo externo puede usar la clave ACP. Solo el token distingue un chat automático.
+pub fn automatic(work: &str) -> bool {
+    work.strip_prefix("ACP-")
+        .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 const IDLE: Duration = Duration::from_millis(100);
 
 type Pending = Mutex<Option<(String, mpsc::Sender<Option<String>>)>>;

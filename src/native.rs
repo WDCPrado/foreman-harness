@@ -174,6 +174,7 @@ pub(super) struct Bridge {
     effort: Option<Effort>,
     // Llamadas anunciadas sin argumentos, a la espera de que el CLI los envíe.
     announced: HashMap<String, Value>,
+    hidden: std::collections::BTreeSet<String>,
     // Sesiones de los subagentes que anunció el CLI.
     children: BTreeSet<String>,
     // Los que siguen trabajando. Pueden continuar cuando termina el turno.
@@ -402,6 +403,7 @@ impl Turn<'_> {
             mcp.is_some_and(|mcp| mcp.has_preview()),
             server,
             self.session.session_connections() && crate::agent_panel::installed(),
+            self.ui.is_some(),
             |domain, tool, input| {
                 if let Some(name) = server {
                     let started = Instant::now();
@@ -428,6 +430,14 @@ impl Turn<'_> {
                         },
                     )?;
                     return result;
+                }
+                // ponytail: el canal MCP no dice si llama un subagente. Lo evita la descripción.
+                if domain == "plan" {
+                    let entries = native_tools::plan_entries(&input).context("Plan inválido")?;
+                    let mut update = json!({"sessionUpdate":"plan","entries":entries});
+                    public_input(&mut update["entries"]);
+                    (self.event)(update)?;
+                    return Ok(json!({"status":"ok"}));
                 }
                 if domain == "agents" {
                     self.current(context)?;
@@ -558,7 +568,7 @@ fn public_input(value: &mut Value) {
 
 // ponytail: reconoce formas habituales de credencial. Una clave sin nombre ni
 // prefijo conocido se ve igual que en el CLI.
-fn hide_secrets(text: &mut String) {
+pub(crate) fn hide_secrets(text: &mut String) {
     static SECRETS: LazyLock<[Regex; 7]> = LazyLock::new(|| {
         let name = r"[a-z0-9_-]*(?:token|secret|passw(?:or)?d|api[_-]?key|access[_-]?key|signature)[a-z0-9_-]*";
         let value = r#"(?:\\?"[^"]*"?|'[^']*'?|[^\s"'&;$][^\s"'&;]*)"#;
@@ -775,6 +785,7 @@ impl Bridge {
             embedded_context: false,
             effort: None,
             announced: HashMap::new(),
+            hidden: Default::default(),
             children: BTreeSet::new(),
             running: BTreeSet::new(),
             deferred: Vec::new(),
@@ -1215,6 +1226,14 @@ impl Bridge {
         let Some(id) = update["toolCallId"].as_str().map(str::to_owned) else {
             return Some(update);
         };
+        // El plan ya se dibuja aparte. Su llamada repetiría una fila por avance.
+        let title = update["title"].as_str().unwrap_or_default();
+        if ["foreman: update_plan", "mcp__foreman__update_plan"].contains(&title) {
+            self.hidden.insert(id.clone());
+        }
+        if self.hidden.contains(&id) {
+            return None;
+        }
         if let Some(mut call) = self.announced.remove(&id) {
             if let (Some(call), Some(fields)) = (call.as_object_mut(), update.as_object_mut()) {
                 fields.remove("sessionUpdate");
