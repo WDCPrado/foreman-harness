@@ -17,7 +17,7 @@ pub(super) fn respond_with_preview(
     preview: bool,
     call: impl FnOnce(&str, &str, Value) -> Result<Value>,
 ) -> Option<Value> {
-    respond_with_servers(req, context, preview, &[], call)
+    respond_with_servers(req, context, preview, &[], false, call)
 }
 
 pub(super) fn respond_with_servers(
@@ -25,6 +25,7 @@ pub(super) fn respond_with_servers(
     context: &InferenceContext,
     preview: bool,
     servers: &[String],
+    panel: bool,
     call: impl FnOnce(&str, &str, Value) -> Result<Value>,
 ) -> Option<Value> {
     let error = |id: &Value, code: i32, message: &str| {
@@ -62,14 +63,14 @@ pub(super) fn respond_with_servers(
         }
         "ping" => json!({}),
         "tools/list" => {
-            let tools: Vec<_> = catalog_with_servers(context, preview, servers)
+            let tools: Vec<_> = catalog_with_servers(context, preview, servers, panel)
                 .into_iter()
                 .map(|(_, _, spec)| spec)
                 .collect();
             json!({"tools":tools})
         }
         "tools/call" => {
-            let Some((domain, tool, _)) = catalog_with_servers(context, preview, servers)
+            let Some((domain, tool, _)) = catalog_with_servers(context, preview, servers, panel)
                 .into_iter()
                 .find(|(_, _, spec)| spec["name"] == params["name"])
             else {
@@ -80,6 +81,9 @@ pub(super) fn respond_with_servers(
                 Some(v) if v.is_object() => v.clone(),
                 _ => return invalid(),
             };
+            if domain == "agents" && args != json!({}) {
+                return invalid();
+            }
             if domain == "workbench"
                 && tool == "preview"
                 && (args.as_object().is_none_or(|args| args.len() != 1)
@@ -210,8 +214,14 @@ fn catalog_with_servers<'a>(
     context: &'a InferenceContext,
     preview: bool,
     servers: &[String],
+    panel: bool,
 ) -> Vec<(&'a str, &'a str, Value)> {
     let mut tools = catalog_with_preview(context, preview);
+    if panel {
+        tools.push(("agents","open",json!({"name":"agents_open",
+            "description":"Cuando el usuario pida configurar subagentes, abre el panel local de Foreman para que elija modelo y esfuerzo en Claude y Codex. No modifica el chat principal.",
+            "inputSchema":object(json!({}),&[])})));
+    }
     if !servers.is_empty() {
         let server = json!({"type":"string","enum":servers});
         tools.push(("session_mcp", "list", json!({"name":"session_mcp_list",

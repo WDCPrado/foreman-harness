@@ -14,7 +14,8 @@ pub(crate) struct Choice {
     pub client: String,
     pub id: String,
     pub name: String,
-    alias: Option<String>,
+    pub alias: Option<String>,
+    pub efforts: Vec<String>,
 }
 
 impl Choice {
@@ -86,6 +87,27 @@ pub(crate) fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
+// El catálogo del proveedor también puede contener opciones que su adaptador
+// ACP todavía no reconoce. La sesión abierta tiene la última palabra.
+pub(crate) fn effort_levels(items: &Value, key: &str) -> Vec<String> {
+    let mut levels = Vec::new();
+    for id in items
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item[key].as_str())
+    {
+        if matches!(
+            id,
+            "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+        ) && !levels.iter().any(|v| v == id)
+        {
+            levels.push(id.to_owned());
+        }
+    }
+    levels
+}
+
 fn parse(client: &str, data: &Value) -> Option<Vec<Choice>> {
     let config = &data["catalog"]["config"];
     let rows = match client {
@@ -134,11 +156,22 @@ fn parse(client: &str, data: &Value) -> Option<Vec<Choice>> {
                         .map(|(a, _)| a.clone())
                 });
         }
+        let (levels, key) = if client == "codex" {
+            (&row["supported_reasoning_levels"], "effort")
+        } else {
+            (&row["thinking"]["effort_options"], "id")
+        };
+        let efforts = if row["supports_reasoning_effort_updates"] == false {
+            vec![]
+        } else {
+            effort_levels(levels, key)
+        };
         choices.push(Choice {
             client: client.into(),
             id: id.into(),
             name,
             alias,
+            efforts,
         });
     }
     Some(choices)
@@ -172,6 +205,7 @@ pub(crate) fn choices(client: &str) -> Vec<Choice> {
                 id: id.into(),
                 name,
                 alias: None,
+                efforts: vec![],
             }
         })
         .collect()

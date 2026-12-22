@@ -1,7 +1,7 @@
 //! Selección determinista de modelos dentro del cliente elegido.
 mod catalog;
 use anyhow::{bail, ensure, Context, Result};
-pub(crate) use catalog::{choices, valid_id, Choice};
+pub(crate) use catalog::{choices, effort_levels, valid_id, Choice};
 use serde_json::{json, Value};
 use std::path::Path;
 

@@ -22,7 +22,7 @@ use std::{
     time::Instant,
 };
 
-const HELP:&str="Foreman · /status muestra el cliente y el trabajo. /route <texto> anticipa los dominios sin iniciar un trabajo. /new [dominios separados por espacios] empieza otro encargo con el próximo mensaje. /work <ID> retoma un trabajo de esta carpeta. /permisos muestra los servicios de Foreman. /permisos quitar <nombre|todo> restringe esos servicios en este chat. /permisos permitir <nombre> o /permisos inicial restaura con confirmación. Elige el modelo principal en el selector de tu interfaz. En fh chat, /models muestra las opciones y /model <cliente:modelo> elige una. /complete <evidencia> confirma el paso actual de un trabajo de chat y guarda la evidencia local. /help muestra esta ayuda.";
+const HELP:&str="Foreman · /status muestra el cliente y el trabajo. /route <texto> anticipa los dominios sin iniciar un trabajo. /new [dominios separados por espacios] empieza otro encargo con el próximo mensaje. /work <ID> retoma un trabajo de esta carpeta. /permisos muestra los servicios de Foreman. /permisos quitar <nombre|todo> restringe esos servicios en este chat. /permisos permitir <nombre> o /permisos inicial restaura con confirmación. /agentes abre los ajustes de los subagentes. Elige el modelo y el esfuerzo en el selector de tu interfaz. /esfuerzo muestra los niveles y /esfuerzo high elige uno. En fh chat, /models muestra las opciones y /model <cliente:modelo> elige una. /complete <evidencia> confirma el paso actual de un trabajo de chat y guarda la evidencia local. /help muestra esta ayuda.";
 
 const INSTRUCTION: &str = r#"Trabajas para Foreman. Responde en el idioma del usuario. Respeta la etapa y las guías seleccionadas. Solo puedes devolver un objeto JSON, sin Markdown exterior:
 {"action":"answer","text":"respuesta final"}
@@ -249,6 +249,8 @@ pub struct Session {
     pub(crate) model: String,
     // Sin selección explícita, el dominio decide la coordinación.
     primary: Option<String>,
+    // Elección explícita de este chat. None respeta el valor inicial del CLI.
+    effort: Option<String>,
     // Versión concreta del alias al empezar este encargo nativo.
     resolved_alias: Option<String>,
     work: Option<String>,
@@ -279,7 +281,7 @@ fn client_label(id: &str) -> &str {
     }
 }
 
-fn clients(home: &std::path::Path) -> Result<Vec<String>> {
+pub(crate) fn clients(home: &std::path::Path) -> Result<Vec<String>> {
     Ok(private::load_profile(home)?["clients"]
         .as_array()
         .context("Perfil inválido")?
@@ -316,6 +318,7 @@ impl Session {
             channel: "acp",
             model,
             primary: None,
+            effort: None,
             resolved_alias: None,
             work: None,
             selected: None,
@@ -377,11 +380,78 @@ impl Session {
             names.push(json!({"value":current,"name":name}));
             models.push(json!({"modelId":current,"name":name}));
         }
+        let mut config = vec![
+            json!({"id":"model","name":"Modelo principal","category":"model","type":"select","currentValue":current,"options":names}),
+        ];
+        if let Some(choice) = available
+            .iter()
+            .find(|c| c.key() == current)
+            .filter(|_| self.native_enabled())
+        {
+            let (levels, active) = match &self.bridge {
+                Some(bridge) => bridge.effort_options(),
+                None => (choice.efforts.as_slice(), "default"),
+            };
+            if !levels.is_empty() {
+                let mut options = vec![json!({"value":"default","name":"Predeterminado del CLI"})];
+                options.extend(
+                    levels
+                        .iter()
+                        .map(|level| json!({"value":level,"name":level})),
+                );
+                let selected = self
+                    .effort
+                    .as_deref()
+                    .filter(|v| *v == "default" || levels.iter().any(|l| l == v))
+                    .unwrap_or(active);
+                config.push(json!({"id":"reasoning_effort","name":"Esfuerzo","category":"thought_level","type":"select","currentValue":selected,"options":options}));
+            }
+        }
         Ok(
-            json!({"configOptions":[{"id":"model","name":"Modelo principal","category":"model","type":"select","currentValue":current,"options":names}],
-            "models":{"availableModels":models,"currentModelId":current}}),
+            json!({"configOptions":config,"models":{"availableModels":models,"currentModelId":current}}),
         )
     }
+
+    pub(crate) fn set_effort(&mut self, level: &str) -> Result<()> {
+        let options = self.options()?;
+        ensure!(
+            options["configOptions"][1]["options"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|row| row["value"] == level)),
+            "Esfuerzo no disponible en este modelo"
+        );
+        self.effort = Some(level.to_owned());
+        Ok(())
+    }
+
+    fn effort_label(&self, level: &str) -> String {
+        if self.effort.is_some()
+            && self
+                .bridge
+                .as_ref()
+                .is_none_or(|b| b.effort_options().1 != level)
+        {
+            format!("{level} (pendiente del próximo mensaje)")
+        } else {
+            level.to_owned()
+        }
+    }
+
+    fn effort_status(&self) -> Option<String> {
+        let options = self.options().ok()?;
+        let opt = &options["configOptions"][1];
+        let level = self.effort_label(opt["currentValue"].as_str()?);
+        let levels = opt["options"]
+            .as_array()?
+            .iter()
+            .filter_map(|o| o["value"].as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some(format!(
+            "Esfuerzo · {level}. Opciones de /esfuerzo · {levels}"
+        ))
+    }
+
     fn clear(&mut self) {
         self.resolved_alias = None;
         self.bridge = None;
@@ -407,6 +477,7 @@ impl Session {
         if let Some(choice) = selection {
             if previous != choice.key() {
                 self.clear();
+                self.effort = self.effort.take().filter(|e| choice.efforts.contains(e));
             }
             self.model.clone_from(&choice.client);
             self.primary =
@@ -517,9 +588,22 @@ impl Session {
         let mut status = self.job_status();
         if self.native_enabled() {
             status.push_str(" · sesión nativa ACP");
+            if let Some(level) = self.options().ok().and_then(|o| {
+                o["configOptions"][1]["currentValue"]
+                    .as_str()
+                    .map(str::to_owned)
+            }) {
+                status.push_str(&format!(" · esfuerzo {}", self.effort_label(&level)));
+            }
         }
         if let Ok(model) = self.configured_model() {
             status.push_str(&format!(" · modelo configurado {model}"));
+        }
+        if let Some((used, size)) = self.bridge.as_ref().and_then(|b| b.usage) {
+            let percent = 100.0 * used as f64 / size as f64;
+            status.push_str(&format!(
+                "\nContexto · {used} de {size} tokens ({percent:.1} %)"
+            ));
         }
         if self.channel == "terminal" {
             status.push_str(&format!("\nCarpeta `{}`", self.folder()));
@@ -565,6 +649,9 @@ impl Session {
                     | "/mcp"
                     | "/status"
                     | "/permisos"
+                    | "/agentes"
+                    | "/effort"
+                    | "/esfuerzo"
                     | "/models"
                     | "/model"
                     | "/route"
@@ -575,6 +662,23 @@ impl Session {
         )
     }
 
+    pub(crate) fn agent_panel(
+        &self,
+        mcp: Option<&crate::mcp_http::Servers>,
+        cancel: &AtomicBool,
+    ) -> Result<String> {
+        if !self.session_connections() {
+            return Ok("Las conexiones están desactivadas en este chat.".into());
+        }
+        crate::agent_panel::show(&self.home, mcp, cancel, || {
+            ensure!(
+                clients(&self.home)?.contains(&self.model),
+                "Cliente no autorizado"
+            );
+            Ok(())
+        })
+    }
+
     fn local(&mut self, text: &str, cancel: &AtomicBool) -> Result<String> {
         let (command, arg) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
         let arg = arg.trim();
@@ -582,6 +686,18 @@ impl Session {
             "/help" => return Ok(HELP.to_owned()),
             "/status" => (),
             "/permisos" if arg.is_empty() => return self.permissions(),
+            "/agentes" if arg.is_empty() => return self.agent_panel(None, cancel),
+            "/effort" | "/esfuerzo" => {
+                if !arg.is_empty() && self.set_effort(arg).is_err() {
+                    return Ok(format!(
+                        "Ese nivel no está disponible. {}",
+                        self.effort_status().unwrap_or_default()
+                    ));
+                }
+                return Ok(self.effort_status().unwrap_or_else(|| {
+                    "El cliente no ofrece niveles de esfuerzo para este modelo.".into()
+                }));
+            }
             "/model" if !arg.is_empty() => {
                 if let Some(notice) = self.select(arg)? {
                     if self.native_enabled() {

@@ -44,6 +44,33 @@ En una sesión nativa, Foreman avisa del cambio. Con tu próximo mensaje entrega
 - Se excluyen los adjuntos originales, enlaces firmados de Linear, imágenes, razonamiento privado, llamadas y resultados internos. Si el asistente citó una celda en su respuesta visible, esa cita sí puede viajar. Los permisos puntuales y las lecturas previas no se transfieren. Foreman comprueba que los clientes sigan habilitados y con el mismo acceso al encargo.
 - Usa `/new` **antes** de cambiar si prefieres empezar sin compartir texto. Retomar un encargo con `/work`, modificar los permisos del chat o cerrar el proceso también descarta el extracto.
 
+## Esfuerzo y contexto del chat
+
+En Foreman OpenCode, Ctrl+T cambia la variante del modelo. Foreman ofrece los niveles disponibles mediante la categoría ACP `thought_level`. Las interfaces que solo muestran el modelo, como el selector de Foreman en Linear Workbench, admiten los siguientes comandos en el chat.
+
+| Comando | Resultado |
+| --- | --- |
+| `/esfuerzo` | Muestra el nivel y las opciones disponibles para el modelo activo. |
+| `/esfuerzo high` | Solicita el nivel alto para el siguiente mensaje. |
+| `/esfuerzo default` | Restaura el nivel de inicio de la sesión del cliente. |
+| `/status` | Indica el esfuerzo, si sigue pendiente y el último uso de contexto en tokens y porcentaje cuando el cliente lo comunica. |
+
+Cambiar el esfuerzo mantiene la sesión. Si el adaptador rechaza el nivel, el mensaje queda sin enviar. Elige otro nivel y vuelve a enviarlo. Al cambiar de modelo, Foreman conserva la elección si es compatible y deja de mostrar los tokens del modelo anterior. El recuento incluye el contexto que el cliente tenga cargado y puede bajar tras una compactación.
+
+## Configurar los subagentes
+
+Escribe `/agentes` o pide al agente que abra los ajustes de subagentes. La herramienta `agents_open` requiere confirmación. Foreman abre un panel en la vista previa de Linear cuando está disponible o solicita abrirlo en el navegador del PC. Desde una terminal o un CLI independiente puedes ejecutar `fh agents --open`. El panel está disponible en ese equipo durante 30 minutos. Si usas `fh agents` sin la opción, mantén privado el enlace de acceso que imprime.
+
+Elige por separado modelo y esfuerzo para cada rol y cliente. Para seguir siempre ambos ajustes del chat, elige **Heredar del chat** en los dos campos. En Claude, heredar el esfuerzo depende de que el subagente use el mismo modelo. Cada CLI decide cuándo recarga sus archivos. Los cambios se destinan a futuras delegaciones. El agente en ejecución y el chat principal conservan su configuración.
+
+Por defecto los roles se llaman `implementador`, `revisor`, `test-creator` y `asistente`. Si los nombres de archivo difieren, guarda la correspondencia en `$FH_HOME/agent-roles.json` sin extensiones.
+
+```json
+{"implementador":{"claude":"constructor","codex":"builder"}}
+```
+
+El panel edita los archivos existentes en `~/.claude/agents` y `~/.codex/agents`. Si encuentra la copia correspondiente en los repositorios locales de configuración, actualiza ambas solo cuando coinciden. Si alguien edita el archivo mientras el panel está abierto, vuelve a cargarlo antes de guardar.
+
 ## Interfaz de terminal
 
 Para usar OpenCode en Linux x86_64 ejecuta `./install-desktop.sh --opencode` y abre **Foreman OpenCode** en Aplicaciones. Desde tu repositorio usa `fh tui --opencode codex` o `fh tui --opencode claude`. El instalador prepara OpenCode 2.6.6 y [opencode-acp-client](https://github.com/pi-is314/opencode-acp-client) 0.4.0-rc.0 en `~/.local/share/foreman-opencode`. La instalación usa una configuración propia para evitar que el panel muestre servicios del OpenCode independiente. Las ventanas con cliente explícito usan un conector privado que termina al cerrarlas. No modifica la selección de agente de Omarchy ni requiere Toad.

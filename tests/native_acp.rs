@@ -106,6 +106,17 @@ turnos = {}
 modelos = {}
 pendientes = {}
 configuraciones_fh035 = {}
+# FH043 es opt-in: no altera las respuestas de fixtures anteriores.
+fh043 = (host / '.fh043').exists()
+esfuerzos_fh043 = {}
+cambios_fh043 = {}
+prompts_fh043 = {}
+
+def opciones_fh043(sid):
+    return [dict(id='reasoning_effort' if cliente == 'codex' else 'effort',
+        name='Esfuerzo', category='thought_level', type='select',
+        currentValue=esfuerzos_fh043[sid],
+        options=[dict(value=v, name=v) for v in ['medium', 'high', 'default']])]
 
 def socket_foreman(sid):
     servidores = configuraciones_fh035[sid]['session']['mcpServers']
@@ -131,13 +142,38 @@ for linea in sys.stdin:
             home=str(Path.home()), cwd=os.getcwd(), argv=sys.argv[1:])
         modelos[sid] = (json.loads(os.environ.get('CODEX_CONFIG', '{}')).get('model')
             if cliente == 'codex' else p.get('_meta', {}).get('claudeCode', {}).get('options', {}).get('model'))
-        if modelos[sid]=='gpt-discrepancia':
+        if fh043:
+            esfuerzos_fh043[sid] = 'medium'
+            cambios_fh043[sid] = []
+            prompts_fh043[sid] = []
+            enviar(id=req['id'], result=dict(sessionId=sid, configOptions=opciones_fh043(sid)))
+        elif modelos[sid]=='gpt-discrepancia':
             enviar(id=req['id'], result=dict(sessionId=sid,configOptions=[dict(id='model',currentValue='gpt-otro')]))
         else:
             enviar(id=req['id'], result=dict(sessionId=sid))
+    elif metodo == 'session/set_config_option' and fh043:
+        sid = p['sessionId']
+        assert p['configId'] == ('reasoning_effort' if cliente == 'codex' else 'effort')
+        assert p['value'] in ['medium', 'high', 'default']
+        if (host / '.fh043-rechazar').exists():
+            enviar(id=req['id'], error=dict(code=-32602, message='Esfuerzo rechazado por la fixture FH043'))
+        else:
+            esfuerzos_fh043[sid] = 'medium' if p['value'] == 'default' else p['value']
+            cambios_fh043[sid].append(p['value'])
+            enviar(id=req['id'], result=dict(configOptions=opciones_fh043(sid)))
     elif metodo == 'session/prompt':
         sid = p['sessionId']
         turnos[sid] += 1
+        if fh043:
+            prompts_fh043[sid].append(p['prompt'])
+            aviso(sid, 'usage_update', used=0, size=128, fh043=dict(
+                effort=esfuerzos_fh043[sid], cambios=cambios_fh043[sid],
+                pid=os.getpid(), session=sid, turno=turnos[sid], prompts=prompts_fh043[sid]))
+            if p['prompt'][0].get('text') == 'Bajar al terminar':
+                esfuerzos_fh043[sid] = 'medium'
+                aviso(sid,'config_option_update',configOptions=opciones_fh043(sid))
+            enviar(id=req['id'], result=dict(stopReason='end_turn'))
+            continue
         if p['prompt'][0].get('text') == 'FH039 proceso auxiliar':
             import fcntl, subprocess
             with (host/'ocupado').open('w') as ocupado:
@@ -2299,3 +2335,5 @@ fn fh039_un_cierre_abrupto_no_deja_auxiliares_del_adaptador() {
 }
 
 include!("cases/folders_fh041.rs");
+
+include!("cases/effort_fh043.rs");

@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta name="referrer" content="no-referrer">
+<title>Agentes · Foreman</title>
+<style>
+:root{color-scheme:dark;--bg:#151619;--surface:#1c1d21;--hover:#25262d;--line:#34353e;--text:#efeff2;--muted:#aaaab6;--accent:#b9b4fa;--error:#ffb4b4;--success:#aad6bd;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;font-size:14px}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);line-height:1.5}main{max-width:880px;margin:0 auto;padding:28px 24px 40px}h1{font-size:24px;line-height:1.25;letter-spacing:-.025em;margin:0 0 8px;font-weight:650}p{margin:0}header{padding-bottom:24px;border-bottom:1px solid var(--line)}.intro{color:var(--muted);max-width:66ch;font-size:13px}.local{display:inline-flex;align-items:center;gap:7px;margin-top:16px;font-size:12px;color:var(--muted)}.local svg{width:14px;height:14px}.role{padding-top:24px}.role h2{font-size:15px;margin:0 0 10px;font-weight:600;overflow-wrap:anywhere}.adaptation{padding:16px 0;border-top:1px solid var(--line)}.adaptation:first-of-type{border-top:0}.identity{display:flex;align-items:baseline;gap:9px;flex-wrap:wrap;margin-bottom:12px}.client{font-size:13px;font-weight:600}.native{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--muted);font-size:12px;overflow-wrap:anywhere}.fields{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px}label{display:block;font-size:12px;color:var(--muted);margin-bottom:6px}select,button{font:inherit;min-height:44px;border:1px solid var(--line);border-radius:6px}select{width:100%;min-width:0;padding:9px 30px 9px 10px;background:var(--surface);color:var(--text);text-overflow:ellipsis}button{padding:9px 14px;background:var(--surface);color:var(--text);font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap}button.primary{background:#39354e;border-color:#655c91;color:#eeeaff}button:hover:enabled,select:hover:enabled{border-color:#737280;background-color:var(--hover)}button.primary:hover:enabled{background:#494261}button:active:enabled{transform:translateY(1px)}button:disabled{opacity:.45;cursor:default}select:disabled{opacity:.6}button:focus-visible,select:focus-visible{outline:2px solid var(--accent);outline-offset:3px}select[aria-invalid=true]{border-color:var(--error)}.actions{display:flex;align-items:center;gap:8px;margin-top:12px;flex-wrap:wrap}.status{font-size:12px;color:var(--muted);flex:1;min-width:90px}.error{color:var(--error)}.success{color:var(--success)}.validation{font-size:12px;color:var(--error);margin-top:8px}.notice{margin-top:20px;font-size:13px;color:var(--muted)}.notice.error{color:var(--error)}#retry{margin-top:12px}footer{border-top:1px solid var(--line);padding-top:16px;margin-top:24px;color:var(--muted);font-size:12px;max-width:70ch}.loading{margin-top:24px;height:112px;border-radius:6px;background:var(--surface)}[hidden]{display:none!important}::selection{background:#514871;color:white}a{color:var(--accent);text-underline-offset:3px} @media(max-width:420px){main{padding:22px 16px 32px}.fields{grid-template-columns:minmax(0,1fr);gap:10px}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<h1>Agentes</h1>
+<p class="intro">Elige cómo trabaja cada rol en cada CLI. Los cambios se aplican a tus próximas delegaciones.</p>
+<span class="local"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>Configuración local · Foreman personal</span>
+</header>
+<p id="notice" class="notice" role="status" aria-live="polite">Cargando agentes…</p>
+<button id="retry" type="button" hidden>Volver a intentar</button>
+<div id="loading" class="loading" aria-hidden="true"></div>
+<div id="agents" aria-busy="true"></div>
+<footer>Se guarda cada adaptación por separado. Esta configuración no cambia el chat. En Claude, heredar el esfuerzo requiere usar el mismo modelo que el chat.</footer>
+</main>
+<script>
+'use strict';
+const token = location.hash.slice(1);
+const container = document.getElementById('agents');
+const notice = document.getElementById('notice');
+const retry = document.getElementById('retry');
+const loading = document.getElementById('loading');
+let models = {claude: [], codex: []};
+let rows = new Map();
+let posting = false;
+const keyOf = a => JSON.stringify([a.role, a.client]);
+const dirty = r => r.model !== r.agent.model || r.effort !== r.agent.effort;
+function element(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+function catalogue(r) { return models[r.agent.client] || []; }
+function efforts(r) {
+  const list = catalogue(r);
+  return [...new Set((r.model === 'inherit' ? list : list.filter(m => m.id === r.model)).flatMap(m => m.efforts))].filter(id => id !== 'inherit');
+}
+function problems(r) {
+  if (r.model !== 'inherit' && !catalogue(r).some(m => m.id === r.model)) return 'El modelo actual no está en el catálogo. Elige un modelo disponible o hereda del chat.';
+  if (r.effort !== 'inherit' && !efforts(r).includes(r.effort)) return 'Este esfuerzo no está disponible para el modelo elegido. Selecciona otro esfuerzo o hereda del chat.';
+  return '';
+}
+function options(select, entries, value) {
+  select.replaceChildren();
+  const add = (id, text, unavailable = false) => {
+    const option = document.createElement('option');
+    option.value = id; option.textContent = text; option.disabled = unavailable;
+    select.append(option);
+  };
+  add('inherit', 'Heredar del chat');
+  for (const entry of entries) if (entry.id !== 'inherit') add(entry.id, entry.name);
+  if (value !== 'inherit' && !entries.some(e => e.id === value)) add(value, `Actual: ${value} · fuera del catálogo`, true);
+  select.value = value;
+}
+const effortNames = {low:'Bajo',medium:'Medio',high:'Alto',minimal:'Mínimo',xhigh:'Extra alto',max:'Máximo',none:'Sin esfuerzo'};
+function refresh(r) {
+  options(r.modelSelect, catalogue(r), r.model);
+  options(r.effortSelect, efforts(r).map(id => ({id, name:effortNames[id] ? `${effortNames[id]} · ${id}` : id})), r.effort);
+  const error = problems(r);
+  r.validation.textContent = error;
+  r.validation.hidden = !error;
+  r.modelSelect.setAttribute('aria-invalid', String(r.model !== 'inherit' && !catalogue(r).some(m => m.id === r.model)));
+  r.effortSelect.setAttribute('aria-invalid', String(r.effort !== 'inherit' && !efforts(r).includes(r.effort)));
+  r.modelSelect.disabled = r.saving;
+  r.effortSelect.disabled = r.saving;
+  r.save.disabled = posting || !dirty(r) || !!error;
+  r.cancel.disabled = r.saving || !dirty(r);
+  r.save.textContent = r.saving ? 'Guardando…' : 'Guardar';
+  r.status.textContent = r.message || (dirty(r) ? 'Sin guardar' : 'Sin cambios');
+  r.status.className = 'status' + (r.failed ? ' error' : r.message ? ' success' : '');
+}
+function render() {
+  container.replaceChildren();
+  const groups = new Map();
+  let index = 0;
+  for (const r of rows.values()) {
+    const a = r.agent;
+    if (!groups.has(a.role)) {
+      const section = element('section', 'role');
+      const title = element('h2', '', a.label);
+      title.id = `role-${index}`; section.setAttribute('aria-labelledby', title.id);
+      section.append(title); container.append(section); groups.set(a.role, section);
+    }
+    const id = `adaptation-${index++}`;
+    const form = element('form', 'adaptation'); form.id = id;
+    form.setAttribute('aria-label', `${a.label}, ${a.client === 'claude' ? 'Claude Code' : 'Codex'}, ${a.name}`);
+    const identity = element('div', 'identity');
+    identity.append(element('span', 'client', a.client === 'claude' ? 'Claude Code' : 'Codex'), element('span', 'native', a.name));
+    const fields = element('div', 'fields');
+    for (const field of ['model', 'effort']) {
+      const wrapper = element('div'); const label = element('label', '', field === 'model' ? 'Modelo' : 'Esfuerzo');
+      label.htmlFor = `${id}-${field}`;
+      const select = element('select'); select.id = label.htmlFor; select.name = field;
+      select.setAttribute('aria-describedby', `${id}-validation`);
+      select.addEventListener('change', () => { r[field] = select.value; r.message = ''; r.failed = false; refresh(r); });
+      r[`${field}Select`] = select; wrapper.append(label, select); fields.append(wrapper);
+    }
+    r.validation = element('p', 'validation'); r.validation.id = `${id}-validation`; r.validation.setAttribute('aria-live','polite');
+    const actions = element('div', 'actions');
+    r.status = element('span', 'status'); r.status.setAttribute('role', 'status');
+    r.cancel = element('button', '', 'Descartar'); r.cancel.type = 'button';
+    r.cancel.addEventListener('click', () => { r.model = a.model; r.effort = a.effort; r.message = ''; r.failed = false; refresh(r); });
+    r.save = element('button', 'primary', 'Guardar'); r.save.type = 'submit'; r.save.setAttribute('form', id);
+    form.addEventListener('submit', event => { event.preventDefault(); save(r); });
+    actions.append(r.status, r.cancel, r.save); form.append(identity, fields, r.validation, actions); groups.get(a.role).append(form); refresh(r);
+  }
+}
+function accept(data, savedKey) {
+  if (!data || !Array.isArray(data.agents) || !data.models || !Array.isArray(data.models.claude) || !Array.isArray(data.models.codex)) throw new Error('La respuesta no tiene el formato esperado. Vuelve a intentar.');
+  models = data.models;
+  const next = new Map();
+  for (const agent of data.agents) {
+    const key = keyOf(agent); const previous = rows.get(key);
+    // A dirty draft retains its original revision so a later save can detect conflicts.
+    next.set(key, previous && dirty(previous) && key !== savedKey ? previous : {agent, model:agent.model, effort:agent.effort, saving:false, message:key === savedKey ? 'Guardado' : '', failed:false});
+  }
+  // Keep a draft even if a concurrent response temporarily omits its adaptation.
+  for (const [key, r] of rows) if (!next.has(key) && dirty(r)) next.set(key, r);
+  rows = next;
+}
+async function request(body) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 20000);
+  try {
+    const response = await fetch('/api/agents', {method:body ? 'POST' : 'GET', headers:{Authorization:`Bearer ${token}`, ...(body ? {'Content-Type':'application/json'} : {})}, ...(body ? {body:JSON.stringify(body)} : {}), signal:controller.signal, cache:'no-store', credentials:'omit'});
+    let data;
+    try { data = await response.json(); } catch { throw new Error('El servidor no devolvió una respuesta válida. Vuelve a intentar.'); }
+    if (!response.ok) throw new Error(typeof data.error === 'string' ? data.error : `No se pudo completar la solicitud (${response.status}).`);
+    return data;
+  } catch (error) {
+    if (error.name === 'AbortError') throw new Error('El servidor tardó demasiado. Comprueba la conexión local y vuelve a intentar.');
+    if (error instanceof TypeError) throw new Error('No se pudo conectar. Comprueba que Foreman siga abierto y vuelve a intentar.');
+    throw error;
+  } finally { clearTimeout(timeout); }
+}
+async function save(r) {
+  if (posting || !dirty(r) || problems(r)) return;
+  posting = true; r.saving = true; r.message = ''; r.failed = false;
+  for (const row of rows.values()) refresh(row);
+  try {
+    const a = r.agent;
+    const data = await request({role:a.role, client:a.client, model:r.model, effort:r.effort, revision:a.revision});
+    accept(data, keyOf(a));
+    posting = false; render();
+    const saved = rows.get(keyOf(a)); if (saved) saved.modelSelect.focus();
+  } catch (error) {
+    r.message = error.message; r.failed = true;
+  } finally {
+    posting = false; r.saving = false;
+    for (const row of rows.values()) refresh(row);
+  }
+}
+async function load() {
+  if (!token) {
+    notice.textContent = 'Falta el acceso local. Abre esta pantalla desde Foreman para obtener un enlace autorizado.';
+    notice.className = 'notice error'; loading.hidden = true; container.setAttribute('aria-busy','false'); return;
+  }
+  retry.hidden = true; notice.hidden = false; notice.className = 'notice'; notice.textContent = 'Cargando agentes…'; loading.hidden = false;
+  container.setAttribute('aria-busy','true');
+  try {
+    accept(await request()); render();
+    notice.hidden = rows.size > 0;
+    notice.textContent = 'Aún no hay agentes configurados. Configura tus agentes en Foreman y vuelve a intentar.';
+    retry.hidden = rows.size > 0;
+  } catch (error) { notice.className = 'notice error'; notice.textContent = error.message; retry.hidden = false; }
+  finally { loading.hidden = true; container.setAttribute('aria-busy','false'); }
+}
+retry.addEventListener('click', load);
+load();
+</script>
+</body>
+</html>

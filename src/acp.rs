@@ -354,8 +354,8 @@ fn selection_changed(sid: &str, options: &Value, models_only: bool) -> Result<()
     )
 }
 
-fn commands() -> Value {
-    let commands = [
+fn commands(native: bool) -> Value {
+    let mut commands = vec![
         ("status", "Estado de la sesión"),
         ("new", "Iniciar otro trabajo"),
         ("work", "Elegir trabajo"),
@@ -364,6 +364,12 @@ fn commands() -> Value {
         ("complete", "Completar el trabajo"),
         ("help", "Ayuda de Foreman"),
     ];
+    if native {
+        commands.extend([
+            ("agentes", "Configurar subagentes de Foreman"),
+            ("esfuerzo", "Ver o cambiar el esfuerzo del chat"),
+        ]);
+    }
     json!({"sessionUpdate":"available_commands_update","availableCommands":commands.into_iter()
         .map(|(name, description)|json!({"name":name,"description":description})).collect::<Vec<_>>()})
 }
@@ -417,18 +423,26 @@ impl Chat {
             .to_owned();
         if method != "session/prompt" {
             let session = state.idle.as_mut().context("Turno en curso")?;
-            let value = match method {
-                "session/set_model" => &params["modelId"],
-                "session/set_mode" => {
-                    ensure!(!self.models_only, "Esta sesión usa el selector de modelos");
-                    &params["modeId"]
-                }
-                _ => {
-                    ensure!(params["configId"] == "model", "Configuración desconocida");
-                    &params["value"]
-                }
+            let change = if method == "session/set_config_option"
+                && params["configId"] == "reasoning_effort"
+            {
+                session
+                    .set_effort(params["value"].as_str().context("Falta el esfuerzo")?)
+                    .map(|_| None)
+            } else {
+                let value = match method {
+                    "session/set_model" => &params["modelId"],
+                    "session/set_mode" => {
+                        ensure!(!self.models_only, "Esta sesión usa el selector de modelos");
+                        &params["modeId"]
+                    }
+                    _ => {
+                        ensure!(params["configId"] == "model", "Configuración desconocida");
+                        &params["value"]
+                    }
+                };
+                session.select(value.as_str().context("Modelo ausente")?)
             };
-            let change = session.select(value.as_str().context("Modelo ausente")?);
             let options = session.options()?;
             state.publish(&sid, &options, self.models_only)?;
             if let Some(notice) = change? {
@@ -534,6 +548,8 @@ impl Chat {
                             }
                             Err(err)
                                 if err.is::<crate::orchestrator::ModelUnavailable>()
+                                    || err
+                                        .is::<crate::orchestrator::native::EffortUnavailable>()
                                     || err.is::<crate::attachments::Failure>() =>
                             {
                                 stop = Some("failed");
@@ -548,6 +564,8 @@ impl Chat {
                             }
                         };
                         (Ok(answer), changes)
+                    } else if text == "/agentes" {
+                        (session.agent_panel(Some(&mcp), &turn.cancel), None)
                     } else if text == "/mcp" || text.starts_with("/mcp ") {
                         let answer = if !session.session_connections() {
                             Ok("Conexiones MCP desactivadas en este chat.".to_owned())
@@ -769,7 +787,7 @@ impl Server {
                 );
                 reply(id, options)?;
                 if let Some(welcome) = welcome {
-                    update(&sid, commands())?;
+                    update(&sid, commands(self.native))?;
                     message(&sid, &welcome)?;
                 }
                 Ok(())

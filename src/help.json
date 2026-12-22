@@ -1,4 +1,5 @@
 {
+  "agents": "fh agents --open abre un panel local por 30 minutos para elegir modelo y esfuerzo de cada subagente de Claude y Codex. En el chat usa /agentes.",
   "pair": "Ejecuta cd ~/Projects && fh pair para elegir entre proyectos en OpenCode por Tailscale. Para compartir solo una carpeta, ejecuta fh pair allí. En el PC abre el proyecto con fh tui --opencode. Desde donde generaste el QR, fh pair --stop desconecta el teléfono y cierra las sesiones compartidas.",
   "permisos": "fh permisos [preguntar|auto|full|politica]. Configura los servicios de Foreman. En sesiones nativas cada CLI conserva su configuración y sus permisos.",
   "tui": "fh tui [--opencode] [codex|claude]. Instala OpenCode con ./install-desktop.sh --opencode o Toad con ./install-desktop.sh. Cambia de cliente con el selector de la interfaz. /status muestra el cliente y /permisos los accesos",

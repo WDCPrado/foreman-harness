@@ -92,6 +92,8 @@ pub(super) struct Bridge {
     id: u64,
     session_id: String,
     embedded_context: bool,
+    effort: Option<Effort>,
+    pub(super) usage: Option<(u64, u64)>,
     context: InferenceContext,
     revision: Value,
 }
@@ -178,7 +180,26 @@ impl Turn<'_> {
             context,
             mcp.is_some_and(|mcp| mcp.has_preview()),
             &servers,
+            self.session.session_connections() && crate::agent_panel::installed(),
             |domain, tool, input| {
+                if domain == "agents" {
+                    self.current(context)?;
+                    if !(self.permit)(
+                        "agents-open",
+                        "Abrir Agentes de Foreman",
+                        "Panel local de modelo y esfuerzo de subagentes. Solo tú guardas cambios.",
+                    )? {
+                        return Ok(json!({"status":"blocked"}));
+                    }
+                    let message =
+                        crate::agent_panel::show(&self.session.home, mcp, self.cancel, || {
+                            self.current(context)
+                        })?;
+                    (self.event)(
+                        json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":format!("{message}\n\n")}}),
+                    )?;
+                    return Ok(json!({"status":"ok"}));
+                }
                 if tool == "guide" {
                     let mut scope = domains::context(
                         &self.session.home,
@@ -355,7 +376,97 @@ fn permission_detail(call: &Value) -> Option<String> {
     (detail.len() <= 8192).then_some(detail)
 }
 
+// El ID de la opción pertenece al adaptador. La categoría es común a ambos.
+#[derive(Debug)]
+pub(crate) struct EffortUnavailable;
+impl std::fmt::Display for EffortUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("El cliente no confirmó el esfuerzo. No envié el mensaje. Elige otro nivel o usa /esfuerzo default.")
+    }
+}
+impl std::error::Error for EffortUnavailable {}
+
+struct Effort {
+    id: String,
+    levels: Vec<String>,
+    initial: String,
+    current: String,
+}
+impl Effort {
+    fn read(reply: &Value) -> Option<Self> {
+        let option = reply["configOptions"]
+            .as_array()?
+            .iter()
+            .find(|o| o["category"] == "thought_level")?;
+        let id = option["id"]
+            .as_str()
+            .filter(|id| matches!(*id, "effort" | "reasoning_effort"))?;
+        let levels = model_route::effort_levels(&option["options"], "value");
+        let current = option["currentValue"].as_str()?;
+        if current != "default" && !levels.iter().any(|v| v == current) {
+            return None;
+        }
+        Some(Self {
+            id: id.into(),
+            levels,
+            initial: current.into(),
+            current: current.into(),
+        })
+    }
+}
+
 impl Bridge {
+    pub(super) fn effort_options(&self) -> (&[String], &str) {
+        match &self.effort {
+            Some(e) => (&e.levels, &e.current),
+            None => (&[], "default"),
+        }
+    }
+
+    fn observe_effort(&mut self, update: &Value) {
+        let mut latest = Effort::read(update);
+        if let (Some(old), Some(new)) = (&self.effort, &mut latest) {
+            if new.levels.contains(&old.initial) || old.initial == "default" {
+                new.initial.clone_from(&old.initial);
+            }
+        }
+        self.effort = latest;
+    }
+
+    fn sync_effort(&mut self, turn: &mut Turn<'_>) -> Result<()> {
+        let requested = turn.session.effort.as_deref();
+        let Some(e) = &self.effort else {
+            ensure!(requested.is_none(), "Sin esfuerzo en el adaptador");
+            return Ok(());
+        };
+        let Some(requested) = requested else {
+            return Ok(());
+        };
+        let value = if requested == "default" {
+            e.initial.clone()
+        } else {
+            requested.to_owned()
+        };
+        if value == e.current {
+            return Ok(());
+        }
+        ensure!(
+            value == e.initial || e.levels.contains(&value),
+            "Esfuerzo incompatible"
+        );
+        let id = e.id.clone();
+        let params = json!({"sessionId":self.session_id,"configId":id,"value":value});
+        let result = self.request(turn, "session/set_config_option", params)?;
+        self.observe_effort(&result);
+        ensure!(
+            self.effort
+                .as_ref()
+                .is_some_and(|e| e.id == id && e.current == value),
+            "El cliente eligió otro esfuerzo"
+        );
+        Ok(())
+    }
+
     fn start(turn: &mut Turn<'_>, context: InferenceContext) -> Result<Self> {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::Builder::new()
@@ -391,6 +502,8 @@ impl Bridge {
             id: 0,
             session_id: String::new(),
             embedded_context: false,
+            effort: None,
+            usage: None,
             context,
             revision: turn.job["revision"].clone(),
         };
@@ -413,6 +526,7 @@ impl Bridge {
             new["_meta"] = json!({"claudeCode":{"options":{"model":model}}});
         }
         let started = bridge.request(turn, "session/new", new)?;
+        bridge.effort = Effort::read(&started);
         check_selected_model(&started, &turn.session.model, &model)?;
         bridge.session_id = started["sessionId"]
             .as_str()
@@ -548,8 +662,23 @@ impl Bridge {
                     );
                     return Ok(frame["result"].take());
                 }
+                Some("session/update")
+                    if !self.session_id.is_empty()
+                        && frame["params"]["sessionId"] == self.session_id
+                        && frame["params"]["update"]["sessionUpdate"] == "config_option_update" =>
+                {
+                    self.observe_effort(&frame["params"]["update"]);
+                }
                 Some("session/update") if ours => {
                     let mut update = frame["params"]["update"].take();
+                    // El uso corresponde a esta sesión del adaptador. Se descarta
+                    // junto con el proceso al cambiar de modelo o de encargo.
+                    if update["sessionUpdate"] == "usage_update" {
+                        self.usage = update["used"]
+                            .as_u64()
+                            .zip(update["size"].as_u64())
+                            .filter(|(_, size)| *size > 0);
+                    }
                     if let Some(fields) = update.as_object_mut() {
                         fields.remove("_meta");
                         if matches!(
@@ -864,6 +993,18 @@ impl Session {
                     }
                 },
             };
+            if bridge.sync_effort(&mut turn).is_err() {
+                // Todavía no se envió ni el mensaje ni su traspaso.
+                self.effort = None;
+                self.handoff = recent.filter(|history| history.shareable(self, &job));
+                if !switched && bridge.child.try_wait().ok() == Some(None) {
+                    self.bridge = Some(bridge);
+                }
+                return Err(EffortUnavailable.into());
+            }
+            if turn.session.effort.as_deref() == Some("default") {
+                turn.session.effort = None;
+            }
             if switched {
                 turn.pending = recent.take();
             }

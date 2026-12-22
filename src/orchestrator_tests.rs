@@ -20,6 +20,7 @@ pub(super) fn fixture() -> (TempDir, Session) {
     let session = Session {
         bridge: None,
         primary: None,
+        effort: None,
         resolved_alias: None,
         handoff: None,
         root_id: project_files::repository_id(&root),

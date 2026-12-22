@@ -1,5 +1,6 @@
 mod acp;
 mod adapters;
+mod agent_panel;
 mod attachments;
 mod brain;
 mod calculations;
@@ -128,6 +129,18 @@ fn main() -> ExitCode {
 
 fn run(cmd: &str, mut args: Vec<String>) -> Result<Value> {
     match cmd {
+        "agents" if args == ["--open"] => {
+            let message = agent_panel::show(
+                &private::storage(false)?,
+                None,
+                &std::sync::atomic::AtomicBool::new(false),
+                || Ok(()),
+            )?;
+            return Ok(json!({"message":message}));
+        }
+        "agents" if args.is_empty() => {
+            return Ok(json!({"url":agent_panel::open(&private::storage(false)?)?,"minutes":30}));
+        }
         "linear" if args == ["agent"] => {
             return Ok(json!({"targets":{"Foreman":{
                 "backend":"acp","executable":"~/.local/bin/fh","args":["acp"]
