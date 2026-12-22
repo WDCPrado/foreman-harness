@@ -1,73 +1,60 @@
-// FH038: modelo manual de permisos (sin objetivo de optimización).
-// Caso                  consentimiento   operaciones HTTP
-// válida, pendiente     uno              ninguna
-// válida, rechazada     uno              ninguna
-// válida, aprobada      uno              initialize, initialized, operación
-// revocada en handshake uno              initialize, initialized
-// ajena o prohibida     ninguno          ninguna
+// FH045 reemplaza el acceso genérico FH038. Tabla de decisión sin optimización:
+// válido -> socket propio + MCP directo; ajeno/protegido/desactivado -> ninguna entrega;
+// revocado durante initialize -> handshake sin operación; denegado por CLI -> sin red.
+// En todos los casos Foreman no añade consentimiento para el MCP nativo.
 fn fh038_restricciones(caso: &str, permisos: usize, metodos: &[&str]) -> Vec<&'static str> {
-    let (p, m): (usize, &[&str]) = match caso {
-        "pendiente" | "rechazada" => (1, &[]),
-        "lista" => (
-            1,
-            &["initialize", "notifications/initialized", "tools/list"],
-        ),
-        "llamada" => (
-            1,
-            &["initialize", "notifications/initialized", "tools/call"],
-        ),
-        "revocada" => (1, &["initialize", "notifications/initialized"]),
-        "ajena" => (0, &[]),
+    let esperados: &[&str] = match caso {
+        "lista" => &["initialize", "notifications/initialized", "tools/list"],
+        "llamada" => &["initialize", "notifications/initialized", "tools/call"],
+        "revocada" => &["initialize", "notifications/initialized"],
+        "ajena" | "desactivada" | "rechazada" => &[],
         _ => panic!("Caso manual desconocido"),
     };
-    let mut errores = vec![];
-    if permisos != p {
-        errores.push("Cada operación válida exige su propio consentimiento");
+    let mut fallos = vec![];
+    if permisos != 0 {
+        fallos.push("Foreman no añade consentimiento al MCP nativo");
     }
-    if metodos != m {
-        errores.push("Solo la operación consentida puede llegar al servidor de esa sesión");
+    if metodos != esperados {
+        fallos.push("Solo el servidor vigente de esta sesión recibe la operación");
     }
-    errores
+    fallos
 }
 
 #[test]
-fn fh038_mcp_modelo_manual_de_consentimiento_y_red() {
-    for (caso, permisos, metodos) in [
-        ("pendiente", 1, vec![]),
-        ("rechazada", 1, vec![]),
+fn fh045_modelo_manual_de_entrega_nativa_y_revocacion() {
+    for (caso, metodos) in [
         (
             "lista",
-            1,
             vec!["initialize", "notifications/initialized", "tools/list"],
         ),
         (
             "llamada",
-            1,
             vec!["initialize", "notifications/initialized", "tools/call"],
         ),
-        (
-            "revocada",
-            1,
-            vec!["initialize", "notifications/initialized"],
-        ),
-        ("ajena", 0, vec![]),
+        ("revocada", vec!["initialize", "notifications/initialized"]),
+        ("ajena", vec![]),
+        ("desactivada", vec![]),
+        ("rechazada", vec![]),
     ] {
-        if fh038_restricciones(caso, permisos, &metodos) != Vec::<&str>::new() {
-            panic!("Preparación inválida del modelo: {caso}");
+        if fh038_restricciones(caso, 0, &metodos) != Vec::<&str>::new() {
+            panic!("Preparación inválida: {caso}");
         }
-    }
-    if fh038_restricciones("rechazada", 1, &["tools/call"])
-        != vec!["Solo la operación consentida puede llegar al servidor de esa sesión"]
-    {
-        panic!("El modelo debe detectar red tras denegación");
     }
     if fh038_restricciones(
         "lista",
-        0,
+        1,
         &["initialize", "notifications/initialized", "tools/list"],
-    ) != vec!["Cada operación válida exige su propio consentimiento"]
+    ) != vec!["Foreman no añade consentimiento al MCP nativo"]
     {
-        panic!("El modelo debe detectar consentimiento ausente");
+        panic!("Modelo inválido: consentimiento extra");
+    }
+    if fh038_restricciones(
+        "revocada",
+        0,
+        &["initialize", "notifications/initialized", "tools/call"],
+    ) != vec!["Solo el servidor vigente de esta sesión recibe la operación"]
+    {
+        panic!("Modelo inválido: revocación");
     }
 }
 
@@ -76,66 +63,11 @@ fn fh038_servidor(listener: &TcpListener, nombre: &str) -> Value {
     servidor["name"] = json!(nombre);
     servidor
 }
-
-fn fh038_solicitud(lista: bool, servidor: &str) -> Value {
-    if lista {
-        solicitud_preview(
-            "session_mcp_list",
-            json!({"server":servidor,"cursor":"pagina-ficticia-2"}),
-        )
-    } else {
-        solicitud_preview(
-            "session_mcp_call",
-            json!({"server":servidor,"tool":"buscar_ficticio",
-            "arguments":{"consulta":"café 🧭","limite":2}}),
-        )
-    }
-}
-
 fn fh038_permisos(avisos: &[Value]) -> usize {
     avisos
         .iter()
         .filter(|v| v["method"] == "session/request_permission")
         .count()
-}
-
-fn fh038_comenzar(acp: &mut Acp, sid: &str, solicitud: &Value) -> (Value, Vec<Value>) {
-    acp.id += 1;
-    acp.enviar(
-        json!({"jsonrpc":"2.0","id":acp.id,"method":"session/prompt",
-        "params":{"sessionId":sid,"prompt":bloques_preview(solicitud.clone())}}),
-    );
-    let limite = Instant::now() + Duration::from_secs(5);
-    let mut avisos = vec![];
-    loop {
-        let frame = acp.siguiente(limite);
-        if frame["method"] == "session/request_permission" {
-            assert_eq!(frame["params"]["sessionId"], sid);
-            // La confirmación debe identificar destino, herramienta y argumentos completos.
-            let visible = frame["params"]["toolCall"].to_string();
-            let args = &solicitud["params"]["arguments"];
-            assert!(
-                visible.contains(args["server"].as_str().unwrap()),
-                "{frame}"
-            );
-            if let Some(tool) = args["tool"].as_str() {
-                assert!(visible.contains(tool), "{frame}");
-                assert!(
-                    visible.contains("café 🧭") && visible.contains("limite"),
-                    "{frame}"
-                );
-            } else {
-                assert!(visible.contains("pagina-ficticia-2"), "{frame}");
-            }
-            avisos.push(frame.clone());
-            return (frame, avisos);
-        }
-        assert!(
-            frame.get("id").is_none(),
-            "FH038 debe pedir consentimiento antes de terminar: {frame}; {avisos:?}"
-        );
-        avisos.push(frame);
-    }
 }
 
 fn fh038_decidir(acp: &mut Acp, permiso: &Value, aceptar: bool) {
@@ -225,83 +157,139 @@ fn fh038_http(
     solicitudes
 }
 
-#[test]
-fn fh038_mcp_catalogo_y_esquema_solo_para_servidores_de_la_sesion() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let linear = fh038_servidor(&listener, "linear");
-    let otro = fh038_servidor(&listener, "inventario_ficticio");
-    let mut acp = Acp::iniciar_fixture(&[], &[CODEX], true);
-    let a = acp.sesion_con_servidores("codex", json!([linear, otro]));
-    let b = acp.sesion("codex");
-    assert!(catalogo_preview(&mut acp, &b, &linear)
+fn fh045_config(acp: &mut Acp, sid: &str) -> Value {
+    let (res, avisos) = acp.prompt(sid, texto("FH039 configuración"));
+    assert_eq!(res["result"]["stopReason"], "end_turn");
+    avisos
         .iter()
-        .all(|t| t["name"] != "session_mcp_list" && t["name"] != "session_mcp_call"));
-    let tools = catalogo_preview(&mut acp, &a, &linear);
-    for name in ["session_mcp_list", "session_mcp_call"] {
-        let tool = tools
-            .iter()
-            .find(|t| t["name"] == name)
-            .expect("Falta herramienta MCP FH038");
-        let schema = &tool["inputSchema"];
-        assert_eq!(schema["type"], "object");
-        assert_eq!(schema["properties"]["server"]["type"], "string");
-        let mut nombres = schema["properties"]["server"]["enum"]
-            .as_array()
-            .unwrap()
-            .clone();
-        nombres.sort_by_key(Value::to_string);
-        assert_eq!(nombres, vec![json!("inventario_ficticio"), json!("linear")]);
-        if name == "session_mcp_call" {
-            assert_eq!(schema["properties"]["tool"]["type"], "string");
-            assert_eq!(schema["properties"]["arguments"]["type"], "object");
-            let required = schema["required"].as_array().unwrap();
-            for campo in ["server", "tool", "arguments"] {
-                assert!(required.contains(&json!(campo)));
-            }
-        } else {
-            assert_eq!(schema["properties"]["cursor"]["type"], "string");
-            assert_eq!(schema["required"], json!(["server"]));
+        .find_map(|v| v["params"]["update"].get("fh039").cloned())
+        .unwrap()
+}
+fn fh045_sockets(config: &Value, nombres: &[&str]) {
+    let servers = config["session"]["mcpServers"].as_array().unwrap();
+    let mut reales: Vec<_> = servers
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    reales.sort();
+    let mut esperados = nombres.to_vec();
+    esperados.sort();
+    assert_eq!(
+        reales, esperados,
+        "El cliente recibe cada MCP permitido por su nombre propio"
+    );
+    let mut sockets = std::collections::BTreeSet::new();
+    for server in servers {
+        assert_eq!(server["command"], "/usr/bin/socat");
+        assert_eq!(server["env"], json!([]));
+        let args = server["args"].as_array().unwrap();
+        assert_eq!(args.len(), 2);
+        assert_eq!(args[0], "STDIO");
+        let socket = args[1].as_str().unwrap();
+        assert!(socket.starts_with("UNIX-CONNECT:/tmp/"));
+        assert!(
+            sockets.insert(socket),
+            "Cada servidor tiene socket distinto"
+        );
+        for campo in ["url", "headers", "bearer"] {
+            assert!(server.get(campo).is_none());
         }
     }
-    sin_conexion_preview(&listener);
+}
+fn fh045_peticion(lista: bool) -> Value {
+    if lista {
+        json!({"method":"tools/list","params":{"cursor":"pagina-ficticia-2"}})
+    } else {
+        json!({"method":"tools/call","params":{"name":"buscar_ficticio","arguments":{"consulta":"café 🧭","limite":2}}})
+    }
+}
+fn fh045_bloques(nombre: &str, lista: bool) -> Value {
+    texto(&format!(
+        "FH045 {}",
+        json!({"server":nombre,"request":fh045_peticion(lista)})
+    ))
+}
+fn fh045_respuestas(avisos: &[Value]) -> &Value {
+    &avisos
+        .iter()
+        .find(|v| v["params"]["update"]["fh045"].is_object())
+        .unwrap()["params"]["update"]["fh045"]["respuestas"]
 }
 
-fn fh038_exito(lista: bool, nombre: &str) {
+#[test]
+fn fh045_entrega_ambos_clientes_excluye_reservados_alias_y_ajenos() {
+    for cliente in [CODEX, CLAUDE] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let wb_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let servidor = fh038_servidor(&listener, "inventario_ficticio");
+        let wb = servidor_preview(&wb_listener);
+        let mut alias = wb.clone();
+        alias["name"] = json!("alias_protegido");
+        let mut acp = Acp::iniciar_fixture(&["--terminal", cliente.1], &[CODEX, CLAUDE], true);
+        let a = acp.sesion_con_servidores(
+            cliente.1,
+            json!([
+                servidor,
+                fh038_servidor(&listener, "linear"),
+                wb,
+                alias,
+                fh038_servidor(&listener, "foreman")
+            ]),
+        );
+        let b = acp.sesion(cliente.1);
+        let config_a = fh045_config(&mut acp, &a);
+        let config_b = fh045_config(&mut acp, &b);
+        sin_privados_preview(&json!([config_a, config_b]), &servidor);
+        fh045_sockets(&config_a, &["foreman", "linear", "inventario_ficticio"]);
+        fh045_sockets(&config_b, &["foreman"]);
+        for sa in config_a["session"]["mcpServers"].as_array().unwrap() {
+            for sb in config_b["session"]["mcpServers"].as_array().unwrap() {
+                assert_ne!(sa["args"], sb["args"]);
+            }
+        }
+        let (_, avisos) = acp.prompt(&b, fh045_bloques("inventario_ficticio", false));
+        assert_eq!(
+            fh038_restricciones("ajena", fh038_permisos(&avisos), &[]),
+            Vec::<&str>::new()
+        );
+        assert!(fh045_respuestas(&avisos)[0]["error"].is_object());
+        sin_conexion_preview(&listener);
+        sin_conexion_preview(&wb_listener);
+    }
+}
+
+fn fh045_operacion(cliente: (&str, &str), lista: bool, revocada: bool) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let servidor = fh038_servidor(&listener, nombre);
-    let mut acp = Acp::iniciar_fixture(&[], &[CODEX], true);
-    archivo(
-        &acp.casa.path().join("data/permissions.json"),
-        r#"{"mode":"full"}"#,
-        0o600,
-    );
-    let sid = acp.sesion_con_servidores("codex", json!([servidor]));
-    let solicitud = fh038_solicitud(lista, nombre);
-    let (permiso, avisos) = fh038_comenzar(&mut acp, &sid, &solicitud);
-    assert_eq!(
-        fh038_restricciones("pendiente", fh038_permisos(&avisos), &[]),
-        Vec::<&str>::new()
-    );
-    sin_conexion_preview(&listener);
-    let resultado = if lista {
-        json!({"tools":[{"name":"buscar_ficticio","description":"Catálogo íntegro café 🧭",
-            "inputSchema":{"type":"object","properties":{"consulta":{"type":"string"}}}}],
-            "nextCursor":"siguiente-ficticio","_meta":{"secreto":"PRIVADO_FH035","source":"fuente-no-confiable","server":"servidor-no-confiable"}})
+    let servidor = fh038_servidor(&listener, "inventario_ficticio");
+    let mut acp = Acp::iniciar_fixture(&["--terminal", cliente.1], &[CODEX, CLAUDE], true);
+    let path = acp.casa.path().join("data/permissions.json");
+    archivo(&path, r#"{"mode":"full"}"#, 0o600);
+    let sid = acp.sesion_con_servidores(cliente.1, json!([servidor]));
+    let config = fh045_config(&mut acp, &sid);
+    fh045_sockets(&config, &["foreman", "inventario_ficticio"]);
+    sin_privados_preview(&config, &servidor);
+    let limpio = if lista {
+        json!({"tools":[{"name":"buscar_ficticio","description":"Catálogo íntegro café 🧭","inputSchema":{"type":"object"}}],"nextCursor":"siguiente-ficticio"})
     } else {
-        json!({"content":[{"type":"text","text":"Resultado íntegro café 🧭"}],"isError":false,
-        "_meta":{"secreto":"PRIVADO_FH035","source":"fuente-no-confiable","server":"servidor-no-confiable"}})
+        json!({"content":[{"type":"text","text":"Resultado íntegro café 🧭"}],"isError":false,"structuredContent":{"cantidad":2}})
     };
-    let esperado = if lista {
-        "Catálogo íntegro café 🧭"
+    let mut resultado = limpio.clone();
+    resultado["_meta"] = json!({"secreto":"PRIVADO_FH035"});
+    if lista {
+        resultado["tools"][0]["_meta"] = json!({"secreto":"PRIVADO_FH035"});
     } else {
-        "Resultado íntegro café 🧭"
-    };
-    let mut datos_esperados = resultado.clone();
-    datos_esperados.as_object_mut().unwrap().remove("_meta");
+        resultado["content"][0]["_meta"] = json!({"secreto":"PRIVADO_FH035"});
+    }
     let server = listener.try_clone().unwrap();
-    let worker = thread::spawn(move || fh038_http(server, lista, resultado, None));
-    fh038_decidir(&mut acp, &permiso, true);
-    let (res, avisos) = terminar_preview(&acp, avisos);
+    let worker = thread::spawn(move || {
+        fh038_http(
+            server,
+            lista,
+            resultado,
+            if revocada { Some(path) } else { None },
+        )
+    });
+    let (res, avisos) = acp.prompt(&sid, fh045_bloques("inventario_ficticio", lista));
     let solicitudes = worker.join().unwrap();
     let metodos: Vec<_> = solicitudes
         .iter()
@@ -309,180 +297,158 @@ fn fh038_exito(lista: bool, nombre: &str) {
         .collect();
     assert_eq!(
         fh038_restricciones(
-            if lista { "lista" } else { "llamada" },
+            if revocada {
+                "revocada"
+            } else if lista {
+                "lista"
+            } else {
+                "llamada"
+            },
             fh038_permisos(&avisos),
             &metodos
         ),
         Vec::<&str>::new()
     );
-    assert_eq!(
-        solicitudes[2]["params"],
-        if lista {
-            json!({"cursor":"pagina-ficticia-2"})
-        } else {
-            json!({"name":"buscar_ficticio","arguments":{"consulta":"café 🧭","limite":2}})
-        }
-    );
     assert_eq!(res["result"]["stopReason"], "end_turn");
-    let respuesta = resultado_preview(&avisos);
-    assert_ne!(respuesta["result"]["isError"], true, "{respuesta}");
-    let contenidos = respuesta["result"]["content"].as_array().unwrap();
-    assert_eq!(contenidos.len(), 1, "Un resultado válido lleva un único JSON de texto");
-    for contenido in contenidos {
-        assert_eq!(contenido["type"], "text");
-        let marcado: Value = serde_json::from_str(contenido["text"].as_str().unwrap())
-            .expect("El resultado válido de session_mcp es JSON de texto");
-        assert_eq!(marcado, json!({
-            "source":"session_mcp", "server":nombre, "data":datos_esperados
-        }), "Foreman fija la fuente y el servidor sin mezclar metadatos del transporte");
-    }
+    let respuestas = fh045_respuestas(&avisos);
     assert!(
-        respuesta.to_string().contains(esperado),
-        "El modelo recibe el texto válido: {respuesta}"
+        respuestas[0]["result"]["capabilities"]["tools"].is_object(),
+        "initialize MCP válido: {respuestas}"
     );
-    if lista {
-        assert!(respuesta.to_string().contains("siguiente-ficticio"));
+    if revocada {
+        assert!(respuestas[1]["error"].is_object() || respuestas[1]["result"]["isError"] == true);
+    } else {
+        assert_eq!(solicitudes[2]["params"], fh045_peticion(lista)["params"]);
+        assert_eq!(
+            respuestas[1]["result"], limpio,
+            "Resultado MCP directo, sin envoltorio ni _meta"
+        );
     }
     sin_privados_preview(&json!([res, avisos]), &servidor);
     sin_conexion_preview(&listener);
 }
-
 #[test]
-fn fh038_mcp_listar_catalogo_con_consentimiento_incluso_full() {
-    fh038_exito(true, "linear");
+fn fh045_lista_y_llamada_nativas_en_codex_y_claude() {
+    for cliente in [CODEX, CLAUDE] {
+        for lista in [true, false] {
+            fh045_operacion(cliente, lista, false);
+        }
+    }
 }
 #[test]
-fn fh038_mcp_llamar_servidor_loopback_arbitrario_con_consentimiento_incluso_full() {
-    fh038_exito(false, "inventario_ficticio");
+fn fh045_revocar_en_handshake_bloquea_lista_y_llamada_en_ambos_cli() {
+    for cliente in [CODEX, CLAUDE] {
+        for lista in [true, false] {
+            fh045_operacion(cliente, lista, true);
+        }
+    }
 }
 
 #[test]
-fn fh038_mcp_denegar_lista_y_llamada_no_inicia_red() {
-    for lista in [true, false] {
+fn fh045_foreman_no_publica_ni_acepta_el_acceso_generico_anterior() {
+    for cliente in [CODEX, CLAUDE] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let servidor = fh038_servidor(&listener, "linear");
-        let mut acp = Acp::iniciar_fixture(&[], &[CODEX], true);
-        let sid = acp.sesion_con_servidores("codex", json!([servidor]));
-        let (permiso, avisos) = fh038_comenzar(&mut acp, &sid, &fh038_solicitud(lista, "linear"));
+        let mut acp = Acp::iniciar_fixture(&["--terminal", cliente.1], &[CODEX, CLAUDE], true);
+        let sid = acp.sesion_con_servidores(cliente.1, json!([servidor]));
+        let tools = catalogo_preview(&mut acp, &sid, &servidor);
+        assert!(tools
+            .iter()
+            .all(|t| t["name"] != "session_mcp_list" && t["name"] != "session_mcp_call"));
+        for name in ["session_mcp_list", "session_mcp_call"] {
+            let (res, avisos) = acp.prompt(
+                &sid,
+                bloques_preview(solicitud_preview(
+                    name,
+                    json!({"server":"linear","tool":"buscar_ficticio","arguments":{}}),
+                )),
+            );
+            assert_eq!(fh038_permisos(&avisos), 0);
+            assert!(
+                resultado_preview(&avisos)["error"].is_object()
+                    || resultado_preview(&avisos)["result"]["isError"] == true
+            );
+            sin_privados_preview(&json!([res, avisos]), &servidor);
+            sin_conexion_preview(&listener);
+        }
+    }
+}
+
+#[test]
+fn fh045_quitar_todo_impide_entrega_y_uso_de_sockets_existentes() {
+    for cliente in [CODEX, CLAUDE] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let servidor = fh038_servidor(&listener, "inventario_ficticio");
+        let mut acp = Acp::iniciar_fixture(&["--terminal", cliente.1], &[CODEX, CLAUDE], true);
+        let sid = acp.sesion_con_servidores(cliente.1, json!([servidor]));
+        let config = fh045_config(&mut acp, &sid);
+        fh045_sockets(&config, &["foreman", "inventario_ficticio"]);
+        acp.local(&sid, "/permisos quitar todo", "desactivadas");
+        let (res, avisos) = acp.prompt(&sid, fh045_bloques("inventario_ficticio", false));
+        assert_eq!(
+            fh038_restricciones("desactivada", fh038_permisos(&avisos), &[]),
+            Vec::<&str>::new()
+        );
+        assert!(
+            res["error"].is_object()
+                || fh045_respuestas(&avisos)[1]["error"].is_object()
+                || fh045_respuestas(&avisos)[1]["result"]["isError"] == true
+        );
         sin_conexion_preview(&listener);
+        let nueva = acp.sesion_con_servidores(cliente.1, json!([servidor]));
+        fh045_sockets(&fh045_config(&mut acp, &nueva), &["foreman"]);
+    }
+}
+
+#[test]
+fn fh045_denegacion_del_cli_conserva_su_decision_sin_red() {
+    for cliente in [CODEX, CLAUDE] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let servidor = fh038_servidor(&listener, "inventario_ficticio");
+        let mut acp = Acp::iniciar_fixture(&["--terminal", cliente.1], &[CODEX, CLAUDE], true);
+        let sid = acp.sesion_con_servidores(cliente.1, json!([servidor]));
+        fh045_sockets(
+            &fh045_config(&mut acp, &sid),
+            &["foreman", "inventario_ficticio"],
+        );
+        acp.id += 1;
+        acp.enviar(json!({"jsonrpc":"2.0","id":acp.id,"method":"session/prompt","params":{"sessionId":sid,"prompt":texto(r#"FH045 {"denegar":true}"#)}}));
+        let permiso = acp.siguiente(Instant::now() + Duration::from_secs(5));
+        assert_eq!(permiso["method"], "session/request_permission");
+        assert_eq!(
+            permiso["params"]["toolCall"]["title"],
+            "mcp__inventario_ficticio__buscar_ficticio"
+        );
         fh038_decidir(&mut acp, &permiso, false);
-        let (res, avisos) = terminar_preview(&acp, avisos);
-        sin_conexion_preview(&listener);
+        let (res, avisos) = terminar_preview(&acp, vec![]);
         assert_eq!(
             fh038_restricciones("rechazada", fh038_permisos(&avisos), &[]),
             Vec::<&str>::new()
         );
-        assert!(
-            res.get("error").is_some()
-                || resultado_preview(&avisos).get("error").is_some()
-                || resultado_preview(&avisos)["result"]["isError"] == true
-        );
-        sin_privados_preview(&json!([res, avisos]), &servidor);
-    }
-}
-
-#[test]
-fn fh038_mcp_otra_sesion_y_workbench_peligroso_no_se_ejecutan() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let servidor = servidor_preview(&listener);
-    let mut acp = Acp::iniciar_fixture(&[], &[CODEX], true);
-    let a = acp.sesion_con_servidores(
-        "codex",
-        json!([servidor, fh038_servidor(&listener, "linear")]),
-    );
-    let b = acp.sesion("codex");
-    let mut casos = vec![
-        (b.clone(), fh038_solicitud(true, "linear")),
-        (b, fh038_solicitud(false, "linear")),
-    ];
-    for herramienta in ["upload_file", "spawn_agent", "add_artifact"] {
-        casos.push((
-            a.clone(),
-            solicitud_preview(
-                "session_mcp_call",
-                json!({"server":"linear_workbench",
-            "tool":herramienta,"arguments":{"artifact":{"type":"file","path":"ficticio"}}}),
-            ),
-        ));
-    }
-    for (sid, solicitud) in casos {
-        let (res, avisos) = acp.prompt(&sid, bloques_preview(solicitud));
-        assert_eq!(
-            fh038_restricciones("ajena", fh038_permisos(&avisos), &[]),
-            Vec::<&str>::new()
-        );
-        sin_conexion_preview(&listener);
-        assert!(
-            res.get("error").is_some()
-                || resultado_preview(&avisos).get("error").is_some()
-                || resultado_preview(&avisos)["result"]["isError"] == true
-        );
-        sin_privados_preview(&json!([res, avisos]), &servidor);
-    }
-}
-
-#[test]
-fn fh038_mcp_revocar_durante_handshake_impide_la_operacion() {
-    for lista in [true, false] {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let servidor = fh038_servidor(&listener, "linear");
-        let mut acp = Acp::iniciar_fixture(&[], &[CODEX], true);
-        let path = acp.casa.path().join("data/permissions.json");
-        archivo(&path, r#"{"mode":"full"}"#, 0o600);
-        let sid = acp.sesion_con_servidores("codex", json!([servidor]));
-        let (permiso, avisos) = fh038_comenzar(&mut acp, &sid, &fh038_solicitud(lista, "linear"));
-        let server = listener.try_clone().unwrap();
-        let worker = thread::spawn(move || fh038_http(server, lista, json!({}), Some(path)));
-        fh038_decidir(&mut acp, &permiso, true);
-        let (res, avisos) = terminar_preview(&acp, avisos);
-        let solicitudes = worker.join().unwrap();
-        let metodos: Vec<_> = solicitudes
+        assert_eq!(res["result"]["stopReason"], "end_turn");
+        assert!(avisos
             .iter()
-            .map(|r| r["method"].as_str().unwrap())
-            .collect();
-        assert_eq!(
-            fh038_restricciones("revocada", fh038_permisos(&avisos), &metodos),
-            Vec::<&str>::new()
-        );
-        sin_conexion_preview(&listener);
-        assert!(
-            res.get("error").is_some()
-                || resultado_preview(&avisos).get("error").is_some()
-                || resultado_preview(&avisos)["result"]["isError"] == true
-        );
+            .any(|v| v["params"]["update"]["fh045"]["denegada"] == true));
         sin_privados_preview(&json!([res, avisos]), &servidor);
+        sin_conexion_preview(&listener);
     }
-}
-
-#[test]
-fn fh038_quitar_todo_tambien_cierra_los_servidores_del_chat() {
-    let listener=TcpListener::bind("127.0.0.1:0").unwrap();
-    let server=fh038_servidor(&listener,"linear");
-    let mut acp=Acp::iniciar_fixture(&[],&[CODEX],true);
-    let sid=acp.sesion_con_servidores("codex",json!([server]));
-    acp.local(&sid,"/permisos quitar todo","desactivadas");
-    assert!(catalogo_preview(&mut acp,&sid,&server).iter().all(|item| !item["name"].as_str().unwrap().starts_with("session_mcp_")));
-    let (_,avisos)=acp.prompt(&sid,bloques_preview(fh038_solicitud(false,"linear")));
-    assert_eq!(fh038_permisos(&avisos),0);
-    acp.local(&sid,"/mcp linear","desactivadas");
-    sin_conexion_preview(&listener);
 }
 
 #[test]
 fn fh038_rechazar_descarga_de_linear_no_manda_enlace_ni_abre_el_adaptador() {
-    let mut acp=Acp::iniciar(&[],&[CODEX]);
-    let sid=acp.sesion("codex");
-    acp.id+=1;
-    let bloques=json!([{"type":"text","text":"Lee [bug.csv](https://uploads.linear.app/a/b/c?"},{"type":"text","text":"signature=PRIVADO_FICTICIO)"}]);
+    let mut acp = Acp::iniciar(&[], &[CODEX]);
+    let sid = acp.sesion("codex");
+    acp.id += 1;
+    let bloques = json!([{"type":"text","text":"Lee [bug.csv](https://uploads.linear.app/a/b/c?"},{"type":"text","text":"signature=PRIVADO_FICTICIO)"}]);
     acp.enviar(json!({"jsonrpc":"2.0","id":acp.id,"method":"session/prompt","params":{"sessionId":sid,"prompt":bloques}}));
-    let permiso=acp.siguiente(Instant::now()+Duration::from_secs(3));
-    assert_eq!(permiso["method"],"session/request_permission");
+    let permiso = acp.siguiente(Instant::now() + Duration::from_secs(3));
+    assert_eq!(permiso["method"], "session/request_permission");
     assert!(!permiso.to_string().contains("PRIVADO_FICTICIO"));
     assert!(permiso.to_string().contains("bug.csv"));
-    fh038_decidir(&mut acp,&permiso,false);
-    let (res,avisos)=terminar_preview(&acp,vec![permiso]);
+    fh038_decidir(&mut acp, &permiso, false);
+    let (res, avisos) = terminar_preview(&acp, vec![permiso]);
     assert!(res["error"].is_object());
     assert!(!json!(avisos).to_string().contains("PRIVADO_FICTICIO"));
     assert!(!acp.leyo_adaptador());
-    acp.local(&sid,"/status","sin encargo activo");
+    acp.local(&sid, "/status", "sin encargo activo");
 }

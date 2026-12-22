@@ -196,6 +196,45 @@ for linea in sys.stdin:
             aviso(sid, 'usage_update', used=0, size=128, fh039_permiso=res['result']['outcome'])
             enviar(id=req['id'], result=dict(stopReason='end_turn'))
             continue
+        # FH045: el CLI ficticio usa el MCP nativo, sin pasar por herramientas de Foreman.
+        if p['prompt'][0].get('text', '').startswith('FH045 '):
+            import socket
+            accion = json.loads(p['prompt'][0]['text'][6:])
+            if accion.get('denegar'):
+                enviar(id='cli-fh045', method='session/request_permission', params=dict(sessionId=sid,
+                    toolCall=dict(title='mcp__inventario_ficticio__buscar_ficticio', toolCallId='cli-fh045'),
+                    options=[dict(kind='allow_once', optionId='si'), dict(kind='reject_once', optionId='no')]))
+                decision = json.loads(sys.stdin.readline())
+                assert decision['result']['outcome'] == dict(outcome='selected', optionId='no')
+                aviso(sid, 'usage_update', used=0, size=128, fh045=dict(denegada=True))
+                enviar(id=req['id'], result=dict(stopReason='end_turn'))
+                continue
+            servidores = configuraciones_fh035[sid]['session']['mcpServers']
+            servidor = next((s for s in servidores if s['name'] == accion['server']), None)
+            respuestas = []
+            if servidor is None:
+                respuestas = [dict(error=dict(message='Servidor no entregado al CLI'))]
+            else:
+                assert servidor['command'] == '/usr/bin/socat'
+                assert servidor['args'][0] == 'STDIO' and len(servidor['args']) == 2
+                peer = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                peer.settimeout(6)
+                peer.connect(servidor['args'][1].removeprefix('UNIX-CONNECT:'))
+                lector = peer.makefile('r')
+                for i, operacion in enumerate([
+                    dict(method='initialize', params=dict(protocolVersion='2025-03-26', capabilities={}, clientInfo=dict(name='fixture-fh045',version='1'))),
+                    dict(method='notifications/initialized', params={}), accion['request']]):
+                    frame = dict(jsonrpc='2.0', **operacion)
+                    if i != 1:
+                        frame['id'] = i + 1
+                    peer.sendall((json.dumps(frame) + '\n').encode())
+                    if i != 1:
+                        respuestas.append(json.loads(lector.readline()))
+                lector.close()
+                peer.close()
+            aviso(sid, 'usage_update', used=0, size=128, fh045=dict(respuestas=respuestas))
+            enviar(id=req['id'], result=dict(stopReason='end_turn'))
+            continue
         if p['prompt'][0].get('text', '').startswith('FH-035 '):
             import socket
             peer = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -1768,20 +1807,12 @@ fn fh035_workbench_invalido_o_ausente_no_ofrece_preview_ni_acepta_una_llamada_di
         json!([stdio]),
         json!([servidor, servidor]),
     ] {
-        let linear = servers[0]["name"] == "linear";
         let sid = acp.sesion_con_servidores("codex", servers);
         let catalog = catalogo_preview(&mut acp, &sid, &servidor);
-        if linear {
-            assert_eq!(
-                catalog
-                    .iter()
-                    .map(|t| t["name"].as_str().unwrap())
-                    .collect::<Vec<_>>(),
-                ["session_mcp_list", "session_mcp_call"]
-            );
-        } else {
-            assert!(catalog.is_empty());
-        }
+        assert!(
+            catalog.is_empty(),
+            "El catálogo no publica acceso MCP genérico"
+        );
         let (res, avisos) = acp.prompt(
             &sid,
             bloques_preview(solicitud_preview(
@@ -2337,3 +2368,5 @@ fn fh039_un_cierre_abrupto_no_deja_auxiliares_del_adaptador() {
 include!("cases/folders_fh041.rs");
 
 include!("cases/effort_fh043.rs");
+
+include!("cases/commands_fh045.rs");
