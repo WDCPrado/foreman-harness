@@ -116,6 +116,22 @@ fn una_pieza_nueva_queda_pendiente_hasta_estar_en_ambos() {
 }
 
 #[test]
+fn agregar_el_mcp_que_el_otro_cli_ya_tenia_no_queda_pendiente() {
+    let casa = Casa::nueva();
+    casa.escribir(
+        ".claude.json",
+        r#"{"mcpServers":{"mapa":{"url":"https://a.test"}}}"#,
+    );
+    casa.fh(&["--init"]);
+    let config =
+        "sandbox_mode = \"workspace-write\"\n[mcp_servers.mapa]\nurl = \"https://a.test\"\n";
+    casa.escribir(".codex/config.toml", config);
+    assert!(casa.pendientes().is_empty());
+    casa.escribir(".codex/config.toml", &config.replace("a.test", "b.test"));
+    assert_eq!(casa.pendientes(), ["changed codex:mcp:mapa"]);
+}
+
+#[test]
 fn agentes_equivalentes_se_resuelven_al_editar_los_dos() {
     let casa = Casa::nueva();
     casa.escribir(".claude/agents/revisor.md", "v1");

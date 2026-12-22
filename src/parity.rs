@@ -128,11 +128,12 @@ fn pending(base: &Items, now: &Items, clients: &[&str]) -> BTreeSet<(String, Str
             clients.iter().filter(|c| **c != key.0).any(|client| {
                 let other = ((*client).to_owned(), key.1.clone());
                 let (mine, theirs) = (now.get(*key), now.get(&other));
-                // El formato de estas piezas difiere: basta con haber cambiado las dos.
+                // El formato de estas piezas difiere: basta con haber cambiado las dos
+                // o con agregar la que faltaba en este CLI.
                 let both = ["agent", "mcp", "hook"].contains(&kind)
                     && mine.is_some()
                     && theirs.is_some()
-                    && changed(&other);
+                    && (changed(&other) || !base.contains_key(*key));
                 // Lo que ya era propio de un CLI puede cambiar sin otra revisión.
                 let own = base.contains_key(*key) && theirs.is_none() && !base.contains_key(&other);
                 mine != theirs && !both && !own
