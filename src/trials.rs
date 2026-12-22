@@ -4,7 +4,13 @@ use crate::{domains, inference, model_route, safe, skills, specialties};
 use anyhow::{ensure, Context, Result};
 pub(crate) use registry::{activate_skill, advised, allows_tool, instructions, report, trial};
 use serde_json::{json, Value};
-use std::{collections::BTreeSet, path::Path};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeSet, HashMap},
+    path::Path,
+    sync::Mutex,
+    time::Instant,
+};
 
 type Target = (String, String);
 type Generate<'a> = dyn FnMut(&str, &str, &str) -> Result<String> + 'a;
@@ -23,8 +29,12 @@ fn targets(
     domain: Option<&str>,
 ) -> Result<Vec<Target>> {
     let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
     for client in profile["clients"].as_array().context("Faltan clientes")? {
         let client = client.as_str().context("Cliente inválido")?;
+        if !seen.insert(client) {
+            continue;
+        }
         let options = model_route::choices(client);
         let domains: Vec<_> = domain.into_iter().collect();
         let assigned = model_route::assignments(home, client, &json!(domains))?;
@@ -69,35 +79,26 @@ fn valid_cases(cases: &[Value]) -> bool {
         })
 }
 
-fn compare(
-    targets: &[Target],
-    cases: &[Value],
-    addition: &str,
-    generate: &mut Generate<'_>,
-) -> Value {
-    if !valid_cases(cases)
-        || targets.is_empty()
-        || targets.iter().any(|(c, m)| c.is_empty() || m.is_empty())
-    {
-        return json!({"decision":"observe","active":[],"results":[]});
-    }
-    // El tratamiento añade solo los resultados de la herramienta. El grupo
-    // de control necesita los mismos argumentos para poder resolver los casos.
-    let questions = cases
-        .iter()
-        .map(|c| match c.get("input") {
-            Some(input) => json!({"prompt":c["prompt"],"input":input}),
-            None => c["prompt"].clone(),
-        })
-        .collect::<Vec<_>>();
-    let base=format!("Resuelve cada caso de forma independiente usando solo los datos de este mensaje. No uses herramientas ni busques archivos. Devuelve exclusivamente un array JSON válido de {} elementos en el orden indicado. Un valor por caso, sin Markdown, sin explicaciones. Incluso cuando coincidan dos respuestas, incluye ambas. Las cadenas se escriben entre comillas dobles. Si desconoces una respuesta, escribe null en su posición.\n{}", cases.len(),json!(questions));
-    let assisted = format!("Ayuda disponible para estos casos:\n{addition}\n\n{base}");
-    let mut results = Vec::new();
-    let mut active = Vec::new();
-    let mut complete = true;
-    let mut correct = true;
-    let mut independent = true;
-    for (client, model) in targets {
+// Una comparación semanal puede repetir los mismos controles para candidatos
+// distintos. Guardar solo recuento y duración, nunca el texto ni un fallo.
+// Se crea de nuevo en cada invocación, incluso para dos semanas consecutivas.
+#[derive(Default)]
+struct Controls(Mutex<HashMap<[u8; 32], (usize, i64)>>);
+
+struct Questions<'a> {
+    cases: &'a [Value],
+    base: String,
+    assisted: String,
+}
+impl Questions<'_> {
+    fn pair(
+        &self,
+        target: &Target,
+        generate: &mut Generate<'_>,
+        controls: Option<&Controls>,
+    ) -> Value {
+        let (client, model) = target;
+        let cases = self.cases;
         let mut score = |prompt: &str| -> Result<usize, &'static str> {
             let text = generate(client, model, prompt).map_err(|e| {
                 if e.downcast_ref::<std::io::Error>()
@@ -119,18 +120,122 @@ fn compare(
                 .filter(|(v, c)| **v == c["expect"])
                 .count())
         };
+
         let mut row = json!({"client":client,"model":model});
         let mut measure = |field: &str, prompt: &str| {
-            let result = score(prompt);
+            let key = controls.filter(|_| field == "without").map(|cache| {
+                let digest: [u8; 32] =
+                    Sha256::digest(json!([client, model, cases, prompt]).to_string()).into();
+                (cache, digest)
+            });
+            let previous = key.and_then(|(cache, key)| cache.0.lock().unwrap().get(&key).copied());
+            let (result, ms) = if let Some((score, ms)) = previous {
+                row["reusedControl"] = json!(true);
+                (Ok(score), ms)
+            } else {
+                let start = Instant::now();
+                let result = score(prompt);
+                let ms = start.elapsed().as_millis() as i64;
+                if let (Ok(n), Some((cache, key))) = (result, key) {
+                    cache.0.lock().unwrap().insert(key, (n, ms));
+                }
+                (result, ms)
+            };
             if let Err(error) = result {
                 row[format!("{field}Error")] = json!(error);
             }
             row[field] = json!(result.ok());
-            result.ok()
+            if controls.is_some() {
+                row[format!("{field}Ms")] = json!(ms);
+            }
+            (result.ok(), ms)
         };
-        let without = measure("without", &base);
-        let with = measure("with", &assisted);
-        results.push(row);
+        let (without, baseline) = measure("without", &self.base);
+        let (with, assisted) = measure("with", &self.assisted);
+        if controls.is_some() {
+            let delta = with.zip(without).map(|_| assisted - baseline);
+            row["deltaMs"] = json!(delta);
+            row["timingAdvice"] = json!(if delta.is_some_and(|ms| ms > 0) && with <= without {
+                "review_overhead"
+            } else {
+                "observe"
+            });
+        }
+        row
+    }
+}
+
+// Cada CLI conserva el orden de sus llamadas y como máximo una en vuelo.
+// Ambos trabajan en paralelo. El informe sigue el orden del perfil.
+fn by_client(targets: &[Target], run: impl Fn(&Target) -> Value + Sync) -> Vec<Value> {
+    let split = targets
+        .iter()
+        .position(|t| t.0 != targets[0].0)
+        .unwrap_or(targets.len());
+    let (first, second) = targets.split_at(split);
+    if second.is_empty() {
+        return first.iter().map(run).collect();
+    }
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| second.iter().map(&run).collect::<Vec<_>>());
+        let mut rows: Vec<_> = first.iter().map(&run).collect();
+        rows.extend(worker.join().unwrap());
+        rows
+    })
+}
+
+#[cfg(test)]
+fn compare(
+    targets: &[Target],
+    cases: &[Value],
+    addition: &str,
+    generate: &mut Generate<'_>,
+) -> Value {
+    assess(targets, cases, addition, |q| {
+        targets
+            .iter()
+            .map(|target| q.pair(target, generate, None))
+            .collect()
+    })
+}
+
+fn assess(
+    targets: &[Target],
+    cases: &[Value],
+    addition: &str,
+    measure: impl FnOnce(&Questions<'_>) -> Vec<Value>,
+) -> Value {
+    if !valid_cases(cases)
+        || targets.is_empty()
+        || targets.iter().any(|(c, m)| c.is_empty() || m.is_empty())
+    {
+        return json!({"decision":"observe","active":[],"results":[]});
+    }
+    // El tratamiento añade solo los resultados de la herramienta. El grupo
+    // de control necesita los mismos argumentos para poder resolver los casos.
+    let questions = cases
+        .iter()
+        .map(|c| match c.get("input") {
+            Some(input) => json!({"prompt":c["prompt"],"input":input}),
+            None => c["prompt"].clone(),
+        })
+        .collect::<Vec<_>>();
+    let base=format!("Resuelve cada caso de forma independiente usando solo los datos de este mensaje. No uses herramientas ni busques archivos. Devuelve exclusivamente un array JSON válido de {} elementos en el orden indicado. Un valor por caso, sin Markdown, sin explicaciones. Incluso cuando coincidan dos respuestas, incluye ambas. Las cadenas se escriben entre comillas dobles. Si desconoces una respuesta, escribe null en su posición.\n{}", cases.len(),json!(questions));
+    let assisted = format!("Ayuda disponible para estos casos:\n{addition}\n\n{base}");
+
+    let results = measure(&Questions {
+        cases,
+        base,
+        assisted,
+    });
+    let mut active = Vec::new();
+    let mut complete = results.len() == targets.len();
+    let mut correct = true;
+    let mut independent = true;
+    for row in &results {
+        let client = row["client"].clone();
+        let with = row["with"].as_u64().map(|n| n as usize);
+        let without = row["without"].as_u64().map(|n| n as usize);
         complete &= with.is_some() && without.is_some();
         correct &= with == Some(cases.len());
         independent &= without == Some(cases.len());

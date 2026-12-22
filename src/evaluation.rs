@@ -77,10 +77,46 @@ fn rate(successes: usize, total: usize) -> Option<f64> {
     (total > 0).then(|| successes as f64 / total as f64)
 }
 
+// Dominios como conjunto: un evento multidominio aporta tiempo una sola vez.
+type TimingKey = (String, String, String, Vec<String>);
+#[derive(Default)]
+struct Timing {
+    samples: u64,
+    total: u64,
+    max: u64,
+    repetitions: u64,
+    repeated: u64,
+}
+
+type FirstTiming = (DateTime<Utc>, bool, Option<String>, u64);
+#[derive(Default)]
+struct Timings {
+    // Cada fila pública agrupa también los identificadores desconocidos,
+    // pero las repeticiones se calculan con los identificadores originales.
+    rows: BTreeMap<TimingKey, Timing>,
+    first: BTreeMap<(String, TimingKey), FirstTiming>,
+}
+impl Timings {
+    fn rows(self) -> Vec<Value> {
+        let mut rows: Vec<_> = self.rows.into_iter().collect();
+        rows.sort_by_key(|(_, row)| std::cmp::Reverse(row.total));
+        rows.into_iter()
+            .map(|(key, row)| {
+                json!({
+                    "client":key.0,"action":key.1,"step":key.2,"domains":key.3,
+                    "samples":row.samples,"totalMs":row.total,"maxMs":row.max,
+                    "repetitions":row.repetitions,"repeatedMs":row.repeated
+                })
+            })
+            .collect()
+    }
+}
+
 fn groups(
     events: &[Value],
     start: DateTime<Utc>,
     end: DateTime<Utc>,
+    mut timings: Option<&mut Timings>,
 ) -> (BTreeMap<Key, Group>, usize) {
     let mut result: BTreeMap<Key, Group> = BTreeMap::new();
     let mut ignored = 0;
@@ -153,6 +189,51 @@ fn groups(
                     .to_owned(),
             )
         };
+        let client = match event["client"].as_str() {
+            Some("codex") => "codex",
+            Some("claude") => "claude",
+            Some("foreman") => "foreman",
+            _ => "other",
+        };
+        if let (Some(timing), Some(ms)) = (timings.as_deref_mut(), event["durationMs"].as_u64()) {
+            let raw = (
+                event["client"].as_str().unwrap_or_default().to_owned(),
+                event["action"].as_str().unwrap_or_default().to_owned(),
+                step.to_owned(),
+                domains.iter().map(|d| (*d).to_owned()).collect(),
+            );
+            let public = |id: &str| {
+                if id == work {
+                    "unknown".to_owned()
+                } else {
+                    id.to_owned()
+                }
+            };
+            let key = (
+                client.to_owned(),
+                action.to_owned(),
+                public(step),
+                domains.iter().map(|d| public(d)).collect(),
+            );
+            let row = timing.rows.entry(key).or_default();
+            row.samples += 1;
+            row.total = row.total.saturating_add(ms);
+            row.max = row.max.max(ms);
+            // Mismo desempate que en calidad. Si llega antes el segundo
+            // intento, sumar su duración solo cuando se conoce el primero.
+            let mut current = (date, ok, advice.clone(), ms);
+            timing
+                .first
+                .entry((work.to_owned(), raw))
+                .and_modify(|first| {
+                    if current < *first {
+                        std::mem::swap(first, &mut current);
+                    }
+                    row.repetitions += 1;
+                    row.repeated = row.repeated.saturating_add(current.3);
+                })
+                .or_insert(current);
+        }
         for domain in domains {
             result
                 .entry((domain.to_owned(), action.to_owned(), step.to_owned()))
@@ -320,8 +401,9 @@ pub fn report(home: &Path, events: &[Value], tools: &[Value]) -> Result<Value> {
 fn report_at(home: &Path, events: &[Value], tools: &[Value], end: DateTime<Utc>) -> Result<Value> {
     let start = end - Duration::days(7);
     let previous_start = start - Duration::days(7);
-    let (current, ignored) = groups(events, start, end);
-    let (previous, _) = groups(events, previous_start, start);
+    let mut timing = Timings::default();
+    let (current, ignored) = groups(events, start, end, Some(&mut timing));
+    let (previous, _) = groups(events, previous_start, start, None);
     let workflows: Vec<_> = current.iter().map(|(key, group)| group.row(key)).collect();
     let previous_rows: Vec<_> = previous.iter().map(|(key, group)| group.row(key)).collect();
     let keys: BTreeSet<_> = current.keys().chain(previous.keys()).collect();
@@ -385,7 +467,7 @@ fn report_at(home: &Path, events: &[Value], tools: &[Value], end: DateTime<Utc>)
         });
     Ok(
         json!({"period":{"start":start.to_rfc3339(),"end":end.to_rfc3339()},
-        "workflows":workflows,"tools":tool_rows,"skills":skills,"proposals":proposals,
+        "timing":timing.rows(),"workflows":workflows,"tools":tool_rows,"skills":skills,"proposals":proposals,
         "previous":{"period":{"start":previous_start.to_rfc3339(),"end":start.to_rfc3339()},"workflows":previous_rows},
         "comparison":comparison,
         "diagnostics":{"ignoredEvents":ignored,"invalidTools":invalid_tools,"skillsIncomplete":incomplete},
@@ -673,5 +755,137 @@ mod tests {
             events.rotate_left(works);
             assert_eq!(report, evaluate(&events));
         }
+    }
+    // Modelo: muestras válidas conservadas, suma saturada, máximo y repeticiones
+    // posteriores al primer evento por cliente/encargo/acción/paso. Sin objetivo.
+    fn restricciones_timing(rows: &Value, samples: u64, total: u64) -> Vec<&'static str> {
+        let Some(rows) = rows.as_array() else {
+            return vec!["Faltan tiempos"];
+        };
+        let mut errors = vec![];
+        if rows
+            .iter()
+            .map(|r| r["samples"].as_u64().unwrap())
+            .sum::<u64>()
+            != samples
+        {
+            errors.push("Cada muestra cuenta una vez");
+        }
+        if rows.iter().fold(0u64, |s, r| {
+            s.saturating_add(r["totalMs"].as_u64().unwrap())
+        }) != total
+        {
+            errors.push("Se conserva el tiempo total");
+        }
+        if rows
+            .windows(2)
+            .any(|r| r[0]["totalMs"].as_u64() < r[1]["totalMs"].as_u64())
+        {
+            errors.push("Los cuellos se ordenan por tiempo");
+        }
+        errors
+    }
+
+    #[test]
+    fn modelo_timing_conserva_muestras_y_tiempo() {
+        let manual = json!([{"samples":2,"totalMs":17},{"samples":1,"totalMs":3}]);
+        if restricciones_timing(&manual, 3, 20) != Vec::<&str>::new() {
+            panic!("Modelo inválido: rechaza suma manual");
+        }
+        if restricciones_timing(&manual, 4, 20) != vec!["Cada muestra cuenta una vez"] {
+            panic!("Modelo inválido: acepta muestra duplicada");
+        }
+    }
+
+    #[test]
+    fn timing_semanal_separa_cli_y_no_duplica_multidominio() {
+        let mut events = vec![];
+        for (client, days, ms) in [("codex", 3, 7), ("codex", 1, 11), ("claude", 2, 5)] {
+            let mut e = event("PRIVATE-WORK", "ok", days);
+            e["client"] = json!(client);
+            e["durationMs"] = json!(ms);
+            e["domains"] = json!(["software", "operations", "software"]);
+            events.push(e);
+        }
+        let result = evaluate(&events);
+        let rows = &result["timing"];
+        assert_eq!(restricciones_timing(rows, 3, 23), Vec::<&str>::new());
+        assert_eq!(rows[0]["client"], "codex");
+        assert_eq!(rows[0]["maxMs"], 11);
+        assert_eq!(rows[0]["repetitions"], 1);
+        assert_eq!(rows[0]["repeatedMs"], 11);
+        assert_eq!(rows[1]["repetitions"], 0);
+        assert!(!rows.to_string().contains("PRIVATE"));
+        events.reverse();
+        assert_eq!(rows, &evaluate(&events)["timing"]);
+    }
+
+    #[test]
+    fn timing_solo_repite_el_mismo_flujo_medido_y_desempata_como_calidad() {
+        let mut first = event("A", "failed", 2);
+        first["durationMs"] = json!(900);
+        let mut last = event("A", "ok", 2);
+        last["durationMs"] = json!(100);
+        let mut other = last.clone();
+        other["domain"] = json!("finance");
+        let rows = evaluate(&[last, first, other, event("A", "ok", 3)])["timing"].clone();
+        assert_eq!(rows[0]["repeatedMs"], 100);
+        assert_eq!(rows[1]["repeatedMs"], 0);
+    }
+
+    #[test]
+    fn timing_anonimiza_sin_mezclar_acciones_clientes_ni_divulgar_el_encargo() {
+        let mut events = vec![];
+        for (client, action) in [
+            ("privado-uno", "externo-uno"),
+            ("privado-dos", "externo-uno"),
+            ("privado-dos", "externo-dos"),
+        ] {
+            let mut e = event("PRIVATE-WORK-99", "ok", 1);
+            e["client"] = json!(client);
+            e["action"] = json!(action);
+            e["step"] = e["work"].clone();
+            e["domains"] = json!(["PRIVATE-WORK-99"]);
+            e["durationMs"] = json!(10);
+            events.push(e);
+        }
+        let rows = evaluate(&events)["timing"].clone();
+        assert_eq!(rows[0]["repeatedMs"], 0);
+        assert_eq!(rows[0]["totalMs"], 30);
+        for private in ["PRIVATE", "privado", "externo"] {
+            assert!(!rows.to_string().contains(private));
+        }
+    }
+
+    #[test]
+    fn timing_filtra_periodo_datos_invalidos_y_satura_sin_fugas() {
+        let mut events = vec![];
+        for (days, duration) in [
+            (7, json!(u64::MAX)),
+            (1, json!(1)),
+            (0, json!(999)),
+            (8, json!(999)),
+            (2, Value::Null),
+            (2, json!(-1)),
+            (2, json!(1.5)),
+            (2, json!("secret")),
+        ] {
+            let mut e = event("PRIVATE-ID", "ok", days);
+            e["client"] = json!("PRIVATE-CLIENT");
+            e["durationMs"] = duration;
+            events.push(e);
+        }
+        let mut invalid = event("PRIVATE-ID", "ok", 1);
+        invalid["durationMs"] = json!(999);
+        invalid["action"] = json!("/secret/path");
+        events.push(invalid);
+        let rows = evaluate(&events)["timing"].clone();
+        assert_eq!(restricciones_timing(&rows, 2, u64::MAX), Vec::<&str>::new());
+        assert_eq!(rows[0]["client"], "other");
+        assert_eq!(rows[0]["maxMs"], u64::MAX);
+        assert_eq!(rows[0]["repetitions"], 1);
+        assert_eq!(rows[0]["repeatedMs"], 1);
+        assert!(!rows.to_string().contains("PRIVATE"));
+        assert_eq!(evaluate(&[event("A", "ok", 1)])["timing"], json!([]));
     }
 }

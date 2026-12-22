@@ -24,6 +24,17 @@ Usa de 2 a 32 casos distintos. Incluye al menos uno habitual y uno excepcional c
 
 Cada modelo recibe dos consultas aisladas, una sin la ayuda y otra con ella. Cada consulta agrupa todos los ejemplos. Se usa la CLI correspondiente con herramientas y hooks externos desactivados. Se evalúa el contenido aportado y la respuesta final. La instalación de adaptadores, los permisos y la ejecución de hooks se comprueban por separado. La prueba no mide si el agente decidiría invocar una herramienta por sí mismo.
 
+## Encontrar demoras
+
+`fh eval` y el informe semanal muestran en `timing` los grupos que acumulan más tiempo durante los últimos siete días. Cada fila identifica el cliente, la acción, el paso y el conjunto de dominios. Solo se incluyen eventos con una duración válida. Un evento con varios dominios cuenta una vez.
+
+- `samples`, `totalMs` y `maxMs` indican cuántas mediciones hubo, la suma y el máximo.
+- `repetitions` y `repeatedMs` cuentan las ejecuciones posteriores a la primera medida del mismo grupo y encargo. Una conversación de varios turnos puede repetir una acción legítimamente. Revisa el flujo antes de eliminar un paso. Algunas acciones incluyen otras y sus tiempos se solapan.
+
+Tanto `--trial` como `--weekly` miden cada candidato. `durationMs` es el tiempo transcurrido en la comparación. Cada modelo informa `withoutMs`, `withMs` y `deltaMs` (con ayuda menos sin ayuda). Si falla una variante, queda la duración del intento y el diferencial queda en `null`. Si la ayuda tarda más sin aumentar los aciertos, `timingAdvice` indica `review_overhead`. La calidad sigue decidiendo la activación y la retirada.
+
+Claude y Codex pueden trabajar en paralelo. Cada cliente ejecuta sus consultas en orden. Durante una misma evaluación semanal, dos candidatos con idénticos cliente, modelo, casos y consulta de control pueden compartir el puntaje y el tiempo de ese control. `reusedControl: true` lo señala. Se vuelven a medir las consultas con ayuda, los controles fallidos y todas las variantes de una nueva ejecución.
+
 ## Qué se activa
 
 - **Instrucción**. `kind: hook` añade el texto de `instruction` al contexto de los clientes seleccionados. Con `domain` se acota a esa guía. Los hooks ejecutables de cada cliente siguen bajo su configuración nativa.

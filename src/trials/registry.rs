@@ -105,15 +105,21 @@ pub(super) fn apply(
     targets: &[Target],
     generate: &mut Generate<'_>,
 ) -> Result<Value> {
-    evaluate(home, plan, targets, generate, prepare(home, plan)?)
+    let controls = Controls::default();
+    evaluate(home, plan, targets, prepare(home, plan)?, |q| {
+        targets
+            .iter()
+            .map(|t| q.pair(t, generate, Some(&controls)))
+            .collect()
+    })
 }
 
 fn evaluate(
     home: &Path,
     plan: &Value,
     targets: &[Target],
-    generate: &mut Generate<'_>,
     text: String,
+    measure: impl FnOnce(&Questions<'_>) -> Vec<Value>,
 ) -> Result<Value> {
     let path = path_for(home, plan)?;
     let mut state = if safe::file_exists(&path)? {
@@ -129,7 +135,9 @@ fn evaluate(
             "Conserva los casos aprobados al actualizar una prueba"
         );
     }
-    let mut result = compare(targets, cases, &text, generate);
+    let started = Instant::now();
+    let mut result = assess(targets, cases, &text, measure);
+    result["durationMs"] = json!(started.elapsed().as_millis());
     let name = plan["name"].as_str().unwrap();
     let kind = &plan["kind"];
     result["kind"] = kind.clone();
@@ -176,7 +184,25 @@ pub(crate) fn trial(home: &Path, profile: &Value, events: &[Value], plan: &Value
         vec![]
     };
     let selected = targets(home, profile, events, &prior, plan["domain"].as_str())?;
-    evaluate(home, plan, &selected, &mut generate, prepare(home, plan)?)
+    benchmark(
+        home,
+        plan,
+        &selected,
+        prepare(home, plan)?,
+        &Controls::default(),
+    )
+}
+
+fn benchmark(
+    home: &Path,
+    plan: &Value,
+    selected: &[Target],
+    text: String,
+    controls: &Controls,
+) -> Result<Value> {
+    evaluate(home, plan, selected, text, |q| {
+        by_client(selected, |t| q.pair(t, &mut generate, Some(controls)))
+    })
 }
 
 fn refresh(
@@ -185,6 +211,7 @@ fn refresh(
     events: &[Value],
     path: &Path,
     weekly: bool,
+    controls: &Controls,
 ) -> Result<Value> {
     let state = read(path)?;
     let plan = &state.plan;
@@ -206,7 +233,7 @@ fn refresh(
         .filter(|text| fingerprint(plan, text) == state.fingerprint);
     let current = content.is_some();
     if let (true, Some(text)) = (weekly, content) {
-        return evaluate(home, plan, &selected, &mut generate, text);
+        return benchmark(home, plan, &selected, text, controls);
     }
     if !current || selected != state.targets {
         return Ok(
@@ -226,11 +253,12 @@ pub(crate) fn report(
 ) -> Result<Vec<Value>> {
     let _guard = weekly.then(|| lock(home)).transpose()?;
     let mut results = Vec::new();
+    let controls = Controls::default();
     let domains = domains::installed(home)?;
     for domain in std::iter::once(None).chain(domains.iter().map(|s| Some(s.as_str()))) {
         for path in files(home, domain, "")? {
             results.push(
-                refresh(home, profile, events, &path, weekly).unwrap_or_else(|_| {
+                refresh(home, profile, events, &path, weekly, &controls).unwrap_or_else(|_| {
                     json!({
                 "domain":domain,"decision":"observe","reason":"invalid_trial","active":[]})
                 }),
