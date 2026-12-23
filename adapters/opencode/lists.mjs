@@ -1,8 +1,8 @@
 // Las listas de OpenCode muestran lo que usa cada CLI, no la configuración de OpenCode.
 import { execFile, spawn } from 'node:child_process';
-import { readdirSync, readFileSync } from 'node:fs';
+import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 import { createInterface } from 'node:readline';
 
 const FRESH = 60_000;
@@ -112,7 +112,15 @@ export function skills(directory, active, home = homedir(), env = process.env) {
         if (id.startsWith('.') || seen.has(id)) continue;
         const path = join(root, id, 'SKILL.md');
         let raw;
-        try { raw = readFileSync(path, 'utf8'); } catch { continue; }
+        try {
+          // Las skills personales suelen ser enlaces. Las de un repositorio no
+          // pueden apuntar a archivos de fuera.
+          if (root.startsWith(directory + sep) && directory !== home
+            && !realpathSync(path).startsWith(realpathSync(directory) + sep)) continue;
+          const info = statSync(path);
+          if (!info.isFile() || info.size > 1 << 20) continue;
+          raw = readFileSync(path, 'utf8');
+        } catch { continue; }
         seen.add(id);
         // Una skill igual en ambos es una sola fila. Si difiere, cada CLI conserva la suya.
         const same = found.get(id);

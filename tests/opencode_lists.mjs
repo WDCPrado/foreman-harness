@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { test } from 'node:test';
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, symlinkSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { keepChats } from '../adapters/opencode/chats.mjs';
@@ -93,6 +93,14 @@ test('une las skills iguales y conserva la versión de cada CLI si difieren', t 
     ['comun', 'Claude y Codex · comun', 'Dos líneas', 'Cuerpo'],
     ['otra-codex', 'Codex · otra-codex', 'B', 'de Codex'],
   ].sort((a, b) => a[1].localeCompare(b[1])));
+  // Una skill personal puede ser un enlace. La de un repositorio no sale de él.
+  symlinkSync(join(home, '.claude/skills/otra'), join(home, '.claude/skills/enlace'));
+  const repo = carpeta(t);
+  mkdirSync(join(repo, '.claude/skills/robo'), {recursive: true});
+  mkdirSync(join(repo, '.claude/skills/propia'));
+  writeFileSync(join(repo, '.claude/skills/propia/SKILL.md'), 'ok');
+  symlinkSync(join(home, '.claude/skills/otra/SKILL.md'), join(repo, '.claude/skills/robo/SKILL.md'));
+  assert.deepEqual(skills(repo, ['claude'], home, {}).map(f => f.id), ['comun', 'enlace', 'otra', 'propia']);
   assert.deepEqual(skills('/no-existe', ['codex'], home, {}).map(f => f.name), ['Codex · comun', 'Codex · otra']);
 });
 
