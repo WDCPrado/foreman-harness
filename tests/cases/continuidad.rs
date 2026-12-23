@@ -111,6 +111,28 @@ fn linear_retoma_el_chat_y_su_historial_despues_de_reiniciar_el_proceso() {
 }
 
 #[test]
+fn la_terminal_retoma_el_chat_con_su_modelo_y_no_con_el_inicial() {
+    let mut acp = Acp::iniciar(&["--terminal", "codex", "--models-only"], &[CODEX, CLAUDE]);
+    guardar_conversaciones(&acp);
+    let cwd = acp.casa.path().join("repo");
+    let (res, _) = acp.pedir("session/new", json!({"cwd":cwd,"mcpServers":[]}));
+    let sid = res["result"]["sessionId"].as_str().unwrap().to_owned();
+    acp.pedir(
+        "session/set_config_option",
+        json!({"sessionId":sid,"configId":"model","value":"claude:opus"}),
+    );
+    acp.prompt(&sid, texto("Primero"));
+    acp.reiniciar();
+    let res = retomar(&mut acp, &sid);
+    assert_eq!(modelo_actual(&res["result"]), id_actual("claude"), "{res}");
+    let (turno, aviso) = mensaje(&mut acp, &sid, "Segundo");
+    assert_eq!(
+        restricciones_regreso(true, 1, turno, aviso),
+        Vec::<&str>::new()
+    );
+}
+
+#[test]
 fn si_el_cli_se_cierra_a_mitad_del_turno_el_siguiente_mensaje_continua() {
     let mut acp = Acp::iniciar(&[], &[CODEX]);
     guardar_conversaciones(&acp);

@@ -58,6 +58,7 @@ pub(crate) fn command(
         "OPENCODE_SERVER_USERNAME",
         "CLAUDECODE",
         "CODEX_THREAD_ID",
+        "FH_ACP_CLIENT",
     ] {
         cmd.env_remove(key);
     }

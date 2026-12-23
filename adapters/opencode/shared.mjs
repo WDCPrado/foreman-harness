@@ -67,6 +67,7 @@ async function serve() {
   process.env.OPENCODE_ACP_CLIENT_TRACE = '0';
   const device = openDevice(state);
   const { projectMessage } = await import('./node_modules/opencode-acp-client/dist/project.js');
+  const { formatSkillBlock } = await import('./node_modules/opencode-acp-client/dist/skills.js');
   const { BridgeServer, projectIdFor, sessionListQuery } = await import('./node_modules/opencode-acp-client/dist/server.js');
   const projects = directory === projectsRoot ? {root: directory, directories: discoverProjects(directory)} : undefined;
   const first = projects ? projects.directories[0] : directory;
@@ -82,7 +83,7 @@ async function serve() {
   class SharedBridge extends BridgeServer {
     get location() { return context.getStore() ?? super.location; }
   }
-  install(SharedBridge, fh);
+  install(SharedBridge, fh, formatSkillBlock);
   const bridge = new SharedBridge({command: fh, args:['acp', '--terminal', '--models-only'],
     directory: first, clientVersion: JSON.parse(readFileSync(join(modules, '@opencode/cli-linux-x64/package.json'))).version,
     onLog: () => {}});
@@ -195,6 +196,8 @@ function execute(file, args) {
 async function main() {
   process.env.XDG_CONFIG_HOME = join(base, 'config');
   for (const key of Object.keys(process.env)) if (key.startsWith('OPENCODE_')) delete process.env[key];
+  // Un CLI abierto desde una ventana hereda su cliente inicial.
+  delete process.env.FH_ACP_CLIENT;
   process.env.OPENCODE_BIN = binary;
   if (action === 'serve') return serve();
   if (action === 'open') {

@@ -1006,9 +1006,9 @@ struct Server {
 }
 
 impl Server {
-    // Las interfaces de terminal ya guardan su historial y abren un chat nuevo.
+    // El historial queda en el CLI. El modo clásico no tiene con qué retomarlo.
     fn resumable(&self) -> bool {
-        self.native && !self.terminal
+        self.native
     }
 
     fn handle(&mut self, request: &Value) -> Result<()> {
@@ -1090,7 +1090,8 @@ impl Server {
                 };
                 if self.terminal {
                     session.channel = "terminal";
-                    if let Some(client) = &self.initial_client {
+                    // Un chat retomado conserva el modelo que tenía.
+                    if let Some(client) = self.initial_client.as_ref().filter(|_| !resume) {
                         session.select(client)?;
                     }
                 }
@@ -1098,7 +1099,7 @@ impl Server {
                 if !self.models_only {
                     modes(&mut options);
                 }
-                let welcome = if self.terminal {
+                let welcome = if self.terminal && !resume {
                     Some(session.welcome(!self.models_only))
                 } else {
                     None
@@ -1172,7 +1173,12 @@ pub fn serve(args: &[String]) -> Result<()> {
     // Un selector por cliente. Las interfaces que solo admiten modos (Toad)
     // siguen recibiendo la lista compatible.
     let models_only = args.last().is_some_and(|arg| arg == "--models-only");
-    let args = &args[..args.len() - usize::from(models_only)];
+    let mut args = args[..args.len() - usize::from(models_only)].to_vec();
+    // La interfaz identifica al agente por su orden. Con el cliente en el entorno,
+    // sus chats siguen siendo del mismo agente al cambiar el modelo inicial.
+    if args == ["--terminal"] {
+        args.extend(std::env::var("FH_ACP_CLIENT"));
+    }
     ensure!(
         args.is_empty()
             || (args[0] == "--terminal"

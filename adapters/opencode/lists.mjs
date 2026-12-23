@@ -1,5 +1,8 @@
 // Las listas de OpenCode muestran lo que usa cada CLI, no la configuración de OpenCode.
 import { execFile, spawn } from 'node:child_process';
+import { readdirSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 
 const FRESH = 60_000;
@@ -85,16 +88,57 @@ function codex(cwd) {
   });
 }
 
+// Solo valores de una línea o bloques con > y |, que son los que usan las skills.
+function front(raw, key) {
+  const [, head = ''] = /^---\r?\n([\s\S]*?)\r?\n---/.exec(raw) ?? [];
+  const [, value = '', block = ''] = new RegExp('^' + key + ':[ \\t]*(.*)((?:\\r?\\n[ \\t]+.*)*)', 'm').exec(head) ?? [];
+  const text = /^[>|][+-]?$/.test(value.trim()) ? block : value + block;
+  return text.replace(/\s+/g, ' ').trim().replace(/^(["'])(.*)\1$/, '$2');
+}
+
+// Las skills propias de cada CLI y las de la carpeta. No incluye las de sus plugins.
+export function skills(directory, active, home = homedir(), env = process.env) {
+  const roots = {
+    claude: [join(directory, '.claude/skills'), join(env.CLAUDE_CONFIG_DIR ?? join(home, '.claude'), 'skills')],
+    codex: [join(directory, '.agents/skills'), join(env.CODEX_HOME ?? join(home, '.codex'), 'skills'), join(home, '.agents/skills')],
+  };
+  const found = new Map();
+  for (const client of active) {
+    const seen = new Set();
+    for (const root of roots[client]) {
+      let names = [];
+      try { names = readdirSync(root); } catch { continue; }
+      for (const id of names) {
+        if (id.startsWith('.') || seen.has(id)) continue;
+        const path = join(root, id, 'SKILL.md');
+        let raw;
+        try { raw = readFileSync(path, 'utf8'); } catch { continue; }
+        seen.add(id);
+        // Una skill igual en ambos es una sola fila. Si difiere, cada CLI conserva la suya.
+        const same = found.get(id);
+        if (same?.raw === raw) { same.clients.push(client); continue; }
+        const key = same ? id + '-' + client : id;
+        found.set(key, {id: key, raw, path, directory: join(root, id), clients: [client]});
+      }
+    }
+  }
+  return [...found.values()].map(({id, raw, path, directory, clients}) => ({
+    id, path, directory, name: clients.map(client => label[client]).join(' y ') + ' · ' + id,
+    description: front(raw, 'description'),
+    content: raw.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n)?/, ''),
+  })).sort((a, b) => a.name.localeCompare(b.name));
+}
+
 function clients(fh) {
   return new Promise(resolve => execFile(fh, ['profile'], {timeout: 5000}, (error, stdout) => {
-    try { resolve(JSON.parse(stdout).clients.filter(client => label[client])); }
+    try { const own = JSON.parse(stdout).clients; resolve(Object.keys(label).filter(client => own.includes(client))); }
     catch { resolve(Object.keys(label)); }
   }));
 }
 
 // El puente responde esta ruta con los MCP de opencode.json, que Foreman no usa.
-export function install(BridgeServer, fh, probes = {claude, codex}, active = clients(fh)) {
-  const handle = BridgeServer.prototype.handle;
+export function install(BridgeServer, fh, format, probes = {claude, codex}, active = clients(fh)) {
+  const {handle, skillBlock} = BridgeServer.prototype;
   const folders = new Map();
 
   function refresh(bridge, directory, entry) {
@@ -122,12 +166,24 @@ export function install(BridgeServer, fh, probes = {claude, codex}, active = cli
       [{name: label[client] + ' · comprobando', status: {status: 'pending'}}]);
   }
 
+  // La lista y el texto que recibe el modelo salen de la misma búsqueda.
+  let enabled = Object.keys(label);
+  active.then(value => { enabled = value; });
+  BridgeServer.prototype.skillBlock = function (id, directory = this.location.directory) {
+    const skill = skills(directory, enabled).find(item => item.id === id);
+    return skill ? format(skill) : skillBlock.call(this, id, directory);
+  };
+
   BridgeServer.prototype.handle = async function (req, res) {
     const url = new URL(req.url ?? '/', 'http://localhost');
     const chosen = req.method === 'POST' && /^\/api\/experimental\/mcp\/([^/]+)\/(?:dis)?connect$/.exec(url.pathname)?.[1];
-    if (!chosen && (req.method !== 'GET' || url.pathname !== '/api/mcp')) return handle.call(this, req, res);
+    const listed = req.method === 'GET' && {
+      '/api/mcp': directory => list(this, directory, enabled),
+      '/api/skill': directory => skills(directory, enabled).map(({directory, ...skill}) => skill),
+    }[url.pathname];
+    if (!chosen && !listed) return handle.call(this, req, res);
     const directory = url.searchParams.get('location[directory]') ?? this.options.directory;
-    const enabled = await active;
+    await active;
     // El puente comprueba primero el origen y la contraseña. Sin su 200 no se consulta nada.
     const {writeHead, end} = res;
     const server = chosen && Object.values(folders.get(directory)?.lists ?? {}).flat()
@@ -142,8 +198,8 @@ export function install(BridgeServer, fh, probes = {claude, codex}, active = cli
           data: {title: server.name, message: server.help, variant: 'info', duration: 8000}});
         return end.call(res);
       }
-      if (!chosen && res.statusCode === 200) {
-        body = JSON.stringify({...JSON.parse(body), data: list(this, directory, enabled)});
+      if (listed && res.statusCode === 200) {
+        body = JSON.stringify({...JSON.parse(body), data: listed(directory)});
       }
       return end.call(res, body, ...rest);
     };
