@@ -98,6 +98,10 @@ function front(raw, key) {
 
 // Las skills propias de cada CLI y las de la carpeta. No incluye las de sus plugins.
 export function skills(directory, active, home = homedir(), env = process.env) {
+  // La primera carpeta de cada CLI es la del repositorio. Las demás son personales.
+  let repo;
+  try { repo = realpathSync(directory); } catch { /* solo quedan las personales */ }
+  const personal = repo === realpathSync(home);
   const roots = {
     claude: [join(directory, '.claude/skills'), join(env.CLAUDE_CONFIG_DIR ?? join(home, '.claude'), 'skills')],
     codex: [join(directory, '.agents/skills'), join(env.CODEX_HOME ?? join(home, '.codex'), 'skills'), join(home, '.agents/skills')],
@@ -105,7 +109,8 @@ export function skills(directory, active, home = homedir(), env = process.env) {
   const found = new Map();
   for (const client of active) {
     const seen = new Set();
-    for (const root of roots[client]) {
+    for (const [index, root] of roots[client].entries()) {
+      const local = index === 0 && !personal;
       let names = [];
       try { names = readdirSync(root); } catch { continue; }
       for (const id of names) {
@@ -115,11 +120,11 @@ export function skills(directory, active, home = homedir(), env = process.env) {
         try {
           // Las skills personales suelen ser enlaces. Las de un repositorio no
           // pueden apuntar a archivos de fuera.
-          if (root.startsWith(directory + sep) && directory !== home
-            && !realpathSync(path).startsWith(realpathSync(directory) + sep)) continue;
-          const info = statSync(path);
+          const real = realpathSync(path);
+          if (local && !real.startsWith(join(repo, sep))) continue;
+          const info = statSync(real);
           if (!info.isFile() || info.size > 1 << 20) continue;
-          raw = readFileSync(path, 'utf8');
+          raw = readFileSync(real, 'utf8');
         } catch { continue; }
         seen.add(id);
         // Una skill igual en ambos es una sola fila. Si difiere, cada CLI conserva la suya.

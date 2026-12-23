@@ -100,7 +100,13 @@ test('une las skills iguales y conserva la versión de cada CLI si difieren', t 
   mkdirSync(join(repo, '.claude/skills/propia'));
   writeFileSync(join(repo, '.claude/skills/propia/SKILL.md'), 'ok');
   symlinkSync(join(home, '.claude/skills/otra/SKILL.md'), join(repo, '.claude/skills/robo/SKILL.md'));
-  assert.deepEqual(skills(repo, ['claude'], home, {}).map(f => f.id), ['comun', 'enlace', 'otra', 'propia']);
+  symlinkSync(repo, join(home, 'atajo'));
+  for (const ruta of [repo, repo + '/', repo + '/.claude/..', join(home, 'atajo')]) {
+    assert.deepEqual(skills(ruta, ['claude'], home, {}).map(f => f.id), ['comun', 'enlace', 'otra', 'propia'], ruta);
+  }
+  // Una carpeta que contiene al home no vuelve ajenas las skills personales.
+  assert.deepEqual(skills(join(home, '..'), ['claude'], home, {}).map(f => f.id), ['comun', 'enlace', 'otra']);
+  assert.deepEqual(skills(home + '/', ['claude'], home, {}).map(f => f.id), ['comun', 'enlace', 'otra']);
   assert.deepEqual(skills('/no-existe', ['codex'], home, {}).map(f => f.name), ['Codex · comun', 'Codex · otra']);
 });
 
