@@ -10,6 +10,7 @@ import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { openDevice } from './device.mjs';
 import { enableService, disableService } from './service.mjs';
+import { install } from './lists.mjs';
 import { historyStore } from './history.mjs';
 import { createMobile } from './mobile.mjs';
 import { authorized, discoverProjects, projectIdentity } from './projects.mjs';
@@ -81,6 +82,7 @@ async function serve() {
   class SharedBridge extends BridgeServer {
     get location() { return context.getStore() ?? super.location; }
   }
+  install(SharedBridge, fh);
   const bridge = new SharedBridge({command: fh, args:['acp', '--terminal', '--models-only'],
     directory: first, clientVersion: JSON.parse(readFileSync(join(modules, '@opencode/cli-linux-x64/package.json'))).version,
     onLog: () => {}});
@@ -200,7 +202,7 @@ async function main() {
     const shared = !existsSync(control) && directory.startsWith(projectsRoot + '/') && existsSync(common)
       ? await local('/desktop?' + new URLSearchParams({directory}), common) : {};
     if (!shared.client && (!existsSync(control) || directory === projectsRoot)) {
-      return execute(process.execPath, [join(modules, 'opencode-acp-client/dist/index.js'),
+      return execute(process.execPath, [join(base, 'standalone.mjs'),
         '--standalone', '--', fh, 'acp', '--terminal', initial, '--models-only']);
     }
     const {client, token} = shared.client ? shared : await local('/desktop');

@@ -1880,7 +1880,15 @@ pub fn tui(args: &[String]) -> Result<()> {
             .map(|h| PathBuf::from(h).join(".local/share/foreman-opencode"));
         let mut command = if let Some(dir) = installed.filter(|dir| dir.is_dir()) {
             let modules = dir.join("node_modules");
-            let mut command = std::process::Command::new(modules.join(".bin/oc-acp-client"));
+            // Muestra en OpenCode las listas de cada CLI. Una instalación anterior no lo trae.
+            let window = dir.join("standalone.mjs");
+            let mut command = if window.is_file() {
+                let mut node = std::process::Command::new("node");
+                node.arg(window);
+                node
+            } else {
+                std::process::Command::new(modules.join(".bin/oc-acp-client"))
+            };
             // El conector muestra como conectados los MCP que encuentre en
             // opencode.json, aunque la sesión de Foreman no los tenga.
             command
