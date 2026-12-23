@@ -45,7 +45,7 @@ El comando solo compara huellas y nombres. No copia configuración ni amplía pe
 
 ## Cambiar el modelo principal en el mismo chat
 
-En **Foreman OpenCode** abre el selector nativo con `/models`. En **Linear** usa el selector junto a la entrada y en **Toad** pulsa Ctrl+O. Elige un modelo entre turnos, por ejemplo **GPT-6.2-Sol** o **Claude Sonnet 5.5**. En Linear están dentro de **Foreman**. El motor dirige el mensaje al CLI correspondiente y aplica tu elección solo al modelo principal de esa sesión. `/status` muestra el cliente y el modelo configurado.
+En **Linear** usa el selector junto a la entrada y en **Toad** pulsa Ctrl+O. Elige un modelo entre turnos, por ejemplo **GPT-6.2-Sol** o **Claude Sonnet 5.5**. En Linear están dentro de **Foreman**. El motor dirige el mensaje al CLI correspondiente y aplica tu elección solo al modelo principal de esa sesión. `/status` muestra el cliente y el modelo configurado.
 
 Foreman lee los modelos visibles de `~/.codex/models_cache.json` y el catálogo de Claude Code más reciente en `~/.claude/cache/model-catalog/*-cc.json` de los clientes habilitados. Omite modelos ocultos o retirados. Si falta una caché legible, ofrece las rutas base de ese cliente. El refresco depende de cuándo los CLI actualicen sus archivos. Foreman publica las opciones al abrir el chat y comunica los cambios entre turnos. Si la interfaz guarda una copia del menú, vuelve a abrir la sesión.
 
@@ -59,7 +59,7 @@ En una sesión nativa, Foreman avisa del cambio. Con tu próximo mensaje entrega
 
 ## Esfuerzo y contexto del chat
 
-En Foreman OpenCode, Ctrl+T cambia la variante del modelo. Foreman ofrece los niveles disponibles mediante la categoría ACP `thought_level`. Las interfaces que solo muestran el modelo, como el selector de Foreman en Linear Workbench, admiten los siguientes comandos en el chat.
+Foreman ofrece los niveles disponibles mediante la categoría ACP `thought_level`. Las interfaces que solo muestran el modelo, como el selector de Foreman en Linear Workbench, admiten los siguientes comandos en el chat.
 
 | Comando | Resultado |
 | --- | --- |
@@ -86,10 +86,6 @@ El panel edita los archivos existentes en `~/.claude/agents` y `~/.codex/agents`
 
 ## Interfaz de terminal
 
-Para usar OpenCode en Linux x86_64 ejecuta `./install-desktop.sh --opencode` y abre **Foreman OpenCode** en Aplicaciones. Desde tu repositorio usa `fh tui --opencode codex` o `fh tui --opencode claude`. El instalador prepara OpenCode 2.6.6 y [opencode-acp-client](https://github.com/pi-is314/opencode-acp-client) 0.4.0-rc.0 en `~/.local/share/foreman-opencode`. La instalación usa una configuración propia para evitar que el panel muestre servicios del OpenCode independiente. `/mcps` separa los servidores de Claude y Codex con el estado que informa cada CLI en esa carpeta. La lista es informativa. En una ventana privada, al pulsar espacio indica cómo iniciar sesión o cuál fue el fallo. `/skills` indica si cada una es de Claude, de Codex o de ambos, sin incluir las que aportan sus plugins. Al elegir una, su texto acompaña el mensaje al CLI activo.
-
-`/sessions` muestra los chats usados en esa carpeta y permite retomarlos después de cerrar la ventana. El modelo continúa desde el historial de su CLI. OpenCode vuelve a mostrar los mensajes desde `~/.local/state/foreman-opencode/ventanas`, una carpeta privada con el texto de cada chat. Al eliminar un chat en OpenCode se borra esa copia, no la que conserva el CLI. Si cierras la ventana durante una respuesta, esa última parte puede no verse al volver. Un chat se continúa en una sola ventana a la vez. Los chats creados antes de esta función no se pueden retomar. Las ventanas con cliente explícito usan un conector privado que termina al cerrarlas. No modifica la selección de agente de Omarchy ni requiere Toad.
-
 Desde un clon con `fh setup` completado, ejecuta `./install-desktop.sh`. Requiere `uv`, prepara [Toad](https://github.com/batrachianai/toad) 0.6.20 en `~/.local/share/foreman-toad` y registra **Foreman** en Aplicaciones. En Omarchy pulsa **Super+Espacio** y busca **Foreman**. Para fijar la carpeta, ejecuta `foreman` o `fh` en la raíz del repo. También puedes elegir `fh tui codex` o `fh tui claude`. La bienvenida muestra la carpeta, el modelo configurado y el modo de permisos. Si hay un `linear.json` con equipo y proyecto, la bienvenida y `/status` muestran el nombre declarado. El campo **Project** del compositor de Linear se elige en Workbench. Esa etiqueta local no cambia el proyecto de Linear ni autoriza una nota.
 
 | Acción en Toad | Tecla o comando |
@@ -106,21 +102,6 @@ Toad abre `fh acp --terminal` en el mismo directorio. Puedes escribir durante la
 En el modo clásico el hilo muestra la coordinación una vez por turno, los subagentes, el tipo de operación, la duración y el resultado. La terminal recibe fragmentos de la respuesta del coordinador. Cuando el proveedor informa del modelo resuelto, Foreman actualiza el título. Los argumentos, los resultados internos y el razonamiento privado se omiten. Si el contexto supera 256 KiB, el motor retira contenidos de resultados antiguos, conserva su estado y avisa de la compactación. Conserva el último resultado completo. Al cancelar, revisa cualquier aviso de cambios ya aplicados.
 
 **Alcance del cliente.** Toad es un programa local. Su función manual `!` ejecuta órdenes con tu usuario con independencia del modelo. Las menciones `@archivo` pueden hacer que Toad lea un archivo. En ACP nativo, la interfaz puede enviar el contenido de ese archivo al modelo. En el modo clásico se ignoran los recursos adjuntos de terminal. Una solicitud mayor de 1 MiB en modo clásico o 16 MiB en modo nativo cierra la conexión de terminal. Evita adjuntar archivos grandes. Los límites de Foreman abarcan sus propios servicios.
-
-## Usar Foreman OpenCode desde un iPhone
-
-El PC ejecuta Foreman y guarda los chats compartidos en tu cuenta local. Necesita Linux con systemd de usuario, Node con `process.execve`, `qrencode` y la instalación de `./install-desktop.sh --opencode`. Mantén el PC encendido y Tailscale conectado en ambos dispositivos.
-
-1. En el PC ejecuta `cd ~/Projects && fh pair` para elegir entre proyectos desde el iPhone. Para compartir una sola carpeta, ejecuta `fh pair` dentro de ella.
-2. En OpenCode del iPhone elige **Scan code** y escanea el QR del PC. Es privado, caduca en cinco minutos y admite un único canje. Solo necesitas escanearlo una vez. Si vence antes de usarlo, repite `fh pair` en la misma carpeta. El nuevo canje revoca el acceso del teléfono anterior a ese servidor.
-3. Elige un proyecto para crear un chat o abre un chat del servidor. En el PC, abre una terminal nueva en el proyecto y ejecuta `fh tui --opencode` sin indicar cliente. Elige el mismo chat en `/sessions` y comprueba su carpeta con `/status`. Si también emparejaste esa carpeta por separado, su servidor individual tiene prioridad en el PC.
-4. Puedes cerrar la ventana y continuar en el iPhone. El servicio vuelve a arrancar al iniciar sesión en Linux y conserva el puerto y la vinculación. Para revocar el acceso y desactivar el arranque automático, ejecuta `fh pair --stop` donde generaste el QR. El historial local se conserva.
-
-**Después de reiniciar.** Puedes leer los mensajes guardados en el PC. El modelo empieza una sesión nueva sin recibir automáticamente el historial anterior. Las tareas en curso y los permisos de sesión terminan con el proceso. Foreman guarda la vista del chat y un verificador de la credencial en archivos privados bajo `~/.local/state/foreman-opencode`. El QR y la contraseña del iPhone no se guardan en el PC.
-
-Al arrancar desde `~/Projects`, Foreman busca carpetas con `.git` o `package.json` y deja de descender en cuanto encuentra un proyecto. Omite enlaces simbólicos, carpetas ocultas y `node_modules`. El selector muestra solo nombres de carpetas. Los contenedores sirven para navegar. Para incluir proyectos nuevos, termina primero tus chats y reinicia el servidor. Las ventanas privadas y los chats de otros servidores se mantienen separados.
-
-**Alcance del acceso.** El teléfono vinculado puede leer y controlar **todos los chats del servidor compartido**, elegir modelos y responder solicitudes de permiso. Cada mensaje puede activar las herramientas y conexiones que el CLI tenga permitidas en el PC, incluso fuera del proyecto si su configuración lo permite. Revisa esos permisos antes de vincular el teléfono. Las solicitudes admiten texto de hasta 64 KiB. El teléfono carece de acceso directo a terminales, archivos y skills del PC. El servidor escucha en la IP de Tailscale y la terminal del PC usa una credencial independiente en loopback.
 
 ## Registrar el agente local una vez
 
@@ -196,7 +177,7 @@ Escribe cada línea en un mensaje aparte. Las dos primeras consultas se resuelve
 
 - `/route` permite previsualizar los dominios. `/new` inicia otro encargo al recibir el siguiente mensaje. Si omites los dominios, el motor los elige a partir de ese mensaje. Si no hay coincidencias y la raíz Git tiene autonomía, se usa Software. En otro caso se trabaja sin herramientas de dominio. El alcance se mantiene hasta cambiar de trabajo. Al cambiarlo se descartan la conversación y las lecturas anteriores.
 - `/status` muestra ID, cliente, etapa y dominios. `/work ID` recupera un trabajo activo de la misma carpeta. Si registró un worktree, hay que abrirlo allí. El ID recupera el estado del trabajo. El contenido del chat anterior no se reconstruye.
-- En `fh chat`, usa `/models` para listar las opciones y copia el identificador en `/model codex:gpt-6.2-sol`. También puedes arrancar con `fh chat codex:gpt-6.2-sol` o `fh tui --opencode codex:gpt-6.2-sol`. Los atajos `codex` y `claude` siguen el predeterminado de cada cliente. En interfaces gráficas usa su selector.
+- En `fh chat`, usa `/models` para listar las opciones y copia el identificador en `/model codex:gpt-6.2-sol`. También puedes arrancar con `fh chat codex:gpt-6.2-sol` o `fh tui codex:gpt-6.2-sol`. Los atajos `codex` y `claude` siguen el predeterminado de cada cliente. En interfaces gráficas usa su selector.
 - `/complete evidencia` avanza un paso manual de un encargo creado desde el chat. La evidencia se guarda en el historial local. Un trabajo registrado por otro flujo mantiene sus comprobaciones originales. El modelo no puede confirmar pasos. `/help` muestra los comandos y `/exit` cierra `fh chat`.
 
 El evento local `acp_prompt` de una sesión nativa registra el cliente y el modelo configurado en `configuredModel`. Ese dato identifica el modelo solicitado, sin guardar el contenido del chat. Si un adaptador no informa del modelo, el registro por sí solo no demuestra cuál usó el proveedor.
@@ -219,7 +200,7 @@ La integración inicial usa las rutas de Arch Linux `/usr/bin/bwrap`, `/usr/lib/
 En ACP nativo, el acceso a archivos, los comandos y la red se configuran en Codex o Claude. Para trabajar en modo de solo lectura elige esa política en el cliente. El comando `/permisos` de Foreman solo gestiona sus servicios, incluidos la memoria, los adjuntos y los MCP que recibe de la interfaz. Cada cliente gestiona sus propias conexiones MCP.
 
 
-Ejecuta `fh permisos` en tu terminal para consultar el modo. Se guarda en el archivo privado `permissions.json` del perfil. Foreman en OpenCode, Toad, `fh chat` y Linear consultan la misma preferencia si comparten `FH_HOME`. El motor vuelve a comprobarla antes de actuar. Un cambio durante una inferencia invalida esa operación. Si retiras el permiso o cancelas una búsqueda de Crossref en curso, Foreman corta la espera. Una consulta ya enviada puede haber llegado al servicio.
+Ejecuta `fh permisos` en tu terminal para consultar el modo. Se guarda en el archivo privado `permissions.json` del perfil. Foreman en Toad, `fh chat` y Linear consultan la misma preferencia si comparten `FH_HOME`. El motor vuelve a comprobarla antes de actuar. Un cambio durante una inferencia invalida esa operación. Si retiras el permiso o cancelas una búsqueda de Crossref en curso, Foreman corta la espera. Una consulta ya enviada puede haber llegado al servicio.
 
 | Selección en tu terminal | Acciones sin confirmación |
 | --- | --- |

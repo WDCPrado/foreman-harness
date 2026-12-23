@@ -18,7 +18,7 @@ Puedes usar ChatGPT, Codex, Claude u otro cliente por su cuenta. Cuando el clien
 ```text
 Persona
   ├── Cliente directo ───────────► Modelo y herramientas del cliente
-  └── OpenCode, Toad, fh chat o agente Foreman en Linear (fh acp)
+  └── Toad, fh chat o agente Foreman en Linear (fh acp)
         │
         ▼
       Foreman · motor en Rust
@@ -35,8 +35,8 @@ Persona
 
 | Dónde empiezas | Qué sucede |
 | --- | --- |
-| iPhone | [Elige un proyecto y comparte chats](docs/linear-acp.md#usar-foreman-opencode-desde-un-iphone) con `cd ~/Projects && fh pair` y OpenCode por Tailscale. |
-| Terminal local | `fh tui --opencode` abre OpenCode y `fh` abre Toad. `fh chat` conserva el chat de texto y `fh query` devuelve JSON. |
+| PC e iPhone | [T3 Code](https://t3.codes) abre Codex y Claude Code con la configuración de cada CLI, que `fh parity` compara. No pasa por `fh acp`. Para el teléfono, activa **Settings → Sharing & access** en el PC. |
+| Terminal local | `fh` abre Toad. `fh chat` conserva el chat de texto y `fh query` devuelve JSON. |
 | Codex o Claude Code en la máquina | Los hooks y la skill de entrada orientan al cliente. El motor registra las operaciones que le pide el cliente. |
 | Linear | Selecciona el [agente local Foreman](docs/linear-acp.md) para entrar por el motor o elige un cliente directo. |
 | Chat web, otro equipo o Railway | No adquieren acceso a la memoria local. Haría falta un canal autenticado hacia esta máquina. La instalación no abre una API pública. |
@@ -48,7 +48,6 @@ Abre una terminal con el mismo usuario y el mismo directorio de datos. Puedes co
 ```sh
 fh permisos            # Ver el modo compartido entre terminal y Linear
 fh                     # Interfaz interactiva con tu cliente predeterminado
-fh tui --opencode codex # Usar OpenCode como interfaz de Foreman con Codex
 fh tui codex           # Elegir Codex al abrir la interfaz
 fh tui claude          # Elegir Claude al abrir la interfaz
 fh chat codex          # Chat de texto simple, también admite claude
@@ -71,7 +70,7 @@ En Toad, **Ctrl+O** elige el modelo principal, **Ctrl+B** muestra u oculta la ba
 
 Registra una vez [Foreman como agente ACP](docs/linear-acp.md) en la máquina conectada. Abre **Workbench → New chat → Code → Local**, elige la máquina, el repositorio y **Foreman**. Puedes retomar la sesión desde el teléfono mientras el equipo esté disponible. No necesitas abrir puertos públicos.
 
-En [una sesión nativa](docs/linear-acp.md#sesiones-nativas), Codex o Claude recibe tu mensaje tal cual, lleva la conversación y gestiona sus subagentes. El cliente trabaja en la carpeta elegida con su perfil, sandbox, herramientas y servidores MCP. Foreman aporta las guías y comprueba los permisos de sus propios servicios. Para [elegir el modelo principal](docs/linear-acp.md#cambiar-el-modelo-principal-en-el-mismo-chat), usa el selector de Linear o `/models` en Foreman OpenCode. Foreman avisa y comparte un extracto del mismo chat con el siguiente cliente. Usa `/new` antes del cambio para empezar sin historial y `/status` para consultar el cliente y el modelo configurado. La [guía de uso](docs/linear-acp.md) explica qué datos llegan al proveedor y cómo revisar cada operación.
+En [una sesión nativa](docs/linear-acp.md#sesiones-nativas), Codex o Claude recibe tu mensaje tal cual, lleva la conversación y gestiona sus subagentes. El cliente trabaja en la carpeta elegida con su perfil, sandbox, herramientas y servidores MCP. Foreman aporta las guías y comprueba los permisos de sus propios servicios. Para [elegir el modelo principal](docs/linear-acp.md#cambiar-el-modelo-principal-en-el-mismo-chat), usa el selector de Linear o Ctrl+O en Toad. Foreman avisa y comparte un extracto del mismo chat con el siguiente cliente. Usa `/new` antes del cambio para empezar sin historial y `/status` para consultar el cliente y el modelo configurado. La [guía de uso](docs/linear-acp.md) explica qué datos llegan al proveedor y cómo revisar cada operación.
 
 Usa `/mcp` para ver las conexiones de la interfaz, `/mcp local` para ver las del CLI y `/hooks` para revisar las adaptaciones. Consulta la [guía de conexiones](docs/linear-acp.md#conexiones-y-preguntas-del-cliente) y la [prueba de paridad obligatoria para cada nuevo adaptador](docs/adapters.md).
 
@@ -116,15 +115,12 @@ En Linux, compila desde la raíz del clon con Rust estable, Cargo, un compilador
 cargo build --release --locked --target-dir target
 ./target/release/fh setup
 ./install-native.sh             # Opcional, conecta Codex y Claude por ACP
-./install-desktop.sh --opencode # Interfaz OpenCode y lanzador, requiere npm en Linux x86_64
-./install-desktop.sh            # Alternativa con Toad, requiere uv
+./install-desktop.sh            # Interfaz Toad, requiere uv
 fh --version
 fh doctor
 ```
 
 `setup` enlaza `~/.local/bin/fh` con el binario. Incluye esa carpeta en tu PATH y conserva el ejecutable. Las plantillas vienen integradas. Puedes usar `fh` desde cualquier directorio. Ejecuta `cargo test --locked` para probar el proyecto.
-
-Elige la interfaz que prefieras. En Omarchy busca **Foreman OpenCode** con **Super+Espacio** o ejecuta `fh tui --opencode claude` desde la carpeta del proyecto. Con `/models` eliges el [modelo principal de la sesión](docs/linear-acp.md#cambiar-el-modelo-principal-en-el-mismo-chat). En Linear abre el selector de **Foreman** para ver las mismas opciones. Se instala una copia privada de OpenCode para Foreman. El instalador del sistema puede seguir ofreciendo **OpenCode** por separado.
 
 Para instalar o actualizar Toad, ejecuta `./install-desktop.sh` desde el clon. Usa `uv` para instalar Toad 0.6.20 en un entorno privado de Python 3.14. Añade el comando `foreman` y un lanzador de escritorio. En Omarchy pulsa **Super+Espacio** y busca **Foreman**. Para trabajar en un repositorio concreto, ejecuta `foreman` desde su raíz. Sin Toad puedes usar `fh chat` o `fh acp`.
 

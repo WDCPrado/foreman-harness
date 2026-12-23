@@ -368,7 +368,7 @@ impl Session {
     pub fn options(&self) -> Result<Value> {
         let mut available = self.available()?;
         let current = self.current_key(&available)?;
-        // El primer elemento también es el predeterminado en OpenCode.
+        // El primer elemento también es el predeterminado en las interfaces ACP.
         available.sort_by_key(|c| (c.key() != current, c.client != self.model));
         let mut names = available
             .iter()
@@ -1824,7 +1824,7 @@ fn printable(text: &str) -> String {
 fn terminal_session(args: &[String]) -> Result<Session> {
     ensure!(
         args.len() <= 1,
-        "Usa fh tui [--opencode] [cliente[:modelo]] o fh chat [cliente[:modelo]]"
+        "Usa fh tui [cliente[:modelo]] o fh chat [cliente[:modelo]]"
     );
     let mut session = Session::new(std::env::current_dir()?.canonicalize()?)?;
     session.channel = "terminal";
@@ -1833,29 +1833,6 @@ fn terminal_session(args: &[String]) -> Result<Session> {
     }
     Ok(session)
 }
-pub fn pair(args: &[String]) -> Result<()> {
-    use std::os::unix::process::CommandExt;
-    let action = match args {
-        [] if io::stdout().is_terminal() => "pair",
-        [stop] if stop == "--stop" => "--stop",
-        _ => bail!("Usa fh pair en una terminal o fh pair --stop"),
-    };
-    let script = PathBuf::from(std::env::var_os("HOME").context("Falta HOME")?)
-        .join(".local/share/foreman-opencode/shared.mjs");
-    ensure!(script.is_file(), "Ejecuta ./install-desktop.sh --opencode");
-    if action == "pair" {
-        ensure!(
-            !terminal_session(&[])?.model.is_empty(),
-            "Activa un cliente con fh setup --edit"
-        );
-    }
-    Err(std::process::Command::new("node")
-        .arg(script)
-        .arg(action)
-        .arg(std::env::current_exe()?)
-        .exec())
-    .context("No se pudo iniciar el emparejamiento de OpenCode")
-}
 
 pub fn tui(args: &[String]) -> Result<()> {
     use std::os::unix::process::CommandExt;
@@ -1863,9 +1840,7 @@ pub fn tui(args: &[String]) -> Result<()> {
         io::stdin().is_terminal() && io::stdout().is_terminal(),
         "Abre fh tui desde una terminal interactiva"
     );
-    let opencode = args.first().is_some_and(|arg| arg == "--opencode");
-    let selection = if opencode { &args[1..] } else { args };
-    let session = terminal_session(selection)?;
+    let session = terminal_session(args)?;
     ensure!(
         !session.model.is_empty(),
         "Activa un cliente con fh setup --edit"
@@ -1875,54 +1850,6 @@ pub fn tui(args: &[String]) -> Result<()> {
     } else {
         session.model.clone()
     };
-    if opencode {
-        let installed = std::env::var_os("HOME")
-            .map(|h| PathBuf::from(h).join(".local/share/foreman-opencode"));
-        let mut command = if let Some(dir) = installed.filter(|dir| dir.is_dir()) {
-            let modules = dir.join("node_modules");
-            // Muestra en OpenCode las listas de cada CLI. Una instalación anterior no lo trae.
-            let window = dir.join("standalone.mjs");
-            let mut command = if window.is_file() {
-                let mut node = std::process::Command::new("node");
-                node.arg(window);
-                node
-            } else {
-                std::process::Command::new(modules.join(".bin/oc-acp-client"))
-            };
-            // El conector muestra como conectados los MCP que encuentre en
-            // opencode.json, aunque la sesión de Foreman no los tenga.
-            command
-                .env(
-                    "OPENCODE_BIN",
-                    modules.join("@opencode/cli-linux-x64/bin/opencode"),
-                )
-                .env("XDG_CONFIG_HOME", dir.join("config"))
-                .env_remove("OPENCODE_CONFIG")
-                .env_remove("OPENCODE_CONFIG_CONTENT")
-                .env_remove("OPENCODE_CONFIG_DIR")
-                .env_remove("OPENCODE_ACP_CLIENT_HELPER_CONFIG");
-            // El arranque explícito con cliente mantiene su ventana privada.
-            if selection.is_empty() && dir.join("shared.mjs").is_file() {
-                let err = std::process::Command::new("node")
-                    .arg(dir.join("shared.mjs"))
-                    .arg("open")
-                    .arg(std::env::current_exe()?)
-                    .arg(initial)
-                    .exec();
-                return Err(err).context("No se pudo iniciar Foreman OpenCode");
-            }
-            command
-        } else {
-            std::process::Command::new("oc-acp-client")
-        };
-        let err = command
-            .args(["--standalone", "--"])
-            .arg(std::env::current_exe()?)
-            .args(["acp", "--terminal", &initial, "--models-only"])
-            .exec();
-        return Err(err)
-            .context("Ejecuta ./install-desktop.sh --opencode para usar fh tui --opencode");
-    }
     // Toad inicia el agente con sh. Las rutas viajan por el entorno y nunca
     // se interpretan como parte de la orden ni provienen del repositorio.
     // Solo se interpola la selección validada por el catálogo con ID alfanumérico.

@@ -73,10 +73,8 @@ fn main() -> ExitCode {
         || (cmd.is_empty()
             && interactive
             && private::storage(false).is_ok_and(|h| h.join("profile.json").is_file()));
-    if cmd == "chat" || graphical || cmd == "pair" {
-        let result = if cmd == "pair" {
-            orchestrator::pair(&args)
-        } else if graphical {
+    if cmd == "chat" || graphical {
+        let result = if graphical {
             orchestrator::tui(&args)
         } else {
             orchestrator::chat(&args)
